@@ -13,7 +13,7 @@
 #include "core/math_func.hpp"
 #include "tile_type.h"
 #include "map_type.h"
-#include "rust/rttd_ffi.h"
+#include "rust/rttd_map.h"
 #include "direction_func.h"
 
 /**
