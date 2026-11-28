@@ -1,0 +1,89 @@
+# CI for OpenRTTD: Rust checks, the C++/Rust game build with its unit and regression tests,
+# and the determinism / savegame compatibility checks against the unmodified OpenTTD import.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CTEST_OUTPUT_ON_FAILURE: 1
+  # Commit of the unmodified OpenTTD sources (first commit of this repository).
+  REFERENCE_TAG: openttd-45f3d1b396
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+    - uses: actions/checkout@v7
+    - name: Toolchain
+      run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+    - name: Dependencies
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends liblzma-dev pkg-config
+    - name: Format
+      run: cargo fmt --check
+    - name: Clippy
+      run: cargo clippy --all-targets -- -D warnings
+    - name: Tests
+      run: cargo test
+    - name: Licences
+      run: |
+        cargo install --locked cargo-deny@0.20.2
+        cargo deny check licenses
+
+  game:
+    name: Build, tests and determinism
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: Toolchain
+      run: rustup toolchain install stable --profile minimal && rustup default stable
+    - name: Dependencies
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          cmake ninja-build pkg-config \
+          libcurl4-openssl-dev libfontconfig-dev libfreetype-dev libharfbuzz-dev libicu-dev \
+          liblzma-dev liblzo2-dev libpng-dev zlib1g-dev
+    - name: OpenGFX
+      run: |
+        mkdir -p ~/.local/share/openttd/baseset
+        cd ~/.local/share/openttd/baseset
+        curl -sSL https://cdn.openttd.org/opengfx-releases/0.6.0/opengfx-0.6.0-all.zip -o opengfx-all.zip
+        unzip -q opengfx-all.zip
+        rm opengfx-all.zip
+    - name: Build OpenRTTD
+      run: |
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        cmake --build build --target openttd openttd_test regression_files
+    - name: Unit and regression tests
+      run: ctest --test-dir build --timeout 600
+    - name: Build the OpenTTD reference
+      run: |
+        git worktree add ../reference "$REFERENCE_TAG"
+        cmake -S ../reference -B ../build-ref -G Ninja -DCMAKE_BUILD_TYPE=Release
+        cmake --build ../build-ref --target openttd
+    - name: Determinism
+      run: |
+        cargo build --release --manifest-path rust/Cargo.toml --bin savtool
+        rust/tools/determinism.sh ../build-ref/openttd build/openttd 2000 1 12345 987654321
+    - name: Savegame compatibility
+      run: |
+        out=$(rust/tools/crosscompat.sh build/openttd ../build-ref/openttd /tmp/xc1; rust/tools/crosscompat.sh ../build-ref/openttd build/openttd /tmp/xc2)
+        echo "$out"
+        ! echo "$out" | grep -qE "FAILED|differences"
