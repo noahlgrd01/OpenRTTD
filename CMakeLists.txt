@@ -275,7 +275,11 @@ add_subdirectory(${CMAKE_SOURCE_DIR}/media)
 add_dependencies(openttd
     find_version)
 
+include(Rust)
+add_dependencies(openttd_lib openrttd_rust_build)
+
 target_link_libraries(openttd_lib
+    openrttd::rust
     openttd::languages
     openttd::settings
     openttd::script_api

@@ -11,6 +11,7 @@
 #include "geometry_func.hpp"
 #include "../strings_func.h"
 #include "../strings_type.h"
+#include "../rust/rttd_ffi.h"
 
 #include "../safeguards.h"
 
@@ -35,10 +36,7 @@ AlignmentH Alignment::ResolveRTL() const
  */
 Dimension maxdim(const Dimension &d1, const Dimension &d2)
 {
-	Dimension d;
-	d.width  = std::max(d1.width,  d2.width);
-	d.height = std::max(d1.height, d2.height);
-	return d;
+	return rttd_maxdim(d1, d2);
 }
 
 /**
@@ -49,16 +47,8 @@ Dimension maxdim(const Dimension &d1, const Dimension &d2)
  */
 Rect BoundingRect(const Rect &r1, const Rect &r2)
 {
-	/* If either the first or the second is empty, return the other. */
-	if (IsEmptyRect(r1)) return r2;
-	if (IsEmptyRect(r2)) return r1;
-
-	Rect r;
-
-	r.top    = std::min(r1.top,    r2.top);
-	r.bottom = std::max(r1.bottom, r2.bottom);
-	r.left   = std::min(r1.left,   r2.left);
-	r.right  = std::max(r1.right,  r2.right);
-
-	return r;
+	return rttd_bounding_rect(r1, r2);
 }
+
+static_assert(std::is_trivially_copyable_v<Dimension> && std::is_standard_layout_v<Dimension> && sizeof(Dimension) == 8, "Layout must match core::geometry::Dimension in Rust");
+static_assert(std::is_trivially_copyable_v<Rect> && std::is_standard_layout_v<Rect> && sizeof(Rect) == 16, "Layout must match core::geometry::Rect in Rust");

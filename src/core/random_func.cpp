@@ -10,6 +10,7 @@
 #include "../stdafx.h"
 #include "random_func.hpp"
 #include "../debug.h"
+#include "../rust/rttd_ffi.h"
 
 #ifdef RANDOM_DEBUG
 #include "../network/network.h"
@@ -40,12 +41,11 @@ Randomizer _random, _interactive_random;
  */
 uint32_t Randomizer::Next()
 {
-	const uint32_t s = this->state[0];
-	const uint32_t t = this->state[1];
-
-	this->state[0] = s + std::rotr(t ^ 0x1234567F, 7) + 1;
-	return this->state[1] = std::rotr(s, 3) - 1;
+	return rttd_randomizer_next(this);
 }
+
+static_assert(std::is_trivially_copyable_v<Randomizer> && std::is_standard_layout_v<Randomizer>);
+static_assert(sizeof(Randomizer) == 8, "Layout must match core::random::Randomizer in Rust");
 
 /**
  * (Re)set the state of the random number generator.
@@ -53,8 +53,7 @@ uint32_t Randomizer::Next()
  */
 void Randomizer::SetSeed(uint32_t seed)
 {
-	this->state[0] = seed;
-	this->state[1] = seed;
+	rttd_randomizer_set_seed(this, seed);
 }
 
 /**
@@ -63,8 +62,7 @@ void Randomizer::SetSeed(uint32_t seed)
  */
 void SetRandomSeed(uint32_t seed)
 {
-	_random.SetSeed(seed);
-	_interactive_random.SetSeed(seed * 0x1234567);
+	rttd_set_random_seed(&_random, &_interactive_random, seed);
 }
 
 #ifdef RANDOM_DEBUG

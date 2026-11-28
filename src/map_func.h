@@ -13,6 +13,7 @@
 #include "core/math_func.hpp"
 #include "tile_type.h"
 #include "map_type.h"
+#include "rust/rttd_ffi.h"
 #include "direction_func.h"
 
 /**
@@ -29,30 +30,12 @@ private:
 	 * Data that is stored per tile. Also used TileExtended for this.
 	 * Look at docs/landscape.html for the exact meaning of the members.
 	 */
-	struct TileBase {
-		uint8_t type = 0; ///< The type (bits 4..7), bridges (2..3), rainforest/desert (0..1)
-		uint8_t height = 0; ///< The height of the northern corner.
-		uint16_t m2 = 0; ///< Primarily used for indices to towns, industries and stations
-		uint8_t m1 = 0; ///< Primarily used for ownership information
-		uint8_t m3 = 0; ///< General purpose
-		uint8_t m4 = 0; ///< General purpose
-		uint8_t m5 = 0; ///< General purpose
-	};
+	/* The tile storage is owned by the Rust side (rust/openrttd/src/map.rs), see rttd_map. */
+	using TileBase = RttdTileBase;
+	using TileExtended = RttdTileExtended;
 
 	static_assert(sizeof(TileBase) == 8);
-
-	/**
-	 * Data that is stored per tile. Also used TileBase for this.
-	 * Look at docs/landscape.html for the exact meaning of the members.
-	 */
-	struct TileExtended {
-		uint8_t m6 = 0; ///< General purpose
-		uint8_t m7 = 0; ///< Primarily used for newgrf support
-		uint16_t m8 = 0; ///< General purpose
-	};
-
-	static std::unique_ptr<TileBase[]> base_tiles; ///< Pointer to the tile-array.
-	static std::unique_ptr<TileExtended[]> extended_tiles; ///< Pointer to the extended tile-array.
+	static_assert(sizeof(TileExtended) == 4);
 
 	TileIndex tile; ///< The tile to access the map data for.
 
@@ -89,7 +72,7 @@ public:
 	 */
 	[[debug_inline]] inline uint8_t &type()
 	{
-		return base_tiles[this->tile.base()].type;
+		return rttd_map.base_tiles[this->tile.base()].type;
 	}
 
 	/**
@@ -100,7 +83,7 @@ public:
 	 */
 	[[debug_inline]] inline uint8_t &height()
 	{
-		return base_tiles[this->tile.base()].height;
+		return rttd_map.base_tiles[this->tile.base()].height;
 	}
 
 	/**
@@ -111,7 +94,7 @@ public:
 	 */
 	[[debug_inline]] inline uint8_t &m1()
 	{
-		return base_tiles[this->tile.base()].m1;
+		return rttd_map.base_tiles[this->tile.base()].m1;
 	}
 
 	/**
@@ -122,7 +105,7 @@ public:
 	 */
 	[[debug_inline]] inline uint16_t &m2()
 	{
-		return base_tiles[this->tile.base()].m2;
+		return rttd_map.base_tiles[this->tile.base()].m2;
 	}
 
 	/**
@@ -133,7 +116,7 @@ public:
 	 */
 	[[debug_inline]] inline uint8_t &m3()
 	{
-		return base_tiles[this->tile.base()].m3;
+		return rttd_map.base_tiles[this->tile.base()].m3;
 	}
 
 	/**
@@ -144,7 +127,7 @@ public:
 	 */
 	[[debug_inline]] inline uint8_t &m4()
 	{
-		return base_tiles[this->tile.base()].m4;
+		return rttd_map.base_tiles[this->tile.base()].m4;
 	}
 
 	/**
@@ -155,7 +138,7 @@ public:
 	 */
 	[[debug_inline]] inline uint8_t &m5()
 	{
-		return base_tiles[this->tile.base()].m5;
+		return rttd_map.base_tiles[this->tile.base()].m5;
 	}
 
 	/**
@@ -166,7 +149,7 @@ public:
 	 */
 	[[debug_inline]] inline uint8_t &m6()
 	{
-		return extended_tiles[this->tile.base()].m6;
+		return rttd_map.extended_tiles[this->tile.base()].m6;
 	}
 
 	/**
@@ -177,7 +160,7 @@ public:
 	 */
 	[[debug_inline]] inline uint8_t &m7()
 	{
-		return extended_tiles[this->tile.base()].m7;
+		return rttd_map.extended_tiles[this->tile.base()].m7;
 	}
 
 	/**
@@ -188,7 +171,7 @@ public:
 	 */
 	[[debug_inline]] inline uint16_t &m8()
 	{
-		return extended_tiles[this->tile.base()].m8;
+		return rttd_map.extended_tiles[this->tile.base()].m8;
 	}
 };
 
@@ -222,14 +205,7 @@ private:
 		bool empty() { return false; }
 	};
 
-	static uint log_x;     ///< 2^_map_log_x == _map_size_x
-	static uint log_y;     ///< 2^_map_log_y == _map_size_y
-	static uint size_x;    ///< Size of the map along the X
-	static uint size_y;    ///< Size of the map along the Y
-	static uint size;      ///< The number of tiles on the map
-	static uint tile_mask; ///< _map_size - 1 (to mask the mapsize)
-
-	static uint initial_land_count; ///< Initial number of land tiles on the map.
+	/* Map dimensions are stored in rttd_map, owned by the Rust side (rust/openrttd/src/map.rs). */
 
 public:
 	static void Allocate(uint size_x, uint size_y);
@@ -242,7 +218,7 @@ public:
 	 */
 	[[debug_inline]] static inline uint LogX()
 	{
-		return Map::log_x;
+		return rttd_map.log_x;
 	}
 
 	/**
@@ -252,7 +228,7 @@ public:
 	 */
 	static inline uint LogY()
 	{
-		return Map::log_y;
+		return rttd_map.log_y;
 	}
 
 	/**
@@ -261,7 +237,7 @@ public:
 	 */
 	[[debug_inline]] static inline uint SizeX()
 	{
-		return Map::size_x;
+		return rttd_map.size_x;
 	}
 
 	/**
@@ -270,7 +246,7 @@ public:
 	 */
 	static inline uint SizeY()
 	{
-		return Map::size_y;
+		return rttd_map.size_y;
 	}
 
 	/**
@@ -279,7 +255,7 @@ public:
 	 */
 	[[debug_inline]] static inline uint Size()
 	{
-		return Map::size;
+		return rttd_map.size;
 	}
 
 	/**
@@ -308,7 +284,7 @@ public:
 	static inline uint ScaleByLandProportion(uint n)
 	{
 		/* Use 64-bit arithmetic to avoid overflow. */
-		return static_cast<uint>(static_cast<uint64_t>(n) * Map::initial_land_count / Map::size);
+		return static_cast<uint>(static_cast<uint64_t>(n) * rttd_map.initial_land_count / rttd_map.size);
 	}
 
 	/**
@@ -319,7 +295,7 @@ public:
 	 */
 	static inline TileIndex WrapToMap(TileIndex tile)
 	{
-		return TileIndex{tile.base() & Map::tile_mask};
+		return TileIndex{tile.base() & rttd_map.tile_mask};
 	}
 
 	/**
@@ -356,7 +332,7 @@ public:
 	 */
 	static bool IsInitialized()
 	{
-		return Tile::base_tiles != nullptr;
+		return rttd_map.base_tiles != nullptr;
 	}
 
 	/**

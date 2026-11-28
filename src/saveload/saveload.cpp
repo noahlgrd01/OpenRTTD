@@ -57,17 +57,7 @@
 #	include <emscripten.h>
 #endif
 
-#ifdef WITH_LZO
-#include <lzo/lzo1x.h>
-#endif
-
-#if defined(WITH_ZLIB)
-#include <zlib.h>
-#endif /* WITH_ZLIB */
-
-#if defined(WITH_LIBLZMA)
-#include <lzma.h>
-#endif /* WITH_LIBLZMA */
+#include "../rust/rttd_ffi.h"
 
 #include "../table/control_codes.h"
 #include "table/strings.h"
@@ -2471,10 +2461,12 @@ struct FileWriter : SaveFilter {
  ********** START OF LZO CODE **************
  *******************************************/
 
-#ifdef WITH_LZO
+/* The LZO1X codec is implemented in Rust: rust/openrttd/src/saveload/lzo.rs. */
 
 /** Buffer size for the LZO compressor */
 static const uint LZO_BUFFER_SIZE = 8192;
+/** Size of the buffer holding one compressed LZO block plus its header. */
+static const uint LZO_OUT_BUFFER_SIZE = LZO_BUFFER_SIZE + LZO_BUFFER_SIZE / 16 + 64 + 3 + sizeof(uint32_t) * 2;
 
 /** Filter using LZO compression. */
 struct LZOLoadFilter : LoadFilter {
@@ -2484,18 +2476,16 @@ struct LZOLoadFilter : LoadFilter {
 	 */
 	LZOLoadFilter(std::shared_ptr<LoadFilter> chain) : LoadFilter(std::move(chain))
 	{
-		if (lzo_init() != LZO_E_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "cannot initialize decompressor");
 	}
 
 	size_t Read(uint8_t *buf, size_t ssize) override
 	{
 		assert(ssize >= LZO_BUFFER_SIZE);
 
-		/* Buffer size is from the LZO docs plus the chunk header size. */
-		uint8_t out[LZO_BUFFER_SIZE + LZO_BUFFER_SIZE / 16 + 64 + 3 + sizeof(uint32_t) * 2];
+		uint8_t out[LZO_OUT_BUFFER_SIZE];
 		uint32_t tmp[2];
 		uint32_t size;
-		lzo_uint len = ssize;
+		size_t len = 0;
 
 		/* Read header*/
 		if (this->chain->Read((uint8_t*)tmp, sizeof(tmp)) != sizeof(tmp)) SlError(STR_GAME_SAVELOAD_ERROR_FILE_NOT_READABLE, "File read failed");
@@ -2514,11 +2504,10 @@ struct LZOLoadFilter : LoadFilter {
 		if (this->chain->Read(out + sizeof(uint32_t), size) != size) SlError(STR_GAME_SAVELOAD_ERROR_FILE_NOT_READABLE);
 
 		/* Verify checksum */
-		if (tmp[0] != lzo_adler32(0, out, size + sizeof(uint32_t))) SlErrorCorrupt("Bad checksum");
+		if (tmp[0] != rttd_lzo_adler32(0, out, size + sizeof(uint32_t))) SlErrorCorrupt("Bad checksum");
 
 		/* Decompress */
-		int ret = lzo1x_decompress_safe(out + sizeof(uint32_t) * 1, size, buf, &len, nullptr);
-		if (ret != LZO_E_OK) SlError(STR_GAME_SAVELOAD_ERROR_FILE_NOT_READABLE);
+		if (!rttd_lzo_decompress(out + sizeof(uint32_t) * 1, size, buf, ssize, &len)) SlError(STR_GAME_SAVELOAD_ERROR_FILE_NOT_READABLE);
 		return len;
 	}
 };
@@ -2531,23 +2520,19 @@ struct LZOSaveFilter : SaveFilter {
 	 */
 	LZOSaveFilter(std::shared_ptr<SaveFilter> chain, uint8_t) : SaveFilter(std::move(chain))
 	{
-		if (lzo_init() != LZO_E_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "cannot initialize compressor");
 	}
 
 	void Write(const uint8_t *buf, size_t size) override
 	{
-		const lzo_bytep in = buf;
-		/* Buffer size is from the LZO docs plus the chunk header size. */
-		uint8_t out[LZO_BUFFER_SIZE + LZO_BUFFER_SIZE / 16 + 64 + 3 + sizeof(uint32_t) * 2];
-		uint8_t wrkmem[LZO1X_1_MEM_COMPRESS];
-		lzo_uint outlen;
+		const uint8_t *in = buf;
+		uint8_t out[LZO_OUT_BUFFER_SIZE];
 
 		do {
 			/* Compress up to LZO_BUFFER_SIZE bytes at once. */
-			lzo_uint len = size > LZO_BUFFER_SIZE ? LZO_BUFFER_SIZE : static_cast<lzo_uint>(size);
-			lzo1x_1_compress(in, len, out + sizeof(uint32_t) * 2, &outlen, wrkmem);
+			size_t len = std::min<size_t>(size, LZO_BUFFER_SIZE);
+			size_t outlen = rttd_lzo_compress(in, len, out + sizeof(uint32_t) * 2, sizeof(out) - sizeof(uint32_t) * 2);
 			((uint32_t*)out)[1] = TO_BE32(static_cast<uint32_t>(outlen));
-			((uint32_t*)out)[0] = TO_BE32(lzo_adler32(0, out + sizeof(uint32_t), outlen + sizeof(uint32_t)));
+			((uint32_t*)out)[0] = TO_BE32(rttd_lzo_adler32(0, out + sizeof(uint32_t), outlen + sizeof(uint32_t)));
 			this->chain->Write(out, outlen + sizeof(uint32_t) * 2);
 
 			/* Move to next data chunk. */
@@ -2556,8 +2541,6 @@ struct LZOSaveFilter : SaveFilter {
 		} while (size > 0);
 	}
 };
-
-#endif /* WITH_LZO */
 
 /*********************************************
  ******** START OF NOCOMP CODE (uncompressed)*
@@ -2596,57 +2579,73 @@ struct NoCompSaveFilter : SaveFilter {
 };
 
 /********************************************
- ********** START OF ZLIB CODE **************
+ ****** START OF ZLIB AND LZMA CODE *********
  ********************************************/
 
-#if defined(WITH_ZLIB)
+/* The zlib and LZMA codecs are driven from Rust: rust/openrttd/src/saveload/compression.rs. */
 
-/** Filter using Zlib compression. */
-struct ZlibLoadFilter : LoadFilter {
-	z_stream z{}; ///< Stream state we are reading from.
+/** Compression methods understood by rttd_codec_new. */
+enum class RttdCodecMethod : uint8_t {
+	Zlib = 1,
+	Lzma = 2,
+};
+
+/** Return values of rttd_codec_step. */
+static constexpr int RTTD_CODEC_OK = 0;
+static constexpr int RTTD_CODEC_STREAM_END = 1;
+
+/** Owning handle to a Rust codec. */
+struct RttdCodecDeleter {
+	void operator()(RttdCodec *codec) const { rttd_codec_free(codec); }
+};
+using RttdCodecPtr = std::unique_ptr<RttdCodec, RttdCodecDeleter>;
+
+/** Load filter decompressing a zlib or LZMA stream. */
+template <RttdCodecMethod Tmethod>
+struct RustCodecLoadFilter : LoadFilter {
+	RttdCodecPtr codec; ///< Decoder state.
 	uint8_t fread_buf[MEMORY_CHUNK_SIZE]; ///< Buffer for reading from the file.
+	size_t fread_pos = 0; ///< First unconsumed byte in fread_buf.
+	size_t fread_len = 0; ///< Number of valid bytes in fread_buf.
 
 	/**
 	 * Initialise this filter.
 	 * @param chain The next filter in this chain.
 	 */
-	ZlibLoadFilter(std::shared_ptr<LoadFilter> chain) : LoadFilter(std::move(chain))
+	RustCodecLoadFilter(std::shared_ptr<LoadFilter> chain) : LoadFilter(std::move(chain)), codec(rttd_codec_new(to_underlying(Tmethod), false, 0))
 	{
-		if (inflateInit(&this->z) != Z_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "cannot initialize decompressor");
-	}
-
-	/** Clean everything up. */
-	~ZlibLoadFilter() override
-	{
-		inflateEnd(&this->z);
+		if (this->codec == nullptr) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "cannot initialize decompressor");
 	}
 
 	size_t Read(uint8_t *buf, size_t size) override
 	{
-		this->z.next_out  = buf;
-		this->z.avail_out = static_cast<uint>(size);
+		size_t total = 0;
 
 		do {
 			/* read more bytes from the file? */
-			if (this->z.avail_in == 0) {
-				this->z.next_in = this->fread_buf;
-				this->z.avail_in = static_cast<uint>(this->chain->Read(this->fread_buf, sizeof(this->fread_buf)));
+			if (this->fread_pos == this->fread_len) {
+				this->fread_pos = 0;
+				this->fread_len = this->chain->Read(this->fread_buf, sizeof(this->fread_buf));
 			}
 
-			/* inflate the data */
-			int r = inflate(&this->z, 0);
-			if (r == Z_STREAM_END) break;
+			size_t consumed = 0;
+			size_t produced = 0;
+			int r = rttd_codec_step(this->codec.get(), this->fread_buf + this->fread_pos, this->fread_len - this->fread_pos, &consumed, buf + total, size - total, &produced, false);
+			this->fread_pos += consumed;
+			total += produced;
+			if (r == RTTD_CODEC_STREAM_END) break;
 
-			if (r != Z_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "inflate() failed");
-		} while (this->z.avail_out != 0);
+			if (r != RTTD_CODEC_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "decompression failed");
+		} while (total != size);
 
-		return size - this->z.avail_out;
+		return total;
 	}
 };
 
-/** Filter using Zlib compression. */
-struct ZlibSaveFilter : SaveFilter {
-	z_stream z{}; ///< Stream state we are writing to.
+/** Save filter compressing into a zlib or LZMA stream. */
+template <RttdCodecMethod Tmethod>
+struct RustCodecSaveFilter : SaveFilter {
+	RttdCodecPtr codec; ///< Encoder state.
 	uint8_t fwrite_buf[MEMORY_CHUNK_SIZE]; ///< Buffer for writing to the file.
 
 	/**
@@ -2654,182 +2653,52 @@ struct ZlibSaveFilter : SaveFilter {
 	 * @param chain             The next filter in this chain.
 	 * @param compression_level The requested level of compression.
 	 */
-	ZlibSaveFilter(std::shared_ptr<SaveFilter> chain, uint8_t compression_level) : SaveFilter(std::move(chain))
+	RustCodecSaveFilter(std::shared_ptr<SaveFilter> chain, uint8_t compression_level) : SaveFilter(std::move(chain)), codec(rttd_codec_new(to_underlying(Tmethod), true, compression_level))
 	{
-		if (deflateInit(&this->z, compression_level) != Z_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "cannot initialize compressor");
-	}
-
-	/** Clean up what we allocated. */
-	~ZlibSaveFilter() override
-	{
-		deflateEnd(&this->z);
-	}
-
-	/**
-	 * Helper loop for writing the data.
-	 * @param p    The bytes to write.
-	 * @param len  Amount of bytes to write.
-	 * @param mode Mode for deflate.
-	 */
-	void WriteLoop(const uint8_t *p, size_t len, int mode)
-	{
-		uint n;
-		this->z.next_in = const_cast<uint8_t *>(p); // zlib does not modify the data, but is non-const for legacy reasons
-		this->z.avail_in = static_cast<uInt>(len);
-		do {
-			this->z.next_out = this->fwrite_buf;
-			this->z.avail_out = sizeof(this->fwrite_buf);
-
-			/**
-			 * For the poor next soul who sees many valgrind warnings of the
-			 * "Conditional jump or move depends on uninitialised value(s)" kind:
-			 * According to the author of zlib it is not a bug and it won't be fixed.
-			 * http://groups.google.com/group/comp.compression/browse_thread/thread/b154b8def8c2a3ef/cdf9b8729ce17ee2
-			 * [Mark Adler, Feb 24 2004, 'zlib-1.2.1 valgrind warnings' in the newsgroup comp.compression]
-			 */
-			int r = deflate(&this->z, mode);
-
-			/* bytes were emitted? */
-			if ((n = sizeof(this->fwrite_buf) - this->z.avail_out) != 0) {
-				this->chain->Write(this->fwrite_buf, n);
-			}
-			if (r == Z_STREAM_END) break;
-
-			if (r != Z_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "zlib returned error code");
-		} while (this->z.avail_in || !this->z.avail_out);
-	}
-
-	void Write(const uint8_t *buf, size_t size) override
-	{
-		this->WriteLoop(buf, size, 0);
-	}
-
-	void Finish() override
-	{
-		this->WriteLoop(nullptr, 0, Z_FINISH);
-		this->chain->Finish();
-	}
-};
-
-#endif /* WITH_ZLIB */
-
-/********************************************
- ********** START OF LZMA CODE **************
- ********************************************/
-
-#if defined(WITH_LIBLZMA)
-
-/**
- * Have a copy of an initialised LZMA stream. We need this as it's
- * impossible to "re"-assign LZMA_STREAM_INIT to a variable in some
- * compilers, i.e. LZMA_STREAM_INIT can't be used to set something.
- * This var has to be used instead.
- */
-static const lzma_stream _lzma_init = LZMA_STREAM_INIT;
-
-/** Filter without any compression. */
-struct LZMALoadFilter : LoadFilter {
-	lzma_stream lzma;                  ///< Stream state that we are reading from.
-	uint8_t fread_buf[MEMORY_CHUNK_SIZE]; ///< Buffer for reading from the file.
-
-	/**
-	 * Initialise this filter.
-	 * @param chain The next filter in this chain.
-	 */
-	LZMALoadFilter(std::shared_ptr<LoadFilter> chain) : LoadFilter(std::move(chain)), lzma(_lzma_init)
-	{
-		/* Allow saves up to 256 MB uncompressed */
-		if (lzma_auto_decoder(&this->lzma, 1 << 28, 0) != LZMA_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "cannot initialize decompressor");
-	}
-
-	/** Clean everything up. */
-	~LZMALoadFilter() override
-	{
-		lzma_end(&this->lzma);
-	}
-
-	size_t Read(uint8_t *buf, size_t size) override
-	{
-		this->lzma.next_out  = buf;
-		this->lzma.avail_out = size;
-
-		do {
-			/* read more bytes from the file? */
-			if (this->lzma.avail_in == 0) {
-				this->lzma.next_in  = this->fread_buf;
-				this->lzma.avail_in = this->chain->Read(this->fread_buf, sizeof(this->fread_buf));
-			}
-
-			/* inflate the data */
-			lzma_ret r = lzma_code(&this->lzma, LZMA_RUN);
-			if (r == LZMA_STREAM_END) break;
-			if (r != LZMA_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "liblzma returned error code");
-		} while (this->lzma.avail_out != 0);
-
-		return size - this->lzma.avail_out;
-	}
-};
-
-/** Filter using LZMA compression. */
-struct LZMASaveFilter : SaveFilter {
-	lzma_stream lzma; ///< Stream state that we are writing to.
-	uint8_t fwrite_buf[MEMORY_CHUNK_SIZE]; ///< Buffer for writing to the file.
-
-	/**
-	 * Initialise this filter.
-	 * @param chain             The next filter in this chain.
-	 * @param compression_level The requested level of compression.
-	 */
-	LZMASaveFilter(std::shared_ptr<SaveFilter> chain, uint8_t compression_level) : SaveFilter(std::move(chain)), lzma(_lzma_init)
-	{
-		if (lzma_easy_encoder(&this->lzma, compression_level, LZMA_CHECK_CRC32) != LZMA_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "cannot initialize compressor");
-	}
-
-	/** Clean up what we allocated. */
-	~LZMASaveFilter() override
-	{
-		lzma_end(&this->lzma);
+		if (this->codec == nullptr) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "cannot initialize compressor");
 	}
 
 	/**
 	 * Helper loop for writing the data.
 	 * @param p      The bytes to write.
 	 * @param len    Amount of bytes to write.
-	 * @param action Action for lzma_code.
+	 * @param finish Whether to flush and terminate the stream.
 	 */
-	void WriteLoop(const uint8_t *p, size_t len, lzma_action action)
+	void WriteLoop(const uint8_t *p, size_t len, bool finish)
 	{
-		size_t n;
-		this->lzma.next_in = p;
-		this->lzma.avail_in = len;
-		do {
-			this->lzma.next_out = this->fwrite_buf;
-			this->lzma.avail_out = sizeof(this->fwrite_buf);
-
-			lzma_ret r = lzma_code(&this->lzma, action);
+		for (;;) {
+			size_t consumed = 0;
+			size_t produced = 0;
+			int r = rttd_codec_step(this->codec.get(), p, len, &consumed, this->fwrite_buf, sizeof(this->fwrite_buf), &produced, finish);
+			p += consumed;
+			len -= consumed;
 
 			/* bytes were emitted? */
-			if ((n = sizeof(this->fwrite_buf) - this->lzma.avail_out) != 0) {
-				this->chain->Write(this->fwrite_buf, n);
-			}
-			if (r == LZMA_STREAM_END) break;
-			if (r != LZMA_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "liblzma returned error code");
-		} while (this->lzma.avail_in || !this->lzma.avail_out);
+			if (produced != 0) this->chain->Write(this->fwrite_buf, produced);
+			if (r == RTTD_CODEC_STREAM_END) break;
+			if (r != RTTD_CODEC_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "compression failed");
+
+			/* Without finishing, stop once all input is consumed and the output buffer was not filled. */
+			if (!finish && len == 0 && produced < sizeof(this->fwrite_buf)) break;
+		}
 	}
 
 	void Write(const uint8_t *buf, size_t size) override
 	{
-		this->WriteLoop(buf, size, LZMA_RUN);
+		this->WriteLoop(buf, size, false);
 	}
 
 	void Finish() override
 	{
-		this->WriteLoop(nullptr, 0, LZMA_FINISH);
+		this->WriteLoop(nullptr, 0, true);
 		this->chain->Finish();
 	}
 };
 
-#endif /* WITH_LIBLZMA */
+using ZlibLoadFilter = RustCodecLoadFilter<RttdCodecMethod::Zlib>;
+using ZlibSaveFilter = RustCodecSaveFilter<RttdCodecMethod::Zlib>;
+using LZMALoadFilter = RustCodecLoadFilter<RttdCodecMethod::Lzma>;
+using LZMASaveFilter = RustCodecSaveFilter<RttdCodecMethod::Lzma>;
 
 /*******************************************
  ************* END OF CODE *****************
@@ -2858,32 +2727,20 @@ static const SaveLoadFormatTag SAVEGAME_TAG_LZMA{"OTTX"}; ///< Tag for a game wi
 
 /** The different saveload formats known/understood by OpenTTD. */
 static const SaveLoadFormat _saveload_formats[] = {
-#if defined(WITH_LZO)
 	/* Roughly 75% larger than zlib level 6 at only ~7% of the CPU usage. */
 	{CreateLoadFilter<LZOLoadFilter>, CreateSaveFilter<LZOSaveFilter>, "lzo", SAVEGAME_TAG_LZO, 0, 0, 0},
-#else
-	{nullptr, nullptr, "lzo", SAVEGAME_TAG_LZO, 0, 0, 0},
-#endif
 	/* Roughly 5 times larger at only 1% of the CPU usage over zlib level 6. */
 	{CreateLoadFilter<NoCompLoadFilter>, CreateSaveFilter<NoCompSaveFilter>, "none", SAVEGAME_TAG_NONE, 0, 0, 0},
-#if defined(WITH_ZLIB)
 	/* After level 6 the speed reduction is significant (1.5x to 2.5x slower per level), but the reduction in filesize is
 	 * fairly insignificant (~1% for each step). Lower levels become ~5-10% bigger by each level than level 6 while level
 	 * 1 is "only" 3 times as fast. Level 0 results in uncompressed savegames at about 8 times the cost of "none". */
 	{CreateLoadFilter<ZlibLoadFilter>, CreateSaveFilter<ZlibSaveFilter>, "zlib", SAVEGAME_TAG_ZLIB, 0, 6, 9},
-#else
-	{nullptr, nullptr, "zlib", SAVEGAME_TAG_ZLIB, 0, 0, 0},
-#endif
-#if defined(WITH_LIBLZMA)
 	/* Level 2 compression is speed wise as fast as zlib level 6 compression (old default), but results in ~10% smaller saves.
 	 * Higher compression levels are possible, and might improve savegame size by up to 25%, but are also up to 10 times slower.
 	 * The next significant reduction in file size is at level 4, but that is already 4 times slower. Level 3 is primarily 50%
 	 * slower while not improving the filesize, while level 0 and 1 are faster, but don't reduce savegame size much.
 	 * It's OTTX and not e.g. OTTL because liblzma is part of xz-utils and .tar.xz is preferred over .tar.lzma. */
 	{CreateLoadFilter<LZMALoadFilter>, CreateSaveFilter<LZMASaveFilter>, "lzma", SAVEGAME_TAG_LZMA, 0, 2, 9},
-#else
-	{nullptr, nullptr, "lzma", SAVEGAME_TAG_LZMA, 0, 0, 0},
-#endif
 };
 
 /**

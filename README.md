@@ -1,3 +1,21 @@
+# OpenRTTD
+
+OpenRTTD is an **unofficial** port of [OpenTTD](https://www.openttd.org/) to Rust. It is not affiliated
+with or endorsed by the OpenTTD team.
+
+The port is progressive: the game stays buildable and playable at every step while subsystems move from
+C++ to Rust (`rust/`), and every step is checked to stay bit-identical to the original game
+(same savegames, same simulation). See [RUST_PORT.md](./RUST_PORT.md) for the strategy, the tools and
+the list of ported parts.
+
+OpenRTTD is derived from OpenTTD and distributed under the same licence, the GNU General Public License
+version 2 (see [COPYING.md](./COPYING.md)). All credit for the original game goes to the OpenTTD
+developers ([CREDITS.md](./CREDITS.md)).
+
+The original OpenTTD README follows.
+
+---
+
 # OpenTTD
 
 ## Table of contents

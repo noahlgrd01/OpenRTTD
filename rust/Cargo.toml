@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["openrttd"]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-2.0-only"
+rust-version = "1.85"
+
+# Unwinding across the C++/Rust boundary is undefined behaviour: abort instead.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+debug = 1

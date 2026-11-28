@@ -1,0 +1,69 @@
+# OpenRTTD: Rust port of OpenTTD
+
+OpenRTTD is an unofficial port of [OpenTTD](https://www.openttd.org/) to Rust.
+It is derived from OpenTTD (commit `45f3d1b396`, `16.0-beta5-109`, 2026-11-28) and is
+distributed under the same licence, the **GNU GPL version 2 only** (see `COPYING.md`).
+All original copyrights belong to the OpenTTD developers; see `CREDITS.md`.
+
+## Strategy
+
+The port is progressive ("strangler" approach):
+
+1. The C++ code base stays buildable and playable at every step.
+2. Subsystems are rewritten in Rust in `rust/openrttd`, built as a static library by cargo
+   (`cmake/Rust.cmake`) and linked into the C++ executable.
+3. The C++ functions keep their signatures but forward to Rust through a C ABI
+   (`src/rust/rttd_ffi.h` on the C++ side, `ffi` submodules on the Rust side,
+   all symbols prefixed `rttd_`).
+4. Once every caller of a subsystem lives in Rust, the C++ shim is deleted.
+5. Order: core → map/tiles → savegame → simulation (headless/dedicated) → rendering → GUI →
+   NewGRF → scripts (Squirrel) → network.
+
+Determinism is a hard requirement: game state code must be bit-identical to the C++ version
+(same savegames, network compatibility). C++ signed overflow is treated as wrapping.
+
+## Rules
+
+- Every Rust file carries the GPL-2.0-only header and the OpenTTD copyright notice.
+- Third-party crates must be GPL-2.0-only compatible; enforced with `cargo deny check licenses`
+  (`rust/deny.toml`). Apache-2.0-only, GPL-3 and LGPL-3 crates are **not** allowed.
+- Layout of structs shared across the boundary is `#[repr(C)]` and checked by `static_assert`
+  on the C++ side.
+- Each ported function keeps the C++ unit tests passing and gets Rust unit tests with the same
+  expectations.
+
+## Tools
+
+- `rust/target/release/savtool info <file>`: list the chunks of a savegame (any compression).
+- `rust/target/release/savtool diff <a> <b> [--ignore ID,ID.field]`: compare two savegames chunk by
+  chunk; table chunks are decoded generically and compared field by field.
+- `rust/tools/determinism.sh <reference-openttd> <openrttd-openttd> [ticks] [seeds...]`: run the same
+  headless games with both binaries and compare the resulting savegames. This is the main safety net
+  while game logic moves to Rust.
+- `rust/tools/crosscompat.sh <writer-openttd> <reader-openttd> <workdir>`: savegame compatibility
+  between two builds for every compression format.
+
+The regression tests and the determinism check need a base graphics set; install
+[OpenGFX](https://cdn.openttd.org/opengfx-releases/0.6.0/opengfx-0.6.0-all.zip) (GPL-2.0) in
+`~/.local/share/openttd/baseset/`.
+
+## Building
+
+```
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+cd rust && cargo test        # Rust unit tests
+cd build && ctest            # C++ unit tests and regression (AI / GS) tests
+```
+
+## Change log (GPL-2.0 §2a)
+
+| Date       | C++ origin                                     | Rust module               | State                         |
+|------------|------------------------------------------------|---------------------------|-------------------------------|
+| 2026-11-28 | `src/core/random_func.cpp` (Randomizer, seeds) | `core::random`            | Ported, C++ forwards to Rust  |
+| 2026-11-28 | `src/core/math_func.cpp`                       | `core::math`              | Ported, C++ forwards to Rust  |
+| 2026-11-28 | `src/core/geometry_func.cpp` (maxdim, BoundingRect) | `core::geometry`     | Ported (ResolveRTL stays C++) |
+| 2026-11-28 | `src/map.cpp`, `src/map_func.h` (storage, sizes, distances) | `map`            | Map storage owned by Rust (`rttd_map`); C++ inline accessors read it directly. `GetClosestWaterDistance`, `CountLandTiles` stay C++ |
+| 2026-11-28 | `src/saveload/saveload.cpp` (LZO filters)      | `saveload::lzo`           | New LZO1X codec in Rust; liblzo no longer used for savegames |
+| 2026-11-28 | `src/saveload/saveload.cpp` (zlib/LZMA filters) | `saveload::compression`  | C++ filters drive Rust codecs (flate2, liblzma) |
+| 2026-11-28 | `src/saveload/saveload.cpp` (container, chunks, table headers) | `saveload::container`, `saveload::table` | Read-only Rust implementation, used by `savtool`; the game still loads through C++ |

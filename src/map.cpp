@@ -15,17 +15,10 @@
 
 #include "safeguards.h"
 
-/* static */ uint Map::log_x;     ///< 2^_map_log_x == _map_size_x
-/* static */ uint Map::log_y;     ///< 2^_map_log_y == _map_size_y
-/* static */ uint Map::size_x;    ///< Size of the map along the X
-/* static */ uint Map::size_y;    ///< Size of the map along the Y
-/* static */ uint Map::size;      ///< The number of tiles on the map
-/* static */ uint Map::tile_mask; ///< _map_size - 1 (to mask the mapsize)
-
-/* static */ uint Map::initial_land_count; ///< Initial number of land tiles on the map.
-
-/* static */ std::unique_ptr<Tile::TileBase[]> Tile::base_tiles; ///< Base tiles of the map
-/* static */ std::unique_ptr<Tile::TileExtended[]> Tile::extended_tiles; ///< Extended tiles of the map
+/* The map dimensions and tile arrays live in rttd_map, owned by Rust (rust/openrttd/src/map.rs). */
+static_assert(std::is_standard_layout_v<RttdMapState> && offsetof(RttdMapState, initial_land_count) == 24 && offsetof(RttdMapState, extended_tiles) == offsetof(RttdMapState, base_tiles) + sizeof(void *), "Layout must match map::MapState in Rust");
+static_assert(std::is_trivially_copyable_v<RttdTileBase> && offsetof(RttdTileBase, m2) == 2 && offsetof(RttdTileBase, m5) == 7);
+static_assert(std::is_trivially_copyable_v<RttdTileExtended> && offsetof(RttdTileExtended, m8) == 2);
 
 
 /**
@@ -35,26 +28,10 @@
  */
 /* static */ void Map::Allocate(uint size_x, uint size_y)
 {
-	/* Make sure that the map size is within the limits and that
-	 * size of both axes is a power of 2. */
-	if (!IsInsideMM(size_x, MIN_MAP_SIZE, MAX_MAP_SIZE + 1) ||
-			!IsInsideMM(size_y, MIN_MAP_SIZE, MAX_MAP_SIZE + 1) ||
-			(size_x & (size_x - 1)) != 0 ||
-			(size_y & (size_y - 1)) != 0) {
-		FatalError("Invalid map size");
-	}
-
 	Debug(Facility::Map, Severity::Error, "Allocating map of size {}x{}", size_x, size_y);
 
-	Map::log_x = FindFirstBit(size_x);
-	Map::log_y = FindFirstBit(size_y);
-	Map::size_x = size_x;
-	Map::size_y = size_y;
-	Map::size = size_x * size_y;
-	Map::tile_mask = Map::size - 1;
-
-	Tile::base_tiles = std::make_unique<Tile::TileBase[]>(Map::size);
-	Tile::extended_tiles = std::make_unique<Tile::TileExtended[]>(Map::size);
+	/* Validates that the map size is within the limits and that size of both axes is a power of 2. */
+	if (!rttd_map_allocate(size_x, size_y)) FatalError("Invalid map size");
 
 	AllocateWaterRegions();
 }
@@ -62,15 +39,15 @@
 /* static */ void Map::CountLandTiles()
 {
 	/* Count number of tiles that are land. */
-	Map::initial_land_count = 0;
+	rttd_map.initial_land_count = 0;
 	for (const auto tile : Map::Iterate()) {
-		Map::initial_land_count += IsWaterTile(tile) ? 0 : 1;
+		rttd_map.initial_land_count += IsWaterTile(tile) ? 0 : 1;
 	}
 
 	/* Compensate for default values being set for (or users are most familiar with) at least
 	 * very low sea level. Dividing by 12 adds roughly 8%. */
-	Map::initial_land_count += Map::initial_land_count / 12;
-	Map::initial_land_count = std::min(Map::initial_land_count, Map::size);
+	rttd_map.initial_land_count += rttd_map.initial_land_count / 12;
+	rttd_map.initial_land_count = std::min(rttd_map.initial_land_count, rttd_map.size);
 }
 
 /**
@@ -82,7 +59,7 @@
  */
 TileIndex TileVirtXYClampedToMap(int x, int y)
 {
-	return TileIndex{(static_cast<uint>(Clamp<int>(y / static_cast<int>(TILE_SIZE), 0, Map::MaxY())) << Map::LogX()) + static_cast<uint>(Clamp<int>(x / static_cast<int>(TILE_SIZE), 0, Map::MaxX()))};
+	return TileIndex{rttd_tile_virt_xy_clamped(x, y)};
 }
 
 #ifdef _DEBUG
@@ -118,16 +95,7 @@ TileIndex TileAdd(TileIndex tile, TileIndexDiff offset)
  */
 TileIndex TileAddWrap(TileIndex tile, int addx, int addy)
 {
-	uint x = TileX(tile) + addx;
-	uint y = TileY(tile) + addy;
-
-	/* Disallow void tiles at the north border. */
-	if ((x == 0 || y == 0) && _settings_game.construction.freeform_edges) return INVALID_TILE;
-
-	/* Are we about to wrap? */
-	if (x >= Map::MaxX() || y >= Map::MaxY()) return INVALID_TILE;
-
-	return TileXY(x, y);
+	return TileIndex{rttd_tile_add_wrap(tile.base(), addx, addy, _settings_game.construction.freeform_edges)};
 }
 
 /** 'Lookup table' for tile offsets given an Axis */
@@ -167,9 +135,7 @@ extern const DirectionIndexArray<TileIndexDiffC> _tileoffs_by_dir{{{
  */
 uint DistanceManhattan(TileIndex t0, TileIndex t1)
 {
-	const uint dx = Delta(TileX(t0), TileX(t1));
-	const uint dy = Delta(TileY(t0), TileY(t1));
-	return dx + dy;
+	return rttd_distance_manhattan(t0.base(), t1.base());
 }
 
 
@@ -184,9 +150,7 @@ uint DistanceManhattan(TileIndex t0, TileIndex t1)
  */
 uint DistanceSquare(TileIndex t0, TileIndex t1)
 {
-	const int dx = TileX(t0) - TileX(t1);
-	const int dy = TileY(t0) - TileY(t1);
-	return dx * dx + dy * dy;
+	return rttd_distance_square(t0.base(), t1.base());
 }
 
 
@@ -199,9 +163,7 @@ uint DistanceSquare(TileIndex t0, TileIndex t1)
  */
 uint DistanceMax(TileIndex t0, TileIndex t1)
 {
-	const uint dx = Delta(TileX(t0), TileX(t1));
-	const uint dy = Delta(TileY(t0), TileY(t1));
-	return std::max(dx, dy);
+	return rttd_distance_max(t0.base(), t1.base());
 }
 
 
@@ -215,9 +177,7 @@ uint DistanceMax(TileIndex t0, TileIndex t1)
  */
 uint DistanceMaxPlusManhattan(TileIndex t0, TileIndex t1)
 {
-	const uint dx = Delta(TileX(t0), TileX(t1));
-	const uint dy = Delta(TileY(t0), TileY(t1));
-	return dx > dy ? 2 * dx + dy : 2 * dy + dx;
+	return rttd_distance_max_plus_manhattan(t0.base(), t1.base());
 }
 
 /**
@@ -227,13 +187,7 @@ uint DistanceMaxPlusManhattan(TileIndex t0, TileIndex t1)
  */
 uint DistanceFromEdge(TileIndex tile)
 {
-	const uint xl = TileX(tile);
-	const uint yl = TileY(tile);
-	const uint xh = Map::SizeX() - 1 - xl;
-	const uint yh = Map::SizeY() - 1 - yl;
-	const uint minl = std::min(xl, yl);
-	const uint minh = std::min(xh, yh);
-	return std::min(minl, minh);
+	return rttd_distance_from_edge(tile.base());
 }
 
 /**
@@ -244,13 +198,8 @@ uint DistanceFromEdge(TileIndex tile)
  */
 uint DistanceFromEdgeDir(TileIndex tile, DiagDirection dir)
 {
-	switch (dir) {
-		case DiagDirection::NE: return             TileX(tile) - (_settings_game.construction.freeform_edges ? 1 : 0);
-		case DiagDirection::NW: return             TileY(tile) - (_settings_game.construction.freeform_edges ? 1 : 0);
-		case DiagDirection::SW: return Map::MaxX() - TileX(tile) - 1;
-		case DiagDirection::SE: return Map::MaxY() - TileY(tile) - 1;
-		default: NOT_REACHED();
-	}
+	assert(IsValidDiagDirection(dir));
+	return rttd_distance_from_edge_dir(tile.base(), to_underlying(dir), _settings_game.construction.freeform_edges);
 }
 
 /**

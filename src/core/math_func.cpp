@@ -9,6 +9,7 @@
 
 #include "../stdafx.h"
 #include "math_func.hpp"
+#include "../rust/rttd_ffi.h"
 
 #include "../safeguards.h"
 
@@ -18,47 +19,20 @@
  * @param a Dividend.
  * @param b Divisor.
  * @return a/b or (a/b)+1.
+ * @note Implemented in Rust: rust/openrttd/src/core/math.rs.
  */
 int DivideApprox(int a, int b)
 {
-	int random_like = ((a + b) * (a - b)) % b;
-
-	int remainder = a % b;
-
-	int ret = a / b;
-	if (abs(random_like) < abs(remainder)) {
-		ret += ((a < 0) ^ (b < 0)) ? -1 : 1;
-	}
-
-	return ret;
+	return rttd_divide_approx(a, b);
 }
 
 /**
  * Compute the integer square root.
  * @param num Radicand.
  * @return Rounded integer square root.
- * @note Algorithm taken from http://en.wikipedia.org/wiki/Methods_of_computing_square_roots
+ * @note Implemented in Rust: rust/openrttd/src/core/math.rs.
  */
 uint32_t IntSqrt(uint32_t num)
 {
-	uint32_t res = 0;
-	uint32_t bit = 1UL << 30; // Second to top bit number.
-
-	/* 'bit' starts at the highest power of four <= the argument. */
-	while (bit > num) bit >>= 2;
-
-	while (bit != 0) {
-		if (num >= res + bit) {
-			num -= res + bit;
-			res = (res >> 1) + bit;
-		} else {
-			res >>= 1;
-		}
-		bit >>= 2;
-	}
-
-	/* Arithmetic rounding to nearest integer. */
-	if (num > res) res++;
-
-	return res;
+	return rttd_int_sqrt(num);
 }

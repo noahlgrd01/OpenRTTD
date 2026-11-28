@@ -1,0 +1,13 @@
+# Licence policy for OpenRTTD (GPL-2.0-only).
+# Apache-2.0 alone is NOT compatible with GPL-2.0-only; dual MIT/Apache crates are fine (MIT is picked).
+# GPL-3.0, LGPL-3.0 and AGPL are not compatible either.
+[licenses]
+allow = [
+    "GPL-2.0-only", "GPL-2.0-or-later", "LGPL-2.1-only", "LGPL-2.1-or-later",
+    "MIT", "BSD-2-Clause", "BSD-3-Clause", "Zlib", "ISC", "Unicode-3.0", "CC0-1.0", "BSL-1.0",
+]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
