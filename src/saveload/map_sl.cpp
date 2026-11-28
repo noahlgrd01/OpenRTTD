@@ -16,8 +16,12 @@
 #include "../map_func.h"
 #include "../core/bitmath_func.hpp"
 #include "../fios.h"
+#include "../rust/rttd_ffi.h"
 
 #include "../safeguards.h"
+
+extern SaveLoadVersion _sl_version; ///< The version of the savegame being loaded.
+extern const SaveLoadVersion SAVEGAME_VERSION; ///< The version of savegames written by this build.
 
 static uint32_t _map_dim_x;
 static uint32_t _map_dim_y;
@@ -67,304 +71,78 @@ struct MAPSChunkHandler : ChunkHandler {
 
 static constexpr uint MAP_SL_BUF_SIZE = MIN_MAP_SIZE * MIN_MAP_SIZE; ///< Buffer size for saving/loading the map array. Sized to the smallest map.
 
-struct MAPTChunkHandler : ChunkHandler {
-	MAPTChunkHandler() : ChunkHandler("MAPT", ChunkType::Riff) {}
-
-	void Load() const override
-	{
-		std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		for (TileIndex i{}; i != size;) {
-			SlCopy<VarFileType::U8>(buf);
-			for (auto b : buf) Tile(i++).type() = b;
-		}
-	}
-
-	void Save() const override
-	{
-		std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		SlSetLength(size);
-		for (TileIndex i{}; i != size;) {
-			for (auto &b : buf) b = Tile(i++).type();
-			SlCopy<VarFileType::U8>(buf);
-		}
-	}
+/** Map layers, in the order of Layer::ALL in rust/openrttd/src/saveload/map_chunks.rs. */
+enum class RttdMapLayer : uint8_t {
+	Type, ///< Tile::type(), chunk MAPT.
+	Height, ///< Tile::height(), chunk MAPH.
+	M1, ///< Tile::m1(), chunk MAPO.
+	M2, ///< Tile::m2(), chunk MAP2.
+	M3, ///< Tile::m3(), chunk M3LO.
+	M4, ///< Tile::m4(), chunk M3HI.
+	M5, ///< Tile::m5(), chunk MAP5.
+	M6, ///< Tile::m6(), chunk MAPE.
+	M7, ///< Tile::m7(), chunk MAP7.
+	M8, ///< Tile::m8(), chunk MAP8.
 };
 
-struct MAPHChunkHandler : ChunkHandler {
-	MAPHChunkHandler() : ChunkHandler("MAPH", ChunkType::Riff) {}
+/**
+ * Chunk holding one layer of the map. The encoding, including the formats of older savegames,
+ * is implemented in Rust (rust/openrttd/src/saveload/map_chunks.rs); this handler only moves the bytes.
+ * @tparam Tlayer The map layer stored in this chunk.
+ */
+template <RttdMapLayer Tlayer>
+struct MapLayerChunkHandler : ChunkHandler {
+	/**
+	 * Create the handler.
+	 * @param id The chunk id.
+	 */
+	MapLayerChunkHandler(ChunkId id) : ChunkHandler(id, ChunkType::Riff) {}
 
 	void Load() const override
 	{
 		std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
+		size_t remaining = rttd_map_layer_file_size(to_underlying(Tlayer), to_underlying(_sl_version));
+		if (remaining != SlGetFieldLength()) SlErrorCorrupt("Map layer size does not match the map size");
 
-		for (TileIndex i{}; i != size;) {
-			SlCopy<VarFileType::U8>(buf);
-			for (auto b : buf) Tile(i++).height() = b;
+		uint32_t tile = 0;
+		while (remaining != 0) {
+			size_t n = std::min<size_t>(remaining, buf.size());
+			SlCopy(buf.data(), n, VarTypes::U8);
+			uint32_t decoded = rttd_map_decode_layer(to_underlying(Tlayer), tile, buf.data(), n, to_underlying(_sl_version));
+			if (decoded == UINT32_MAX) SlErrorCorrupt("Map layer larger than the map");
+			tile += decoded;
+			remaining -= n;
 		}
 	}
 
 	void Save() const override
 	{
 		std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
+		size_t total = rttd_map_layer_file_size(to_underlying(Tlayer), to_underlying(SAVEGAME_VERSION));
+		size_t bytes_per_tile = total / Map::Size();
 
-		SlSetLength(size);
-		for (TileIndex i{}; i != size;) {
-			for (auto &b : buf) b = Tile(i++).height();
-			SlCopy<VarFileType::U8>(buf);
-		}
-	}
-};
-
-struct MAPOChunkHandler : ChunkHandler {
-	MAPOChunkHandler() : ChunkHandler("MAPO", ChunkType::Riff) {}
-
-	void Load() const override
-	{
-		std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		for (TileIndex i{}; i != size;) {
-			SlCopy<VarFileType::U8>(buf);
-			for (auto b : buf) Tile(i++).m1() = b;
-		}
-	}
-
-	void Save() const override
-	{
-		std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		SlSetLength(size);
-		for (TileIndex i{}; i != size;) {
-			for (auto &b : buf) b = Tile(i++).m1();
-			SlCopy<VarFileType::U8>(buf);
-		}
-	}
-};
-
-struct MAP2ChunkHandler : ChunkHandler {
-	MAP2ChunkHandler() : ChunkHandler("MAP2", ChunkType::Riff) {}
-
-	void Load() const override
-	{
-		std::array<uint16_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		for (TileIndex i{}; i != size;) {
-			SlCopy(buf.data(), MAP_SL_BUF_SIZE,
-				/* In those versions the m2 was 8 bits */
-				IsSavegameVersionBefore(SaveLoadVersion::BigMap) ? VarType{VarFileType::U8, VarMemType::U16} : VarTypes::U16
-			);
-			for (auto b : buf) Tile(i++).m2() = b;
-		}
-	}
-
-	void Save() const override
-	{
-		std::array<uint16_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		SlSetLength(static_cast<uint32_t>(size) * sizeof(uint16_t));
-		for (TileIndex i{}; i != size;) {
-			for (auto &b : buf) b = Tile(i++).m2();
-			SlCopy<VarFileType::U16>(buf);
-		}
-	}
-};
-
-struct M3LOChunkHandler : ChunkHandler {
-	M3LOChunkHandler() : ChunkHandler("M3LO", ChunkType::Riff) {}
-
-	void Load() const override
-	{
-		std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		for (TileIndex i{}; i != size;) {
-			SlCopy<VarFileType::U8>(buf);
-			for (auto b : buf) Tile(i++).m3() = b;
-		}
-	}
-
-	void Save() const override
-	{
-		std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		SlSetLength(size);
-		for (TileIndex i{}; i != size;) {
-			for (auto &b : buf) b = Tile(i++).m3();
-			SlCopy<VarFileType::U8>(buf);
-		}
-	}
-};
-
-struct M3HIChunkHandler : ChunkHandler {
-	M3HIChunkHandler() : ChunkHandler("M3HI", ChunkType::Riff) {}
-
-	void Load() const override
-	{
-		std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		for (TileIndex i{}; i != size;) {
-			SlCopy<VarFileType::U8>(buf);
-			for (auto b : buf) Tile(i++).m4() = b;
-		}
-	}
-
-	void Save() const override
-	{
-		std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		SlSetLength(size);
-		for (TileIndex i{}; i != size;) {
-			for (auto &b : buf) b = Tile(i++).m4();
-			SlCopy<VarFileType::U8>(buf);
-		}
-	}
-};
-
-struct MAP5ChunkHandler : ChunkHandler {
-	MAP5ChunkHandler() : ChunkHandler("MAP5", ChunkType::Riff) {}
-
-	void Load() const override
-	{
-		std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		for (TileIndex i{}; i != size;) {
-			SlCopy<VarFileType::U8>(buf);
-			for (auto b : buf) Tile(i++).m5() = b;
-		}
-	}
-
-	void Save() const override
-	{
-		std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		SlSetLength(size);
-		for (TileIndex i{}; i != size;) {
-			for (auto &b : buf) b = Tile(i++).m5();
-			SlCopy<VarFileType::U8>(buf);
-		}
-	}
-};
-
-struct MAPEChunkHandler : ChunkHandler {
-	MAPEChunkHandler() : ChunkHandler("MAPE", ChunkType::Riff) {}
-
-	void Load() const override
-	{
-		uint size = Map::Size();
-
-		if (IsSavegameVersionBefore(SaveLoadVersion::BridgeWormhole)) {
-			/* Since this loads 4 tiles per read byte, amend the buffer size to suit. */
-			std::array<uint8_t, MAP_SL_BUF_SIZE / 4> buf;
-			for (TileIndex i{}; i != size;) {
-				SlCopy<VarFileType::U8>(buf);
-				for (auto b : buf) {
-					Tile(i++).m6() = GB(b, 0, 2);
-					Tile(i++).m6() = GB(b, 2, 2);
-					Tile(i++).m6() = GB(b, 4, 2);
-					Tile(i++).m6() = GB(b, 6, 2);
-				}
-			}
-		} else {
-			std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-			for (TileIndex i{}; i != size;) {
-				SlCopy<VarFileType::U8>(buf);
-				for (auto b : buf) Tile(i++).m6() = b;
-			}
-		}
-	}
-
-	void Save() const override
-	{
-		std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		SlSetLength(size);
-		for (TileIndex i{}; i != size;) {
-			for (auto &b : buf) b = Tile(i++).m6();
-			SlCopy<VarFileType::U8>(buf);
-		}
-	}
-};
-
-struct MAP7ChunkHandler : ChunkHandler {
-	MAP7ChunkHandler() : ChunkHandler("MAP7", ChunkType::Riff) {}
-
-	void Load() const override
-	{
-		std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		for (TileIndex i{}; i != size;) {
-			SlCopy<VarFileType::U8>(buf);
-			for (auto b : buf) Tile(i++).m7() = b;
-		}
-	}
-
-	void Save() const override
-	{
-		std::array<uint8_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		SlSetLength(size);
-		for (TileIndex i{}; i != size;) {
-			for (auto &b : buf) b = Tile(i++).m7();
-			SlCopy<VarFileType::U8>(buf);
-		}
-	}
-};
-
-struct MAP8ChunkHandler : ChunkHandler {
-	MAP8ChunkHandler() : ChunkHandler("MAP8", ChunkType::Riff) {}
-
-	void Load() const override
-	{
-		std::array<uint16_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		for (TileIndex i{}; i != size;) {
-			SlCopy<VarFileType::U16>(buf);
-			for (auto b : buf) Tile(i++).m8() = b;
-		}
-	}
-
-	void Save() const override
-	{
-		std::array<uint16_t, MAP_SL_BUF_SIZE> buf;
-		uint size = Map::Size();
-
-		SlSetLength(static_cast<uint32_t>(size) * sizeof(uint16_t));
-		for (TileIndex i{}; i != size;) {
-			for (auto &b : buf) b = Tile(i++).m8();
-			SlCopy<VarFileType::U16>(buf);
+		SlSetLength(total);
+		uint32_t tile = 0;
+		for (size_t written = 0; written != total;) {
+			size_t n = rttd_map_encode_layer(to_underlying(Tlayer), tile, buf.data(), buf.size());
+			SlCopy(buf.data(), n, VarTypes::U8);
+			tile += static_cast<uint32_t>(n / bytes_per_tile);
+			written += n;
 		}
 	}
 };
 
 static const MAPSChunkHandler MAPS;
-static const MAPTChunkHandler MAPT;
-static const MAPHChunkHandler MAPH;
-static const MAPOChunkHandler MAPO;
-static const MAP2ChunkHandler MAP2;
-static const M3LOChunkHandler M3LO;
-static const M3HIChunkHandler M3HI;
-static const MAP5ChunkHandler MAP5;
-static const MAPEChunkHandler MAPE;
-static const MAP7ChunkHandler MAP7;
-static const MAP8ChunkHandler MAP8;
+static const MapLayerChunkHandler<RttdMapLayer::Type> MAPT{ChunkId{"MAPT"}};
+static const MapLayerChunkHandler<RttdMapLayer::Height> MAPH{ChunkId{"MAPH"}};
+static const MapLayerChunkHandler<RttdMapLayer::M1> MAPO{ChunkId{"MAPO"}};
+static const MapLayerChunkHandler<RttdMapLayer::M2> MAP2{ChunkId{"MAP2"}};
+static const MapLayerChunkHandler<RttdMapLayer::M3> M3LO{ChunkId{"M3LO"}};
+static const MapLayerChunkHandler<RttdMapLayer::M4> M3HI{ChunkId{"M3HI"}};
+static const MapLayerChunkHandler<RttdMapLayer::M5> MAP5{ChunkId{"MAP5"}};
+static const MapLayerChunkHandler<RttdMapLayer::M6> MAPE{ChunkId{"MAPE"}};
+static const MapLayerChunkHandler<RttdMapLayer::M7> MAP7{ChunkId{"MAP7"}};
+static const MapLayerChunkHandler<RttdMapLayer::M8> MAP8{ChunkId{"MAP8"}};
 static const ChunkHandlerRef map_chunk_handlers[] = {
 	MAPS,
 	MAPT,

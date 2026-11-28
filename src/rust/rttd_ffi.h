@@ -86,6 +86,11 @@ RttdCodec *rttd_codec_new(uint8_t method, bool encode, uint8_t level);
 int32_t rttd_codec_step(RttdCodec *codec, const uint8_t *input, size_t in_len, size_t *consumed, uint8_t *output, size_t out_len, size_t *produced, bool finish);
 void rttd_codec_free(RttdCodec *codec);
 
+/* saveload/map_chunks.rs */
+size_t rttd_map_layer_file_size(uint8_t layer, uint16_t sl_version);
+size_t rttd_map_encode_layer(uint8_t layer, uint32_t first_tile, uint8_t *out, size_t out_len);
+uint32_t rttd_map_decode_layer(uint8_t layer, uint32_t first_tile, const uint8_t *data, size_t len, uint16_t sl_version);
+
 }
 
 #endif /* RTTD_FFI_H */

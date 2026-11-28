@@ -47,6 +47,15 @@ The regression tests and the determinism check need a base graphics set; install
 [OpenGFX](https://cdn.openttd.org/opengfx-releases/0.6.0/opengfx-0.6.0-all.zip) (GPL-2.0) in
 `~/.local/share/openttd/baseset/`.
 
+## Known upstream issues
+
+Found by the comparison tools; they exist in the unmodified OpenTTD code and are kept as is for now
+(fixing them would make the reference comparison noisier).
+
+- `BaseConsist::round_trip_time` is not initialised when loading a savegame older than
+  `SaveLoadVersion::DepotUnbunching`: two runs of the same binary on `regression/stationlist/test.sav`
+  save different values. Ignore `VEHS` when comparing runs started from such savegames.
+
 ## Building
 
 ```
@@ -66,4 +75,5 @@ cd build && ctest            # C++ unit tests and regression (AI / GS) tests
 | 2026-11-28 | `src/map.cpp`, `src/map_func.h` (storage, sizes, distances) | `map`            | Map storage owned by Rust (`rttd_map`); C++ inline accessors read it directly. `GetClosestWaterDistance`, `CountLandTiles` stay C++ |
 | 2026-11-28 | `src/saveload/saveload.cpp` (LZO filters)      | `saveload::lzo`           | New LZO1X codec in Rust; liblzo no longer used for savegames |
 | 2026-11-28 | `src/saveload/saveload.cpp` (zlib/LZMA filters) | `saveload::compression`  | C++ filters drive Rust codecs (flate2, liblzma) |
+| 2026-11-28 | `src/saveload/map_sl.cpp` (MAPT…MAP8 layer chunks) | `saveload::map_chunks` | Encoding/decoding in Rust, including old formats; the C++ handler only moves bytes |
 | 2026-11-28 | `src/saveload/saveload.cpp` (container, chunks, table headers) | `saveload::container`, `saveload::table` | Read-only Rust implementation, used by `savtool`; the game still loads through C++ |

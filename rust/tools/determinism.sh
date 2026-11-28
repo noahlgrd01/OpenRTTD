@@ -18,7 +18,7 @@ shift $(( $# >= 3 ? 3 : $# ))
 SEEDS=${*:-"1 12345 987654321"}
 HERE=$(dirname "$(realpath "$0")")
 SAVTOOL=${SAVTOOL:-$HERE/../target/release/savtool}
-WORKDIR=${WORKDIR:-$(mktemp -d)}
+WORKDIR=$(realpath -m "${WORKDIR:-$(mktemp -d)}")
 FORMAT=${FORMAT:-none}
 
 run() { # binary dir seed

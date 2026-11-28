@@ -9,6 +9,9 @@
 
 //! Map chunks (`src/saveload/map_sl.cpp`): MAPS (dimensions) and one RIFF chunk per tile layer.
 
+// `(*(&raw mut rttd_map))` is the required way to access a `static mut` without creating a reference to it.
+#![allow(clippy::deref_addrof)]
+
 use super::container::{Error, Savegame};
 use super::table::{Value, decode_element, parse_header};
 use super::version;
@@ -96,64 +99,134 @@ fn tiles_mut(map: &mut MapState) -> (&mut [TileBase], &mut [TileExtended]) {
     unsafe { (std::slice::from_raw_parts_mut(map.base_tiles, n), std::slice::from_raw_parts_mut(map.extended_tiles, n)) }
 }
 
-/// Serialise a layer as stored in its RIFF chunk (big endian for 16 bit layers).
-pub fn encode_layer(map: &MapState, layer: Layer) -> Vec<u8> {
-    let mut out = Vec::with_capacity(map.size as usize * layer.width());
-    for (b, e) in map.base_tiles().iter().zip(map.extended_tiles()) {
-        let v = layer.get(b, e);
-        if layer.width() == 2 {
-            out.extend_from_slice(&v.to_be_bytes());
+/// How a layer is stored in a savegame of a given version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    /// One byte per tile.
+    U8,
+    /// Big endian 16 bits per tile.
+    U16,
+    /// 2 bits per tile, 4 tiles per byte (m6 before \`BridgeWormhole\`).
+    Packed2,
+}
+
+fn encoding(layer: Layer, sl_version: u16) -> Encoding {
+    match layer {
+        // Before BigMap, m2 was stored as 8 bits.
+        Layer::M2 if sl_version < version::BigMap => Encoding::U8,
+        Layer::M6 if sl_version < version::BridgeWormhole => Encoding::Packed2,
+        _ if layer.width() == 2 => Encoding::U16,
+        _ => Encoding::U8,
+    }
+}
+
+/// Size in bytes of the chunk holding \`layer\` for a map of \`tiles\` tiles.
+pub fn layer_file_size(layer: Layer, tiles: usize, sl_version: u16) -> usize {
+    match encoding(layer, sl_version) {
+        Encoding::U8 => tiles,
+        Encoding::U16 => tiles * 2,
+        Encoding::Packed2 => tiles / 4,
+    }
+}
+
+/// Serialise the tiles starting at \`first_tile\` into \`out\`, in the current format.
+/// Returns the number of tiles written (as many as fit in \`out\`, up to the end of the map).
+pub fn encode_layer_range(map: &MapState, layer: Layer, first_tile: usize, out: &mut [u8]) -> usize {
+    let base = map.base_tiles();
+    let ext = map.extended_tiles();
+    let w = layer.width();
+    let n = (out.len() / w).min(base.len().saturating_sub(first_tile));
+    for i in 0..n {
+        let v = layer.get(&base[first_tile + i], &ext[first_tile + i]);
+        if w == 2 {
+            out[2 * i..2 * i + 2].copy_from_slice(&v.to_be_bytes());
         } else {
-            out.push(v as u8);
+            out[i] = v as u8;
         }
     }
+    n
+}
+
+/// Load the tiles starting at \`first_tile\` from \`data\`, a slice of the layer chunk in the encoding of
+/// \`sl_version\`. Returns the number of tiles loaded.
+pub fn decode_layer_range(map: &mut MapState, layer: Layer, first_tile: usize, data: &[u8], sl_version: u16) -> Result<usize, Error> {
+    let (base, ext) = tiles_mut(map);
+    let enc = encoding(layer, sl_version);
+    let n = match enc {
+        Encoding::U8 => data.len(),
+        Encoding::U16 => data.len() / 2,
+        Encoding::Packed2 => data.len() * 4,
+    };
+    if (enc == Encoding::U16 && data.len() % 2 != 0) || first_tile + n > base.len() {
+        return Err(Error::Corrupt(format!("{} is larger than the map", String::from_utf8_lossy(layer.chunk_id()))));
+    }
+    for i in 0..n {
+        let t = first_tile + i;
+        let v = match enc {
+            Encoding::U8 => data[i] as u16,
+            Encoding::U16 => u16::from_be_bytes([data[2 * i], data[2 * i + 1]]),
+            Encoding::Packed2 => ((data[i / 4] >> (2 * (i % 4))) & 3) as u16,
+        };
+        layer.set(&mut base[t], &mut ext[t], v);
+    }
+    Ok(n)
+}
+
+/// Serialise a layer as stored in its RIFF chunk (big endian for 16 bit layers).
+pub fn encode_layer(map: &MapState, layer: Layer) -> Vec<u8> {
+    let mut out = vec![0u8; map.size as usize * layer.width()];
+    encode_layer_range(map, layer, 0, &mut out);
     out
 }
 
 /// Load a layer from its RIFF chunk payload, handling older savegame encodings.
 pub fn decode_layer(map: &mut MapState, layer: Layer, data: &[u8], sl_version: u16) -> Result<(), Error> {
-    let n = map.size as usize;
-    let (base, ext) = tiles_mut(map);
-    let mismatch = |expected: usize| Error::Corrupt(format!("{} has {} bytes, expected {expected}", String::from_utf8_lossy(layer.chunk_id()), data.len()));
-    match layer {
-        // Before BigMap, m2 was stored as 8 bits.
-        Layer::M2 if sl_version < version::BigMap => {
-            if data.len() != n {
-                return Err(mismatch(n));
-            }
-            for i in 0..n {
-                base[i].m2 = data[i] as u16;
-            }
-        }
-        // Before BridgeWormhole, m6 was stored as 2 bits per tile, 4 tiles per byte.
-        Layer::M6 if sl_version < version::BridgeWormhole => {
-            if data.len() * 4 != n {
-                return Err(mismatch(n / 4));
-            }
-            for (i, b) in data.iter().enumerate() {
-                for k in 0..4 {
-                    ext[i * 4 + k].m6 = (b >> (2 * k)) & 3;
-                }
-            }
-        }
-        _ if layer.width() == 2 => {
-            if data.len() != n * 2 {
-                return Err(mismatch(n * 2));
-            }
-            for i in 0..n {
-                layer.set(&mut base[i], &mut ext[i], u16::from_be_bytes([data[2 * i], data[2 * i + 1]]));
-            }
-        }
-        _ => {
-            if data.len() != n {
-                return Err(mismatch(n));
-            }
-            for i in 0..n {
-                layer.set(&mut base[i], &mut ext[i], data[i] as u16);
-            }
+    let expected = layer_file_size(layer, map.size as usize, sl_version);
+    if data.len() != expected {
+        return Err(Error::Corrupt(format!("{} has {} bytes, expected {expected}", String::from_utf8_lossy(layer.chunk_id()), data.len())));
+    }
+    decode_layer_range(map, layer, 0, data, sl_version).map(|_| ())
+}
+
+pub mod ffi {
+    use super::{Layer, decode_layer_range, encode_layer_range, layer_file_size};
+    use crate::map::rttd_map;
+    use std::slice;
+
+    fn layer(id: u8) -> Layer {
+        *Layer::ALL.get(id as usize).expect("invalid map layer")
+    }
+
+    /// Size in bytes of the chunk of layer \`id\` (index in \`Layer::ALL\`) for the current map.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rttd_map_layer_file_size(id: u8, sl_version: u16) -> usize {
+        // SAFETY: read-only access to the map dimensions.
+        let size = unsafe { (*(&raw const rttd_map)).size } as usize;
+        layer_file_size(layer(id), size, sl_version)
+    }
+
+    /// Encode tiles from \`first_tile\` into \`out\`; returns the number of bytes written.
+    ///
+    /// # Safety
+    /// \`out\` must be valid for \`out_len\` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_map_encode_layer(id: u8, first_tile: u32, out: *mut u8, out_len: usize) -> usize {
+        let l = layer(id);
+        unsafe { encode_layer_range(&*(&raw const rttd_map), l, first_tile as usize, slice::from_raw_parts_mut(out, out_len)) * l.width() }
+    }
+
+    /// Decode a slice of a layer chunk into the tiles from \`first_tile\`; returns the number of tiles
+    /// decoded, or \`u32::MAX\` when the data does not fit the map.
+    ///
+    /// # Safety
+    /// \`data\` must be valid for \`len\` bytes; the map must not be accessed concurrently.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_map_decode_layer(id: u8, first_tile: u32, data: *const u8, len: usize, sl_version: u16) -> u32 {
+        unsafe {
+            decode_layer_range(&mut *(&raw mut rttd_map), layer(id), first_tile as usize, slice::from_raw_parts(data, len), sl_version)
+                .map_or(u32::MAX, |n| n as u32)
         }
     }
-    Ok(())
 }
 
 /// Read the map dimensions from the MAPS chunk (table format, `RiffToArray` and later).

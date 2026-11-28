@@ -43,6 +43,7 @@ jobs:
         cargo deny check licenses
 
   game:
+    # Headless (dedicated) builds: the runners have no SDL3, and the tests use the null drivers.
     name: Build, tests and determinism
     runs-on: ubuntu-latest
     steps:
@@ -69,14 +70,14 @@ jobs:
         rm opengfx-all.zip
     - name: Build OpenRTTD
       run: |
-        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPTION_DEDICATED=ON
         cmake --build build --target openttd openttd_test regression_files
     - name: Unit and regression tests
       run: ctest --test-dir build --timeout 600
     - name: Build the OpenTTD reference
       run: |
         git worktree add ../reference "$REFERENCE_TAG"
-        cmake -S ../reference -B ../build-ref -G Ninja -DCMAKE_BUILD_TYPE=Release
+        cmake -S ../reference -B ../build-ref -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPTION_DEDICATED=ON
         cmake --build ../build-ref --target openttd
     - name: Determinism
       run: |
