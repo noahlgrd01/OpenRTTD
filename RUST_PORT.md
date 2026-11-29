@@ -76,4 +76,5 @@ cd build && ctest            # C++ unit tests and regression (AI / GS) tests
 | 2026-11-28 | `src/saveload/saveload.cpp` (LZO filters)      | `saveload::lzo`           | New LZO1X codec in Rust; liblzo no longer used for savegames |
 | 2026-11-28 | `src/saveload/saveload.cpp` (zlib/LZMA filters) | `saveload::compression`  | C++ filters drive Rust codecs (flate2, liblzma) |
 | 2026-11-28 | `src/saveload/map_sl.cpp` (MAPT…MAP8 layer chunks) | `saveload::map_chunks` | Encoding/decoding in Rust, including old formats; the C++ handler only moves bytes |
+| 2026-11-29 | `src/saveload/saveload.cpp` (`ReadBuffer`, `MemoryDumper`, byte/integer/gamma primitives, `SlCopyBytes`, `SlSkipBytes`) | `saveload::stream` | Savegame byte streams in Rust; sources/sinks stay C++ filters, reached through callbacks (C++ exceptions are caught at the boundary and rethrown) |
 | 2026-11-28 | `src/saveload/saveload.cpp` (container, chunks, table headers) | `saveload::container`, `saveload::table` | Read-only Rust implementation, used by `savtool`; the game still loads through C++ |

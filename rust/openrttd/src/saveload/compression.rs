@@ -96,14 +96,22 @@ impl Codec {
                 let action = if finish { Action::Finish } else { Action::Run };
                 match s.process(input, output, action) {
                     Ok(liblzma::stream::Status::StreamEnd) => StepResult::StreamEnd,
+                    // The crate reports LZMA_BUF_ERROR (no progress possible, e.g. truncated input) as MemNeeded;
+                    // the C++ code treated it as an error.
+                    Ok(liblzma::stream::Status::MemNeeded) | Err(_) => StepResult::Error,
                     Ok(_) => StepResult::Ok,
-                    Err(_) => StepResult::Error,
                 }
             }
         };
         self.finished = res == StepResult::StreamEnd;
         let (in1, out1) = self.totals();
-        (res, (in1 - in0) as usize, (out1 - out0) as usize)
+        let (consumed, produced) = ((in1 - in0) as usize, (out1 - out0) as usize);
+        // A decoder given no input that makes no progress will never finish: the stream is truncated.
+        let decoding = matches!(self.kind, Kind::ZlibDecode(_) | Kind::LzmaDecode(_));
+        if decoding && res == StepResult::Ok && input.is_empty() && produced == 0 && !output.is_empty() {
+            return (StepResult::Error, consumed, produced);
+        }
+        (res, consumed, produced)
     }
 }
 
@@ -191,6 +199,22 @@ mod tests {
             assert!(packed.len() < data.len());
             let unpacked = run(&mut Codec::new(method, false, 0).unwrap(), &packed, false);
             assert_eq!(unpacked, data, "{method:?}");
+        }
+    }
+
+    #[test]
+    fn truncated_streams_are_errors() {
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i * 31 % 247) as u8).collect();
+        for method in [Method::Zlib, Method::Lzma] {
+            let packed = run(&mut Codec::new(method, true, 6).unwrap(), &data, true);
+            let mut dec = Codec::new(method, false, 0).unwrap();
+            let mut out = vec![0u8; 1 << 20];
+            let (res, consumed, _) = dec.step(&packed[..packed.len() / 2], &mut out, false);
+            assert_eq!(res, StepResult::Ok, "{method:?}");
+            assert_eq!(consumed, packed.len() / 2);
+            // The source is exhausted: every following step must fail rather than loop forever.
+            let (res, _, _) = dec.step(&[], &mut out, false);
+            assert_eq!(res, StepResult::Error, "{method:?}");
         }
     }
 

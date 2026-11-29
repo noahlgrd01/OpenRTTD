@@ -1318,10 +1318,7 @@ static inline void SlCopy(T &collection)
  * anything with them, discarding them in effect
  * @param length The amount of bytes that is being treated this way
  */
-inline void SlSkipBytes(size_t length)
-{
-	for (; length != 0; length--) SlReadByte();
-}
+void SlSkipBytes(size_t length);
 
 /**
  * Default handler for saving/loading a vector to/from disk.

@@ -13,5 +13,6 @@ pub mod compression;
 pub mod container;
 pub mod lzo;
 pub mod map_chunks;
+pub mod stream;
 pub mod table;
 pub mod version;

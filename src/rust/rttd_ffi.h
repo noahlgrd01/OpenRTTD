@@ -17,6 +17,8 @@ struct Randomizer;
 struct Dimension;
 struct Rect;
 struct RttdCodec; ///< Opaque zlib/LZMA codec (saveload::compression::Codec).
+struct RttdReadBuffer; ///< Opaque savegame read buffer (saveload::stream::ReadBuffer).
+struct RttdMemoryDumper; ///< Opaque savegame memory dumper (saveload::stream::MemoryDumper).
 
 extern "C" {
 
@@ -47,6 +49,29 @@ void rttd_codec_free(RttdCodec *codec);
 size_t rttd_map_layer_file_size(uint8_t layer, uint16_t sl_version);
 size_t rttd_map_encode_layer(uint8_t layer, uint32_t first_tile, uint8_t *out, size_t out_len);
 uint32_t rttd_map_decode_layer(uint8_t layer, uint32_t first_tile, const uint8_t *data, size_t len, uint16_t sl_version);
+
+/* saveload/stream.rs; status codes: 0 ok, 1 end of stream, 2 callback failure, 3 bad gamma. */
+RttdReadBuffer *rttd_read_buffer_new(size_t (*read)(void *ctx, uint8_t *buf, size_t len), void *ctx);
+void rttd_read_buffer_free(RttdReadBuffer *rb);
+int32_t rttd_read_byte(RttdReadBuffer *rb, uint8_t *out);
+int32_t rttd_read_u16(RttdReadBuffer *rb, uint16_t *out);
+int32_t rttd_read_u32(RttdReadBuffer *rb, uint32_t *out);
+int32_t rttd_read_u64(RttdReadBuffer *rb, uint64_t *out);
+int32_t rttd_read_gamma(RttdReadBuffer *rb, uint32_t *out);
+int32_t rttd_read_bytes(RttdReadBuffer *rb, uint8_t *out, size_t len);
+int32_t rttd_read_skip(RttdReadBuffer *rb, size_t len);
+size_t rttd_read_buffer_size(const RttdReadBuffer *rb);
+RttdMemoryDumper *rttd_dumper_new();
+void rttd_dumper_free(RttdMemoryDumper *d);
+void rttd_write_byte(RttdMemoryDumper *d, uint8_t b);
+void rttd_write_u16(RttdMemoryDumper *d, uint16_t v);
+void rttd_write_u32(RttdMemoryDumper *d, uint32_t v);
+void rttd_write_u64(RttdMemoryDumper *d, uint64_t v);
+void rttd_write_gamma(RttdMemoryDumper *d, uint32_t v);
+void rttd_write_bytes(RttdMemoryDumper *d, const uint8_t *data, size_t len);
+size_t rttd_dumper_size(const RttdMemoryDumper *d);
+bool rttd_dumper_flush(const RttdMemoryDumper *d, bool (*write)(void *ctx, const uint8_t *buf, size_t len), void *ctx);
+uint32_t rttd_gamma_length(size_t i);
 
 }
 

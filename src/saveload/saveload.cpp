@@ -93,34 +93,80 @@ enum class NeedLength : uint8_t {
 /** Save in chunks of 128 KiB. */
 static const size_t MEMORY_CHUNK_SIZE = 128 * 1024;
 
+/* The read buffer and the memory dumper are implemented in Rust: rust/openrttd/src/saveload/stream.rs. */
+
+/** Status codes returned by the rttd_read_* functions. */
+enum RttdStreamStatus : int32_t {
+	RTTD_STREAM_OK = 0, ///< Success.
+	RTTD_STREAM_END = 1, ///< The source has no more data.
+	RTTD_STREAM_CALLBACK = 2, ///< The source failed; the exception is kept in ReadBuffer::pending.
+	RTTD_STREAM_BAD_GAMMA = 3, ///< Unsupported gamma encoding.
+};
+
 /** A buffer for reading (and buffering) savegame data. */
 struct ReadBuffer {
-	uint8_t buf[MEMORY_CHUNK_SIZE]; ///< Buffer we're going to read from.
-	uint8_t *bufp = nullptr; ///< Location we're at reading the buffer.
-	uint8_t *bufe = nullptr; ///< End of the buffer we can read from.
 	std::shared_ptr<LoadFilter> reader{}; ///< The filter used to actually read.
-	size_t read = 0; ///< The amount of read bytes so far from the filter.
+	std::exception_ptr pending{}; ///< Exception thrown by the filter, to rethrow once back from Rust.
+	RttdReadBuffer *rb; ///< Rust read buffer.
 
 	/**
 	 * Initialise our variables.
 	 * @param reader The filter to actually read data.
 	 */
-	ReadBuffer(std::shared_ptr<LoadFilter> reader) : reader(std::move(reader))
+	ReadBuffer(std::shared_ptr<LoadFilter> reader) : reader(std::move(reader)), rb(rttd_read_buffer_new(&ReadBuffer::ReadCallback, this))
 	{
+	}
+
+	~ReadBuffer()
+	{
+		rttd_read_buffer_free(this->rb);
+	}
+
+	ReadBuffer(const ReadBuffer &) = delete;
+	ReadBuffer &operator=(const ReadBuffer &) = delete;
+
+	/**
+	 * Source callback for Rust: read from the filter chain. Exceptions must not unwind through Rust, so they are stored.
+	 * @param ctx The ReadBuffer.
+	 * @param buf Destination buffer.
+	 * @param len Size of the buffer.
+	 * @return The number of bytes read, or SIZE_MAX on failure.
+	 */
+	static size_t ReadCallback(void *ctx, uint8_t *buf, size_t len)
+	{
+		ReadBuffer *self = static_cast<ReadBuffer *>(ctx);
+		try {
+			return self->reader->Read(buf, len);
+		} catch (...) {
+			self->pending = std::current_exception();
+			return SIZE_MAX;
+		}
+	}
+
+	/**
+	 * Turn a status code of the Rust side into the matching error.
+	 * @param status The status code.
+	 */
+	void Check(int32_t status)
+	{
+		switch (status) {
+			case RTTD_STREAM_OK: return;
+			case RTTD_STREAM_END: SlErrorCorrupt("Unexpected end of chunk");
+			case RTTD_STREAM_CALLBACK: {
+				std::exception_ptr e = std::exchange(this->pending, nullptr);
+				if (e != nullptr) std::rethrow_exception(e);
+				SlError(STR_GAME_SAVELOAD_ERROR_FILE_NOT_READABLE);
+			}
+			case RTTD_STREAM_BAD_GAMMA: SlErrorCorrupt("Unsupported gamma");
+			default: NOT_REACHED();
+		}
 	}
 
 	inline uint8_t ReadByte()
 	{
-		if (this->bufp == this->bufe) {
-			size_t len = this->reader->Read(this->buf, lengthof(this->buf));
-			if (len == 0) SlErrorCorrupt("Unexpected end of chunk");
-
-			this->read += len;
-			this->bufp = this->buf;
-			this->bufe = this->buf + len;
-		}
-
-		return *this->bufp++;
+		uint8_t b;
+		this->Check(rttd_read_byte(this->rb, &b));
+		return b;
 	}
 
 	/**
@@ -129,16 +175,24 @@ struct ReadBuffer {
 	 */
 	size_t GetSize() const
 	{
-		return this->read - (this->bufe - this->bufp);
+		return rttd_read_buffer_size(this->rb);
 	}
 };
 
 
 /** Container for dumping the savegame (quickly) to memory. */
 struct MemoryDumper {
-	std::vector<std::unique_ptr<uint8_t[]>> blocks{}; ///< Buffer with blocks of allocated memory.
-	uint8_t *buf = nullptr; ///< Buffer we're going to write to.
-	uint8_t *bufe = nullptr; ///< End of the buffer we write to.
+	RttdMemoryDumper *d = rttd_dumper_new(); ///< Rust memory dumper.
+	std::exception_ptr pending{}; ///< Exception thrown by the filter while flushing.
+
+	MemoryDumper() = default;
+	MemoryDumper(const MemoryDumper &) = delete;
+	MemoryDumper &operator=(const MemoryDumper &) = delete;
+
+	~MemoryDumper()
+	{
+		rttd_dumper_free(this->d);
+	}
 
 	/**
 	 * Write a single byte into the dumper.
@@ -146,13 +200,7 @@ struct MemoryDumper {
 	 */
 	inline void WriteByte(uint8_t b)
 	{
-		/* Are we at the end of this chunk? */
-		if (this->buf == this->bufe) {
-			this->buf = this->blocks.emplace_back(std::make_unique<uint8_t[]>(MEMORY_CHUNK_SIZE)).get();
-			this->bufe = this->buf + MEMORY_CHUNK_SIZE;
-		}
-
-		*this->buf++ = b;
+		rttd_write_byte(this->d, b);
 	}
 
 	/**
@@ -161,17 +209,30 @@ struct MemoryDumper {
 	 */
 	void Flush(std::shared_ptr<SaveFilter> writer)
 	{
-		uint i = 0;
-		size_t t = this->GetSize();
+		struct Context {
+			SaveFilter *writer;
+			std::exception_ptr pending;
+		} ctx{writer.get(), nullptr};
 
-		while (t > 0) {
-			size_t to_write = std::min(MEMORY_CHUNK_SIZE, t);
+		auto callback = [](void *c, const uint8_t *buf, size_t len) -> bool {
+			Context *ctx = static_cast<Context *>(c);
+			try {
+				if (buf == nullptr) {
+					ctx->writer->Finish();
+				} else {
+					ctx->writer->Write(buf, len);
+				}
+				return true;
+			} catch (...) {
+				ctx->pending = std::current_exception();
+				return false;
+			}
+		};
 
-			writer->Write(this->blocks[i++].get(), to_write);
-			t -= to_write;
+		if (!rttd_dumper_flush(this->d, callback, &ctx)) {
+			if (ctx.pending != nullptr) std::rethrow_exception(ctx.pending);
+			SlError(STR_GAME_SAVELOAD_ERROR_FILE_NOT_WRITEABLE);
 		}
-
-		writer->Finish();
 	}
 
 	/**
@@ -180,7 +241,7 @@ struct MemoryDumper {
 	 */
 	size_t GetSize() const
 	{
-		return this->blocks.size() * MEMORY_CHUNK_SIZE - (this->bufe - this->buf);
+		return rttd_dumper_size(this->d);
 	}
 };
 
@@ -415,39 +476,38 @@ void SlWriteByte(uint8_t b)
 
 static inline int SlReadUint16()
 {
-	int x = SlReadByte() << 8;
-	return x | SlReadByte();
+	uint16_t v;
+	_sl.reader->Check(rttd_read_u16(_sl.reader->rb, &v));
+	return v;
 }
 
 static inline uint32_t SlReadUint32()
 {
-	uint32_t x = SlReadUint16() << 16;
-	return x | SlReadUint16();
+	uint32_t v;
+	_sl.reader->Check(rttd_read_u32(_sl.reader->rb, &v));
+	return v;
 }
 
 static inline uint64_t SlReadUint64()
 {
-	uint32_t x = SlReadUint32();
-	uint32_t y = SlReadUint32();
-	return static_cast<uint64_t>(x) << 32 | y;
+	uint64_t v;
+	_sl.reader->Check(rttd_read_u64(_sl.reader->rb, &v));
+	return v;
 }
 
 static inline void SlWriteUint16(uint16_t v)
 {
-	SlWriteByte(GB(v, 8, 8));
-	SlWriteByte(GB(v, 0, 8));
+	rttd_write_u16(_sl.dumper->d, v);
 }
 
 static inline void SlWriteUint32(uint32_t v)
 {
-	SlWriteUint16(GB(v, 16, 16));
-	SlWriteUint16(GB(v,  0, 16));
+	rttd_write_u32(_sl.dumper->d, v);
 }
 
 static inline void SlWriteUint64(uint64_t x)
 {
-	SlWriteUint32(static_cast<uint32_t>(x >> 32));
-	SlWriteUint32(static_cast<uint32_t>(x));
+	rttd_write_u64(_sl.dumper->d, x);
 }
 
 /**
@@ -472,27 +532,9 @@ static inline ChunkId SlReadChunkId()
  */
 static uint SlReadSimpleGamma()
 {
-	uint i = SlReadByte();
-	if (HasBit(i, 7)) {
-		i &= ~0x80;
-		if (HasBit(i, 6)) {
-			i &= ~0x40;
-			if (HasBit(i, 5)) {
-				i &= ~0x20;
-				if (HasBit(i, 4)) {
-					i &= ~0x10;
-					if (HasBit(i, 3)) {
-						SlErrorCorrupt("Unsupported gamma");
-					}
-					i = SlReadByte(); // 32 bits only.
-				}
-				i = (i << 8) | SlReadByte();
-			}
-			i = (i << 8) | SlReadByte();
-		}
-		i = (i << 8) | SlReadByte();
-	}
-	return i;
+	uint32_t v;
+	_sl.reader->Check(rttd_read_gamma(_sl.reader->rb, &v));
+	return v;
 }
 
 /**
@@ -514,26 +556,8 @@ static uint SlReadSimpleGamma()
 
 static void SlWriteSimpleGamma(size_t i)
 {
-	if (i >= (1 << 7)) {
-		if (i >= (1 << 14)) {
-			if (i >= (1 << 21)) {
-				if (i >= (1 << 28)) {
-					assert(i <= UINT32_MAX); // We can only support 32 bits for now.
-					SlWriteByte(static_cast<uint8_t>(0xF0));
-					SlWriteByte(static_cast<uint8_t>(i >> 24));
-				} else {
-					SlWriteByte(static_cast<uint8_t>(0xE0 | (i >> 24)));
-				}
-				SlWriteByte(static_cast<uint8_t>(i >> 16));
-			} else {
-				SlWriteByte(static_cast<uint8_t>(0xC0 | (i >> 16)));
-			}
-			SlWriteByte(static_cast<uint8_t>(i >> 8));
-		} else {
-			SlWriteByte(static_cast<uint8_t>(0x80 | (i >> 8)));
-		}
-	}
-	SlWriteByte(static_cast<uint8_t>(i));
+	assert(i <= UINT32_MAX); // We can only support 32 bits for now.
+	rttd_write_gamma(_sl.dumper->d, static_cast<uint32_t>(i));
 }
 
 /**
@@ -543,7 +567,7 @@ static void SlWriteSimpleGamma(size_t i)
  */
 static inline uint SlGetGammaLength(size_t i)
 {
-	return 1 + (i >= (1 << 7)) + (i >= (1 << 14)) + (i >= (1 << 21)) + (i >= (1 << 28));
+	return rttd_gamma_length(i);
 }
 
 static inline uint SlReadSparseIndex()
@@ -847,13 +871,23 @@ static void SlCopyBytes(void *ptr, size_t length)
 	switch (_sl.action) {
 		case SaveLoadAction::LoadCheck:
 		case SaveLoadAction::Load:
-			for (; length != 0; length--) *p++ = SlReadByte();
+			_sl.reader->Check(rttd_read_bytes(_sl.reader->rb, p, length));
 			break;
 		case SaveLoadAction::Save:
-			for (; length != 0; length--) SlWriteByte(*p++);
+			rttd_write_bytes(_sl.dumper->d, p, length);
 			break;
 		default: NOT_REACHED();
 	}
+}
+
+/**
+ * Read in bytes from the file/data structure but don't do
+ * anything with them, discarding them in effect
+ * @param length The amount of bytes that is being treated this way
+ */
+void SlSkipBytes(size_t length)
+{
+	_sl.reader->Check(rttd_read_skip(_sl.reader->rb, length));
 }
 
 /**
@@ -2635,7 +2669,8 @@ struct RustCodecLoadFilter : LoadFilter {
 			total += produced;
 			if (r == RTTD_CODEC_STREAM_END) break;
 
-			if (r != RTTD_CODEC_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "decompression failed");
+			/* Same messages as the original zlib/liblzma based filters. */
+			if (r != RTTD_CODEC_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, Tmethod == RttdCodecMethod::Zlib ? "inflate() failed" : "liblzma returned error code");
 		} while (total != size);
 
 		return total;
@@ -2676,7 +2711,7 @@ struct RustCodecSaveFilter : SaveFilter {
 			/* bytes were emitted? */
 			if (produced != 0) this->chain->Write(this->fwrite_buf, produced);
 			if (r == RTTD_CODEC_STREAM_END) break;
-			if (r != RTTD_CODEC_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, "compression failed");
+			if (r != RTTD_CODEC_OK) SlError(STR_GAME_SAVELOAD_ERROR_BROKEN_INTERNAL_ERROR, Tmethod == RttdCodecMethod::Zlib ? "zlib returned error code" : "liblzma returned error code");
 
 			/* Without finishing, stop once all input is consumed and the output buffer was not filled. */
 			if (!finish && len == 0 && produced < sizeof(this->fwrite_buf)) break;
