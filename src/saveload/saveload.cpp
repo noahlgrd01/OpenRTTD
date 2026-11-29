@@ -245,16 +245,34 @@ struct MemoryDumper {
 	}
 };
 
+/** Chunk framing state, shared with Rust (saveload::framing::FrameState in rust/openrttd/src/saveload/framing.rs). */
+struct RttdFrameState {
+	ChunkType chunk_type; ///< The type of chunk we are reading or writing.
+	NeedLength need_length; ///< working in NeedLength (Autolength) mode?
+	bool expect_table_header; ///< In the case of a table, if the header is saved/loaded.
+	int32_t array_index; ///< in the case of an array, the current position
+	int32_t last_array_index; ///< in the case of an array, the last position written
+	size_t obj_len; ///< the length of the current object we are busy with
+	size_t next_offs; ///< position the current array element ends at while loading, 0 outside elements
+};
+static_assert(std::is_standard_layout_v<RttdFrameState> && offsetof(RttdFrameState, need_length) == 1 && offsetof(RttdFrameState, expect_table_header) == 2);
+static_assert(offsetof(RttdFrameState, array_index) == 4 && offsetof(RttdFrameState, last_array_index) == 8 && offsetof(RttdFrameState, next_offs) == offsetof(RttdFrameState, obj_len) + sizeof(size_t));
+
+/** Status codes of the rttd_frame_* functions (1-3 are the stream codes of RttdStreamStatus). */
+enum RttdFrameStatus : int32_t {
+	RTTD_FRAME_BAD_CHUNK_SIZE = 4, ///< An array element did not end where its length said.
+	RTTD_FRAME_TABLE_WITHOUT_HEADER = 5, ///< A table chunk without header.
+	RTTD_FRAME_INVALID_CHUNK_TYPE = 6, ///< Unknown chunk type.
+	RTTD_FRAME_NOT_AN_ARRAY = 7, ///< Iterating an array outside an array chunk.
+	RTTD_FRAME_INTERNAL = 8, ///< Broken internal invariant.
+};
+
 /** The saveload struct, containing reader-writer functions, buffer, version, etc. */
 struct SaveLoadParams {
 	SaveLoadAction action;               ///< are we doing a save or a load atm.
-	NeedLength need_length;              ///< working in NeedLength (Autolength) mode?
-	ChunkType chunk_type; ///< The type of chunk we are reading or writing.
 	bool error;                          ///< did an error occur or not
 
-	size_t obj_len;                      ///< the length of the current object we are busy with
-	int array_index, last_array_index;   ///< in the case of an array, the current and last positions
-	bool expect_table_header;            ///< In the case of a table, if the header is saved/loaded.
+	RttdFrameState frame; ///< Chunk framing state.
 
 	std::unique_ptr<MemoryDumper> dumper; ///< Memory dumper to write the savegame to.
 	std::shared_ptr<SaveFilter> sf; ///< Filter to write the savegame to.
@@ -748,11 +766,28 @@ static inline size_t SlCalcRefLen()
 
 void SlSetArrayIndex(uint index)
 {
-	_sl.need_length = NeedLength::WantLength;
-	_sl.array_index = index;
+	rttd_frame_set_array_index(&_sl.frame, index);
 }
 
-static size_t _next_offs;
+/**
+ * Turn a status code of the Rust framing functions into the matching error.
+ * @param status The status code.
+ */
+static void SlCheckFrame(int32_t status)
+{
+	switch (status) {
+		case RTTD_STREAM_OK: return;
+		case RTTD_STREAM_END:
+		case RTTD_STREAM_CALLBACK:
+		case RTTD_STREAM_BAD_GAMMA: _sl.reader->Check(status); return;
+		case RTTD_FRAME_BAD_CHUNK_SIZE: SlErrorCorruptFmt("Invalid chunk size iterating array - expected to be at position {}, actually at {}", _sl.frame.next_offs, _sl.reader->GetSize());
+		case RTTD_FRAME_TABLE_WITHOUT_HEADER: SlErrorCorrupt("Table chunk without header");
+		case RTTD_FRAME_INVALID_CHUNK_TYPE: SlErrorCorrupt("Invalid chunk type");
+		/* Loading: a table chunk ending before its header; saving: a broken invariant (an assertion in the original code). */
+		case RTTD_FRAME_INTERNAL: if (_sl.action != SaveLoadAction::Save) SlErrorCorrupt("Table chunk without header"); NOT_REACHED();
+		default: NOT_REACHED();
+	}
+}
 
 /**
  * Iterate through the elements of an array and read the whole thing
@@ -760,41 +795,14 @@ static size_t _next_offs;
  */
 int SlIterateArray()
 {
-	/* After reading in the whole array inside the loop
-	 * we must have read in all the data, so we must be at end of current block. */
-	if (_next_offs != 0 && _sl.reader->GetSize() != _next_offs) {
-		SlErrorCorruptFmt("Invalid chunk size iterating array - expected to be at position {}, actually at {}", _next_offs, _sl.reader->GetSize());
+	int32_t index = -1;
+	int32_t status = rttd_frame_iterate_array(&_sl.frame, _sl.reader->rb, &index);
+	if (status == RTTD_FRAME_NOT_AN_ARRAY) {
+		Debug(Facility::Sl, Severity::Critical, "SlIterateArray error");
+		return -1; // error
 	}
-
-	for (;;) {
-		uint length = SlReadArrayLength();
-		if (length == 0) {
-			assert(!_sl.expect_table_header);
-			_next_offs = 0;
-			return -1;
-		}
-
-		_sl.obj_len = --length;
-		_next_offs = _sl.reader->GetSize() + length;
-
-		if (_sl.expect_table_header) {
-			_sl.expect_table_header = false;
-			return INT32_MAX;
-		}
-
-		int index;
-		switch (_sl.chunk_type) {
-			case ChunkType::SparseTable:
-			case ChunkType::SparseArray: index = static_cast<int>(SlReadSparseIndex()); break;
-			case ChunkType::Table:
-			case ChunkType::Array: index = _sl.array_index++; break;
-			default:
-				Debug(Facility::Sl, Severity::Critical, "SlIterateArray error");
-				return -1; // error
-		}
-
-		if (length != 0) return index;
-	}
+	SlCheckFrame(status);
+	return index;
 }
 
 /**
@@ -802,9 +810,7 @@ int SlIterateArray()
  */
 void SlSkipArray()
 {
-	while (SlIterateArray() != -1) {
-		SlSkipBytes(_next_offs - _sl.reader->GetSize());
-	}
+	SlCheckFrame(rttd_frame_skip_array(&_sl.frame, _sl.reader->rb));
 }
 
 /**
@@ -815,47 +821,7 @@ void SlSkipArray()
 void SlSetLength(size_t length)
 {
 	assert(_sl.action == SaveLoadAction::Save);
-
-	switch (_sl.need_length) {
-		case NeedLength::WantLength:
-			_sl.need_length = NeedLength::None;
-			if ((_sl.chunk_type == ChunkType::Table || _sl.chunk_type == ChunkType::SparseTable) && _sl.expect_table_header) {
-				_sl.expect_table_header = false;
-				SlWriteArrayLength(length + 1);
-				break;
-			}
-
-			switch (_sl.chunk_type) {
-				case ChunkType::Riff:
-					/* Ugly encoding of >16M RIFF chunks
-					 * The lower 24 bits are normal
-					 * The uppermost 4 bits are bits 24:27 */
-					assert(length < (1 << 28));
-					SlWriteUint32((uint32_t)((length & 0xFFFFFF) | ((length >> 24) << 28)));
-					break;
-				case ChunkType::Table:
-				case ChunkType::Array:
-					assert(_sl.last_array_index <= _sl.array_index);
-					while (++_sl.last_array_index <= _sl.array_index) {
-						SlWriteArrayLength(1);
-					}
-					SlWriteArrayLength(length + 1);
-					break;
-				case ChunkType::SparseTable:
-				case ChunkType::SparseArray:
-					SlWriteArrayLength(length + 1 + SlGetArrayLength(_sl.array_index)); // Also include length of sparse index.
-					SlWriteSparseIndex(_sl.array_index);
-					break;
-				default: NOT_REACHED();
-			}
-			break;
-
-		case NeedLength::CalcLength:
-			_sl.obj_len += static_cast<int>(length);
-			break;
-
-		default: NOT_REACHED();
-	}
+	SlCheckFrame(rttd_frame_set_length(&_sl.frame, _sl.dumper->d, length));
 }
 
 /**
@@ -896,7 +862,7 @@ void SlSkipBytes(size_t length)
  */
 size_t SlGetFieldLength()
 {
-	return _sl.obj_len;
+	return _sl.frame.obj_len;
 }
 
 /**
@@ -1285,10 +1251,10 @@ void SlCopy(void *object, size_t length, VarType conv)
 	if (_sl.action == SaveLoadAction::Ptrs || _sl.action == SaveLoadAction::Null) return;
 
 	/* Automatically calculate the length? */
-	if (_sl.need_length != NeedLength::None) {
+	if (_sl.frame.need_length != NeedLength::None) {
 		SlSetLength(length * SlCalcConvFileLen(conv));
 		/* Determine length only? */
-		if (_sl.need_length == NeedLength::CalcLength) return;
+		if (_sl.frame.need_length == NeedLength::CalcLength) return;
 	}
 
 	SlCopyInternal(object, length, conv);
@@ -1588,10 +1554,10 @@ static inline size_t SlCalcRefListLen(const void *list, VarType conv)
 static void SlRefList(void *list, VarType conv)
 {
 	/* Automatically calculate the length? */
-	if (_sl.need_length != NeedLength::None) {
+	if (_sl.frame.need_length != NeedLength::None) {
 		SlSetLength(SlCalcRefListLen(list, conv));
 		/* Determine length only? */
-		if (_sl.need_length == NeedLength::CalcLength) return;
+		if (_sl.frame.need_length == NeedLength::CalcLength) return;
 	}
 
 	SlStorageHelper<std::list, void *>::SlSaveLoad(list, conv, SaveLoadType::Reference);
@@ -1616,10 +1582,10 @@ static size_t SlCalcRefVectorLen(const void *vector, VarType conv)
 static void SlRefVector(void *vector, VarType conv)
 {
 	/* Automatically calculate the length? */
-	if (_sl.need_length != NeedLength::None) {
+	if (_sl.frame.need_length != NeedLength::None) {
 		SlSetLength(SlCalcRefVectorLen(vector, conv));
 		/* Determine length only? */
-		if (_sl.need_length == NeedLength::CalcLength) return;
+		if (_sl.frame.need_length == NeedLength::CalcLength) return;
 	}
 
 	SlStorageHelper<std::vector, void *>::SlSaveLoad(vector, conv, SaveLoadType::Reference);
@@ -1758,20 +1724,20 @@ size_t SlCalcObjMemberLength(const void *object, const SaveLoad &sld)
 
 		case SaveLoadType::Struct:
 		case SaveLoadType::StructList: {
-			NeedLength old_need_length = _sl.need_length;
-			size_t old_obj_len = _sl.obj_len;
+			NeedLength old_need_length = _sl.frame.need_length;
+			size_t old_obj_len = _sl.frame.obj_len;
 
-			_sl.need_length = NeedLength::CalcLength;
-			_sl.obj_len = 0;
+			_sl.frame.need_length = NeedLength::CalcLength;
+			_sl.frame.obj_len = 0;
 
 			/* Pretend that we are saving to collect the object size. Other
 			 * means are difficult, as we don't know the length of the list we
 			 * are about to store. */
 			sld.handler->Save(const_cast<void *>(object));
-			size_t length = _sl.obj_len;
+			size_t length = _sl.frame.obj_len;
 
-			_sl.obj_len = old_obj_len;
-			_sl.need_length = old_need_length;
+			_sl.frame.obj_len = old_obj_len;
+			_sl.frame.need_length = old_need_length;
 
 			if (sld.cmd == SaveLoadType::Struct) {
 				length += SlGetArrayLength(1);
@@ -1892,9 +1858,9 @@ static bool SlObjectMember(void *object, const SaveLoad &sld)
 void SlSetStructListLength(size_t length)
 {
 	/* Automatically calculate the length? */
-	if (_sl.need_length != NeedLength::None) {
+	if (_sl.frame.need_length != NeedLength::None) {
 		SlSetLength(SlGetArrayLength(length));
-		if (_sl.need_length == NeedLength::CalcLength) return;
+		if (_sl.frame.need_length == NeedLength::CalcLength) return;
 	}
 
 	SlWriteArrayLength(length);
@@ -1921,9 +1887,9 @@ size_t SlGetStructListLength(size_t limit)
 void SlObject(void *object, const SaveLoadTable &slt)
 {
 	/* Automatically calculate the length? */
-	if (_sl.need_length != NeedLength::None) {
+	if (_sl.frame.need_length != NeedLength::None) {
 		SlSetLength(SlCalcObjLength(object, slt));
-		if (_sl.need_length == NeedLength::CalcLength) return;
+		if (_sl.frame.need_length == NeedLength::CalcLength) return;
 	}
 
 	for (auto &sld : slt) {
@@ -1974,7 +1940,7 @@ class SlSkipHandler : public SaveLoadHandler {
 std::vector<SaveLoad> SlTableHeader(const SaveLoadTable &slt)
 {
 	/* You can only use SlTableHeader if you are a ChunkType::Table or ChunkType::SparseTable. */
-	assert(_sl.chunk_type == ChunkType::Table || _sl.chunk_type == ChunkType::SparseTable);
+	assert(_sl.frame.chunk_type == ChunkType::Table || _sl.frame.chunk_type == ChunkType::SparseTable);
 
 	switch (_sl.action) {
 		case SaveLoadAction::LoadCheck:
@@ -2050,9 +2016,9 @@ std::vector<SaveLoad> SlTableHeader(const SaveLoadTable &slt)
 
 		case SaveLoadAction::Save: {
 			/* Automatically calculate the length? */
-			if (_sl.need_length != NeedLength::None) {
+			if (_sl.frame.need_length != NeedLength::None) {
 				SlSetLength(SlCalcTableHeader(slt));
-				if (_sl.need_length == NeedLength::CalcLength) break;
+				if (_sl.frame.need_length == NeedLength::CalcLength) break;
 			}
 
 			for (auto &sld : slt) {
@@ -2076,12 +2042,12 @@ std::vector<SaveLoad> SlTableHeader(const SaveLoadTable &slt)
 				if (!SlIsObjectValidInSavegame(sld)) continue;
 				if (sld.cmd == SaveLoadType::StructList || sld.cmd == SaveLoadType::Struct) {
 					/* SlCalcTableHeader already looks in sub-lists, so avoid the length being added twice. */
-					NeedLength old_need_length = _sl.need_length;
-					_sl.need_length = NeedLength::None;
+					NeedLength old_need_length = _sl.frame.need_length;
+					_sl.frame.need_length = NeedLength::None;
 
 					SlTableHeader(sld.handler->GetDescription());
 
-					_sl.need_length = old_need_length;
+					_sl.frame.need_length = old_need_length;
 				}
 			}
 
@@ -2111,7 +2077,7 @@ std::vector<SaveLoad> SlCompatTableHeader(const SaveLoadTable &slt, const SaveLo
 {
 	assert(_sl.action == SaveLoadAction::Load || _sl.action == SaveLoadAction::LoadCheck);
 	/* ChunkType::Table / ChunkType::SparseTable always have a header. */
-	if (_sl.chunk_type == ChunkType::Table || _sl.chunk_type == ChunkType::SparseTable) return SlTableHeader(slt);
+	if (_sl.frame.chunk_type == ChunkType::Table || _sl.frame.chunk_type == ChunkType::SparseTable) return SlTableHeader(slt);
 
 	std::vector<SaveLoad> saveloads;
 
@@ -2176,28 +2142,28 @@ void SlAutolength(AutolengthProc *proc, int arg)
 	assert(_sl.action == SaveLoadAction::Save);
 
 	/* Tell it to calculate the length */
-	_sl.need_length = NeedLength::CalcLength;
-	_sl.obj_len = 0;
+	_sl.frame.need_length = NeedLength::CalcLength;
+	_sl.frame.obj_len = 0;
 	proc(arg);
 
 	/* Setup length */
-	_sl.need_length = NeedLength::WantLength;
-	SlSetLength(_sl.obj_len);
+	_sl.frame.need_length = NeedLength::WantLength;
+	SlSetLength(_sl.frame.obj_len);
 
 	size_t start_pos = _sl.dumper->GetSize();
-	size_t expected_offs = start_pos + _sl.obj_len;
+	size_t expected_offs = start_pos + _sl.frame.obj_len;
 
 	/* And write the stuff */
 	proc(arg);
 
 	if (expected_offs != _sl.dumper->GetSize()) {
-		SlErrorCorruptFmt("Invalid chunk size when writing autolength block, expected {}, got {}", _sl.obj_len, _sl.dumper->GetSize() - start_pos);
+		SlErrorCorruptFmt("Invalid chunk size when writing autolength block, expected {}, got {}", _sl.frame.obj_len, _sl.dumper->GetSize() - start_pos);
 	}
 }
 
 void ChunkHandler::LoadCheck(size_t len) const
 {
-	switch (_sl.chunk_type) {
+	switch (_sl.frame.chunk_type) {
 		case ChunkType::Table:
 		case ChunkType::SparseTable:
 			SlTableHeader({});
@@ -2220,35 +2186,19 @@ void ChunkHandler::LoadCheck(size_t len) const
  */
 static void SlLoadChunk(const ChunkHandler &ch)
 {
-	uint8_t m = SlReadByte();
+	/* Chunk type, table header element and RIFF length; the handler processes the header first. */
+	SlCheckFrame(rttd_frame_begin_load_chunk(&_sl.frame, _sl.reader->rb));
 
-	_sl.chunk_type = static_cast<ChunkType>(m & to_underlying(ChunkType::FileTypeMask));
-	_sl.obj_len = 0;
-	_sl.expect_table_header = (_sl.chunk_type == ChunkType::Table || _sl.chunk_type == ChunkType::SparseTable);
-
-	/* The header should always be at the start. Read the length; the
-	 * Load() should as first action process the header. */
-	if (_sl.expect_table_header) {
-		if (SlIterateArray() != INT32_MAX) SlErrorCorrupt("Table chunk without header");
-	}
-
-	switch (_sl.chunk_type) {
+	switch (_sl.frame.chunk_type) {
 		case ChunkType::Table:
 		case ChunkType::Array:
-			_sl.array_index = 0;
-			ch.Load();
-			if (_next_offs != 0) SlErrorCorrupt("Invalid array length");
-			break;
 		case ChunkType::SparseTable:
 		case ChunkType::SparseArray:
 			ch.Load();
-			if (_next_offs != 0) SlErrorCorrupt("Invalid array length");
+			if (_sl.frame.next_offs != 0) SlErrorCorrupt("Invalid array length");
 			break;
 		case ChunkType::Riff: {
-			/* Read length */
-			size_t len = (SlReadByte() << 16) | ((m >> 4) << 24);
-			len += SlReadUint16();
-			_sl.obj_len = len;
+			size_t len = _sl.frame.obj_len;
 			size_t start_pos = _sl.reader->GetSize();
 			size_t endoffs = start_pos + len;
 			ch.Load();
@@ -2258,12 +2208,10 @@ static void SlLoadChunk(const ChunkHandler &ch)
 			}
 			break;
 		}
-		default:
-			SlErrorCorrupt("Invalid chunk type");
-			break;
+		default: NOT_REACHED();
 	}
 
-	if (_sl.expect_table_header) SlErrorCorrupt("Table chunk without header");
+	if (_sl.frame.expect_table_header) SlErrorCorrupt("Table chunk without header");
 }
 
 /**
@@ -2273,33 +2221,18 @@ static void SlLoadChunk(const ChunkHandler &ch)
  */
 static void SlLoadCheckChunk(const ChunkHandler &ch)
 {
-	uint8_t m = SlReadByte();
+	/* Chunk type, table header element and RIFF length; the handler processes the header first. */
+	SlCheckFrame(rttd_frame_begin_load_chunk(&_sl.frame, _sl.reader->rb));
 
-	_sl.chunk_type = static_cast<ChunkType>(m & to_underlying(ChunkType::FileTypeMask));
-	_sl.obj_len = 0;
-	_sl.expect_table_header = (_sl.chunk_type == ChunkType::Table || _sl.chunk_type == ChunkType::SparseTable);
-
-	/* The header should always be at the start. Read the length; the
-	 * LoadCheck() should as first action process the header. */
-	if (_sl.expect_table_header) {
-		if (SlIterateArray() != INT32_MAX) SlErrorCorrupt("Table chunk without header");
-	}
-
-	switch (_sl.chunk_type) {
+	switch (_sl.frame.chunk_type) {
 		case ChunkType::Table:
 		case ChunkType::Array:
-			_sl.array_index = 0;
-			ch.LoadCheck();
-			break;
 		case ChunkType::SparseTable:
 		case ChunkType::SparseArray:
 			ch.LoadCheck();
 			break;
 		case ChunkType::Riff: {
-			/* Read length */
-			size_t len = (SlReadByte() << 16) | ((m >> 4) << 24);
-			len += SlReadUint16();
-			_sl.obj_len = len;
+			size_t len = _sl.frame.obj_len;
 			size_t start_pos = _sl.reader->GetSize();
 			size_t endoffs = start_pos + len;
 			ch.LoadCheck(len);
@@ -2309,12 +2242,10 @@ static void SlLoadCheckChunk(const ChunkHandler &ch)
 			}
 			break;
 		}
-		default:
-			SlErrorCorrupt("Invalid chunk type");
-			break;
+		default: NOT_REACHED();
 	}
 
-	if (_sl.expect_table_header) SlErrorCorrupt("Table chunk without header");
+	if (_sl.frame.expect_table_header) SlErrorCorrupt("Table chunk without header");
 }
 
 /**
@@ -2326,35 +2257,10 @@ static void SlSaveChunk(const ChunkHandler &ch)
 {
 	if (ch.type == ChunkType::ReadOnly) return;
 
-	for (uint8_t b : ch.id) SlWriteByte(b);
 	Debug(Facility::Sl, Severity::Warning, "Saving chunk {}", ch.GetName());
-
-	_sl.chunk_type = ch.type;
-	_sl.expect_table_header = (_sl.chunk_type == ChunkType::Table || _sl.chunk_type == ChunkType::SparseTable);
-
-	_sl.need_length = (_sl.expect_table_header || _sl.chunk_type == ChunkType::Riff) ? NeedLength::WantLength : NeedLength::None;
-
-	switch (_sl.chunk_type) {
-		case ChunkType::Riff:
-			ch.Save();
-			break;
-		case ChunkType::Table:
-		case ChunkType::Array:
-			_sl.last_array_index = 0;
-			SlWriteByte(to_underlying(_sl.chunk_type));
-			ch.Save();
-			SlWriteArrayLength(0); // Terminate arrays
-			break;
-		case ChunkType::SparseTable:
-		case ChunkType::SparseArray:
-			SlWriteByte(to_underlying(_sl.chunk_type));
-			ch.Save();
-			SlWriteArrayLength(0); // Terminate arrays
-			break;
-		default: NOT_REACHED();
-	}
-
-	if (_sl.expect_table_header) SlErrorCorrupt("Table chunk without header");
+	SlCheckFrame(rttd_frame_begin_save_chunk(&_sl.frame, _sl.dumper->d, ch.id.data(), to_underlying(ch.type)));
+	ch.Save();
+	SlCheckFrame(rttd_frame_end_save_chunk(&_sl.frame, _sl.dumper->d));
 }
 
 /** Save all chunks */
@@ -3111,7 +3017,7 @@ static SaveLoadResult DoLoad(std::shared_ptr<LoadFilter> reader, bool load_check
 
 	_sl.lf = fmt->init_load(_sl.lf);
 	_sl.reader = std::make_unique<ReadBuffer>(_sl.lf);
-	_next_offs = 0;
+	_sl.frame.next_offs = 0;
 
 	if (!load_check) {
 		ResetSaveloadData();

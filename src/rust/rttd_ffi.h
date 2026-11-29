@@ -19,6 +19,7 @@ struct Rect;
 struct RttdCodec; ///< Opaque zlib/LZMA codec (saveload::compression::Codec).
 struct RttdReadBuffer; ///< Opaque savegame read buffer (saveload::stream::ReadBuffer).
 struct RttdMemoryDumper; ///< Opaque savegame memory dumper (saveload::stream::MemoryDumper).
+struct RttdFrameState; ///< Chunk framing state, defined in saveload.cpp (saveload::framing::FrameState).
 
 extern "C" {
 
@@ -72,6 +73,15 @@ void rttd_write_bytes(RttdMemoryDumper *d, const uint8_t *data, size_t len);
 size_t rttd_dumper_size(const RttdMemoryDumper *d);
 bool rttd_dumper_flush(const RttdMemoryDumper *d, bool (*write)(void *ctx, const uint8_t *buf, size_t len), void *ctx);
 uint32_t rttd_gamma_length(size_t i);
+
+/* saveload/framing.rs; status codes 0-3 as stream.rs, 4 bad chunk size, 5 table without header, 6 invalid chunk type, 7 not an array, 8 internal. */
+int32_t rttd_frame_iterate_array(RttdFrameState *st, RttdReadBuffer *rb, int32_t *out);
+int32_t rttd_frame_skip_array(RttdFrameState *st, RttdReadBuffer *rb);
+void rttd_frame_set_array_index(RttdFrameState *st, uint32_t index);
+int32_t rttd_frame_set_length(RttdFrameState *st, RttdMemoryDumper *d, size_t length);
+int32_t rttd_frame_begin_load_chunk(RttdFrameState *st, RttdReadBuffer *rb);
+int32_t rttd_frame_begin_save_chunk(RttdFrameState *st, RttdMemoryDumper *d, const uint8_t *id, uint8_t chunk_type);
+int32_t rttd_frame_end_save_chunk(RttdFrameState *st, RttdMemoryDumper *d);
 
 }
 

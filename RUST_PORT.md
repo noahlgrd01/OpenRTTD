@@ -40,6 +40,9 @@ Determinism is a hard requirement: game state code must be bit-identical to the 
 - `rust/tools/determinism.sh <reference-openttd> <openrttd-openttd> [ticks] [seeds...]`: run the same
   headless games with both binaries and compare the resulting savegames. This is the main safety net
   while game logic moves to Rust.
+- `rust/tools/validate.sh <reference-build-dir> <openrttd-build-dir> [workdir]`: everything above plus the
+  C++ unit/regression tests and damaged savegames (both builds must fail identically). Run it before
+  every commit.
 - `rust/tools/crosscompat.sh <writer-openttd> <reader-openttd> <workdir>`: savegame compatibility
   between two builds for every compression format.
 
@@ -76,5 +79,6 @@ cd build && ctest            # C++ unit tests and regression (AI / GS) tests
 | 2026-11-28 | `src/saveload/saveload.cpp` (LZO filters)      | `saveload::lzo`           | New LZO1X codec in Rust; liblzo no longer used for savegames |
 | 2026-11-28 | `src/saveload/saveload.cpp` (zlib/LZMA filters) | `saveload::compression`  | C++ filters drive Rust codecs (flate2, liblzma) |
 | 2026-11-28 | `src/saveload/map_sl.cpp` (MAPT…MAP8 layer chunks) | `saveload::map_chunks` | Encoding/decoding in Rust, including old formats; the C++ handler only moves bytes |
+| 2026-11-29 | `src/saveload/saveload.cpp` (`SlIterateArray`, `SlSkipArray`, `SlSetLength`, `SlSetArrayIndex`, chunk headers in `SlLoadChunk`/`SlLoadCheckChunk`/`SlSaveChunk`) | `saveload::framing` | Framing state shared with C++ (`RttdFrameState`). A table chunk ending before its header is now a corrupt-savegame error instead of an assertion failure |
 | 2026-11-29 | `src/saveload/saveload.cpp` (`ReadBuffer`, `MemoryDumper`, byte/integer/gamma primitives, `SlCopyBytes`, `SlSkipBytes`) | `saveload::stream` | Savegame byte streams in Rust; sources/sinks stay C++ filters, reached through callbacks (C++ exceptions are caught at the boundary and rethrown) |
 | 2026-11-28 | `src/saveload/saveload.cpp` (container, chunks, table headers) | `saveload::container`, `saveload::table` | Read-only Rust implementation, used by `savtool`; the game still loads through C++ |
