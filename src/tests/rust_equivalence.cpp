@@ -24,6 +24,9 @@
 #include "../core/math_func.hpp"
 #include "../core/pool_type.hpp"
 #include "../core/pool_func.hpp"
+#include "../sprite.h"
+#include "../direction_func.h"
+#include "../vehicle_type.h"
 
 #include "../safeguards.h"
 
@@ -309,5 +312,89 @@ TEST_CASE("Rust ground vehicle acceleration matches C++")
 		in.maglev = r.Next(5) == 0;
 		in.accelerating = r.Next(3) != 0;
 		REQUIRE(rttd_ground_acceleration(&in) == reference::GroundAcceleration(in));
+	}
+}
+
+namespace reference {
+
+/** Copy of the original RoadVehicle::UpdateDeltaXY. */
+static SpriteBounds RoadVehDeltaXY(Direction direction, uint8_t cached_veh_length)
+{
+	SpriteBounds bounds = {{-1, -1, 0}, {3, 3, 6}, {}};
+	if (!IsDiagonalDirection(direction)) {
+		static const Point sign_table[] = {{-1, -1}, {-1, 1}, {1, 1}, {1, -1}};
+		int half_shorten = (VEHICLE_LENGTH - cached_veh_length) / 2;
+		bounds.offset.x -= half_shorten * sign_table[to_underlying(DirToDiagDir(direction))].x;
+		bounds.offset.y -= half_shorten * sign_table[to_underlying(DirToDiagDir(direction))].y;
+	} else {
+		switch (direction) {
+			case Direction::NE: bounds.origin.x = -3; bounds.extent.x = cached_veh_length; bounds.offset.x = 1; break;
+			case Direction::NW: bounds.origin.y = -3; bounds.extent.y = cached_veh_length; bounds.offset.y = 1; break;
+			case Direction::SW:
+				bounds.origin.x = -3 + (VEHICLE_LENGTH - cached_veh_length);
+				bounds.extent.x = cached_veh_length;
+				bounds.offset.x = 1 - (VEHICLE_LENGTH - cached_veh_length);
+				break;
+			case Direction::SE:
+				bounds.origin.y = -3 + (VEHICLE_LENGTH - cached_veh_length);
+				bounds.extent.y = cached_veh_length;
+				bounds.offset.y = 1 - (VEHICLE_LENGTH - cached_veh_length);
+				break;
+			default: NOT_REACHED();
+		}
+	}
+	return bounds;
+}
+
+/** Copy of the original RoadVehGetNewDirection. */
+static Direction RoadVehGetNewDirection(int x_pos, int y_pos, Direction direction, int x, int y)
+{
+	static const Direction roadveh_new_dir[] = {
+		Direction::N, Direction::NW, Direction::W, Direction::Invalid,
+		Direction::NE, Direction::N, Direction::SW, Direction::Invalid,
+		Direction::E, Direction::SE, Direction::S
+	};
+	x = x - x_pos + 1;
+	y = y - y_pos + 1;
+	if ((uint)x > 2 || (uint)y > 2) return direction;
+	return roadveh_new_dir[y * 4 + x];
+}
+
+/** Copy of the original RoadVehGetSlidingDirection. */
+static Direction RoadVehGetSlidingDirection(int x_pos, int y_pos, Direction old_dir, int x, int y)
+{
+	Direction new_dir = RoadVehGetNewDirection(x_pos, y_pos, old_dir, x, y);
+	if (new_dir == old_dir) return old_dir;
+	DirDiff dirdiff = DirDifference(new_dir, old_dir);
+	return ChangeDir(old_dir, LimitDirDiff(dirdiff));
+}
+
+} // namespace reference
+
+TEST_CASE("Rust road vehicle geometry matches C++")
+{
+	for (uint8_t dir = 0; dir < 8; dir++) {
+		for (uint8_t len = 1; len <= VEHICLE_LENGTH; len++) {
+			SpriteBounds expected = reference::RoadVehDeltaXY(static_cast<Direction>(dir), len);
+			SpriteBounds actual;
+			rttd_roadveh_delta_xy(dir, len, &actual);
+			REQUIRE(expected.origin.x == actual.origin.x);
+			REQUIRE(expected.origin.y == actual.origin.y);
+			REQUIRE(expected.origin.z == actual.origin.z);
+			REQUIRE(expected.extent.x == actual.extent.x);
+			REQUIRE(expected.extent.y == actual.extent.y);
+			REQUIRE(expected.extent.z == actual.extent.z);
+			REQUIRE(expected.offset.x == actual.offset.x);
+			REQUIRE(expected.offset.y == actual.offset.y);
+			REQUIRE(expected.offset.z == actual.offset.z);
+		}
+		for (int dx = -3; dx <= 3; dx++) {
+			for (int dy = -3; dy <= 3; dy++) {
+				Direction d = static_cast<Direction>(dir);
+				REQUIRE(rttd_roadveh_new_direction(100, 200, dir, 100 + dx, 200 + dy) == to_underlying(reference::RoadVehGetNewDirection(100, 200, d, 100 + dx, 200 + dy)));
+				if (reference::RoadVehGetNewDirection(100, 200, d, 100 + dx, 200 + dy) == Direction::Invalid) continue;
+				REQUIRE(rttd_roadveh_sliding_direction(100, 200, dir, 100 + dx, 200 + dy) == to_underlying(reference::RoadVehGetSlidingDirection(100, 200, d, 100 + dx, 200 + dy)));
+			}
+		}
 	}
 }

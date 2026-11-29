@@ -54,7 +54,42 @@ struct RttdFlyingVehicle {
 	uint16_t cached_max_speed; ///< Maximum speed.
 };
 
+/** Vehicle seen by the road vehicle blocking search (vehicle::road::Candidate). */
+struct RttdRoadVehCandidate {
+	int32_t x_pos; ///< X position.
+	int32_t y_pos; ///< Y position.
+	int32_t z_pos; ///< Z position.
+	uint32_t index; ///< VehicleID.
+	uint32_t first; ///< VehicleID of the first vehicle of the chain.
+	uint8_t direction; ///< Direction.
+	bool is_road; ///< A road vehicle.
+	bool in_depot; ///< Vehicle::IsInDepot().
+};
+
+/** Searching vehicle of the road vehicle blocking search (vehicle::road::Query). */
+struct RttdRoadVehQuery {
+	int32_t x; ///< X position to move to.
+	int32_t y; ///< Y position to move to.
+	int32_t z_pos; ///< Z position of the searching vehicle.
+	uint32_t first; ///< VehicleID of the first vehicle of the searching chain.
+	uint8_t direction; ///< Direction to move in.
+};
+
+/** One part of a road vehicle for its current maximum speed (vehicle::road::SpeedPart). */
+struct RttdRoadVehSpeedPart {
+	uint8_t direction; ///< Direction.
+	bool on_bridge; ///< Visible on the middle part of a bridge.
+	int32_t bridge_speed; ///< Twice the bridge speed when on_bridge.
+};
+
 extern "C" {
+	intptr_t rttd_roadveh_find_blocking(const RttdRoadVehQuery *q, const RttdRoadVehCandidate *candidates, size_t count);
+	uint8_t rttd_roadveh_new_direction(int32_t x_pos, int32_t y_pos, uint8_t direction, int32_t x, int32_t y);
+	uint8_t rttd_roadveh_sliding_direction(int32_t x_pos, int32_t y_pos, uint8_t direction, int32_t x, int32_t y);
+	void rttd_roadveh_delta_xy(uint8_t direction, uint8_t cached_veh_length, struct SpriteBounds *out);
+	int32_t rttd_roadveh_current_max_speed(uint16_t cached_max_track_speed, bool realistic, uint8_t front_state, const RttdRoadVehSpeedPart *parts, size_t count, uint16_t order_max_speed);
+	uint16_t rttd_roadveh_z_pos_affect_speed(uint16_t cur_speed, uint16_t cached_max_track_speed, int32_t old_z, int32_t z_pos, bool original);
+
 	int32_t rttd_aircraft_tile_height_below(const RttdFlyingVehicle *v);
 	void rttd_aircraft_flight_level_bounds(const RttdFlyingVehicle *v, int32_t *min_level, int32_t *max_level);
 	int32_t rttd_aircraft_hold_max_altitude(const RttdFlyingVehicle *v);

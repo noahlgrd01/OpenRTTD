@@ -40,6 +40,7 @@
 #include "roadveh_cmd.h"
 #include "road_cmd.h"
 #include "newgrf_roadstop.h"
+#include "rust/rttd_vehicle.h"
 
 #include "table/strings.h"
 
@@ -411,56 +412,8 @@ void RoadVehicle::MarkDirty()
 
 void RoadVehicle::UpdateDeltaXY()
 {
-	/* Set common defaults. */
-	this->bounds = {{-1, -1, 0}, {3, 3, 6}, {}};
-
-	if (!IsDiagonalDirection(this->direction)) {
-		static const DiagDirectionIndexArray<Point> _sign_table{{{
-			/* x, y */
-			{-1, -1}, // Direction::N
-			{-1,  1}, // Direction::E
-			{ 1,  1}, // Direction::S
-			{ 1, -1}, // Direction::W
-		}}};
-
-		int half_shorten = (VEHICLE_LENGTH - this->gcache.cached_veh_length) / 2;
-
-		/* For all straight directions, move the bound box to the centre of the vehicle, but keep the size. */
-		this->bounds.offset.x -= half_shorten * _sign_table[DirToDiagDir(this->direction)].x;
-		this->bounds.offset.y -= half_shorten * _sign_table[DirToDiagDir(this->direction)].y;
-	} else {
-		/* Unlike trains, road vehicles do not have their offsets moved to the centre. */
-		switch (this->direction) {
-				/* Shorten southern corner of the bounding box according the vehicle length. */
-			case Direction::NE:
-				this->bounds.origin.x = -3;
-				this->bounds.extent.x = this->gcache.cached_veh_length;
-				this->bounds.offset.x = 1;
-				break;
-
-			case Direction::NW:
-				this->bounds.origin.y = -3;
-				this->bounds.extent.y = this->gcache.cached_veh_length;
-				this->bounds.offset.y = 1;
-				break;
-
-				/* Move northern corner of the bounding box down according to vehicle length. */
-			case Direction::SW:
-				this->bounds.origin.x = -3 + (VEHICLE_LENGTH - this->gcache.cached_veh_length);
-				this->bounds.extent.x = this->gcache.cached_veh_length;
-				this->bounds.offset.x = 1 - (VEHICLE_LENGTH - this->gcache.cached_veh_length);
-				break;
-
-			case Direction::SE:
-				this->bounds.origin.y = -3 + (VEHICLE_LENGTH - this->gcache.cached_veh_length);
-				this->bounds.extent.y = this->gcache.cached_veh_length;
-				this->bounds.offset.y = 1 - (VEHICLE_LENGTH - this->gcache.cached_veh_length);
-				break;
-
-			default:
-				NOT_REACHED();
-		}
-	}
+	static_assert(sizeof(SpriteBounds) == 9);
+	rttd_roadveh_delta_xy(to_underlying(this->direction), this->gcache.cached_veh_length, &this->bounds);
 }
 
 /**
@@ -469,26 +422,15 @@ void RoadVehicle::UpdateDeltaXY()
  */
 inline int RoadVehicle::GetCurrentMaxSpeed() const
 {
-	int max_speed = this->gcache.cached_max_track_speed;
-
-	/* Limit speed to 50% while reversing, 75% in curves. */
+	static std::vector<RttdRoadVehSpeedPart> parts;
+	parts.clear();
 	for (const RoadVehicle *u = this; u != nullptr; u = u->Next()) {
-		if (_settings_game.vehicle.roadveh_acceleration_model == AccelerationModel::Realistic) {
-			if (this->state <= RVSB_TRACKDIR_MASK && IsReversingRoadTrackdir(static_cast<Trackdir>(this->state))) {
-				max_speed = this->gcache.cached_max_track_speed / 2;
-				break;
-			} else if (!IsDiagonalDirection(u->direction)) {
-				max_speed = this->gcache.cached_max_track_speed * 3 / 4;
-			}
-		}
-
 		/* Vehicle is on the middle part of a bridge. */
-		if (u->state == RVSB_WORMHOLE && !u->vehstatus.Test(VehState::Hidden)) {
-			max_speed = std::min(max_speed, GetBridgeSpec(GetBridgeType(u->tile))->speed * 2);
-		}
+		bool on_bridge = u->state == RVSB_WORMHOLE && !u->vehstatus.Test(VehState::Hidden);
+		parts.push_back({to_underlying(u->direction), on_bridge, on_bridge ? GetBridgeSpec(GetBridgeType(u->tile))->speed * 2 : 0});
 	}
-
-	return std::min(max_speed, this->current_order.GetMaxSpeed() * 2);
+	return rttd_roadveh_current_max_speed(this->gcache.cached_max_track_speed, _settings_game.vehicle.roadveh_acceleration_model == AccelerationModel::Realistic,
+			this->state, parts.data(), parts.size(), this->current_order.GetMaxSpeed());
 }
 
 /**
@@ -622,82 +564,45 @@ static void StartRoadVehSound(const RoadVehicle *v)
 	}
 }
 
-struct RoadVehFindData {
-	int x;
-	int y;
-	const Vehicle *veh;
-	Vehicle *best;
-	uint best_diff;
-	Direction dir;
-};
-
-static void FindClosestBlockingRoadVeh(Vehicle *v, RoadVehFindData *rvf)
+/** Add a vehicle to the candidates of the blocking search. */
+static void AddRoadVehCandidate(std::vector<RttdRoadVehCandidate> &candidates, std::vector<Vehicle *> &vehicles, Vehicle *v)
 {
-	static constexpr DirectionIndexArray<int8_t> dist_x{-4, -8, -4, -1, 4, 8, 4, 1};
-	static constexpr DirectionIndexArray<int8_t> dist_y{-4, -1, 4, 8, 4, 1, -4, -8};
-
-	int x_diff = v->x_pos - rvf->x;
-	int y_diff = v->y_pos - rvf->y;
-
-	/* Not a close Road vehicle when it's not a road vehicle, in the depot, or ourself. */
-	if (v->type != VehicleType::Road || v->IsInDepot() || rvf->veh->First() == v->First()) return;
-
-	/* Not close when at a different height or when going in a different direction. */
-	if (abs(v->z_pos - rvf->veh->z_pos) >= 6 || v->direction != rvf->dir) return;
-
-	/* We 'return' the closest vehicle, in distance and then VehicleID as tie-breaker. */
-	uint diff = abs(x_diff) + abs(y_diff);
-	if (diff > rvf->best_diff || (diff == rvf->best_diff && v->index > rvf->best->index)) return;
-
-	auto IsCloseOnAxis = [](int dist, int diff) {
-		if (dist < 0) return diff > dist && diff <= 0;
-		return diff < dist && diff >= 0;
-	};
-
-	if (IsCloseOnAxis(dist_x[v->direction], x_diff) && IsCloseOnAxis(dist_y[v->direction], y_diff)) {
-		rvf->best = v;
-		rvf->best_diff = diff;
-	}
+	candidates.push_back({v->x_pos, v->y_pos, v->z_pos, v->index.base(), v->First()->index.base(), to_underlying(v->direction), v->type == VehicleType::Road, v->IsInDepot()});
+	vehicles.push_back(v);
 }
 
 static RoadVehicle *RoadVehFindCloseTo(RoadVehicle *v, int x, int y, Direction dir, bool update_blocked_ctr = true)
 {
-	RoadVehFindData rvf;
+	static std::vector<RttdRoadVehCandidate> candidates;
+	static std::vector<Vehicle *> vehicles;
 	RoadVehicle *front = v->First();
 
 	if (front->reverse_ctr != 0) return nullptr;
 
-	rvf.x = x;
-	rvf.y = y;
-	rvf.dir = dir;
-	rvf.veh = v;
-	rvf.best_diff = UINT_MAX;
-
+	candidates.clear();
+	vehicles.clear();
 	if (front->state == RVSB_WORMHOLE) {
-		for (Vehicle *u : VehiclesOnTile(v->tile)) {
-			FindClosestBlockingRoadVeh(u, &rvf);
-		}
-		for (Vehicle *u : VehiclesOnTile(GetOtherTunnelBridgeEnd(v->tile))) {
-			FindClosestBlockingRoadVeh(u, &rvf);
-		}
+		for (Vehicle *u : VehiclesOnTile(v->tile)) AddRoadVehCandidate(candidates, vehicles, u);
+		for (Vehicle *u : VehiclesOnTile(GetOtherTunnelBridgeEnd(v->tile))) AddRoadVehCandidate(candidates, vehicles, u);
 	} else {
-		for (Vehicle *u : VehiclesNearTileXY(x, y, 8)) {
-			FindClosestBlockingRoadVeh(u, &rvf);
-		}
+		for (Vehicle *u : VehiclesNearTileXY(x, y, 8)) AddRoadVehCandidate(candidates, vehicles, u);
 	}
+
+	RttdRoadVehQuery query{x, y, v->z_pos, front->index.base(), to_underlying(dir)};
+	intptr_t best = rttd_roadveh_find_blocking(&query, candidates.data(), candidates.size());
 
 	/* This code protects a roadvehicle from being blocked for ever
 	 * If more than 1480 / 74 days a road vehicle is blocked, it will
 	 * drive just through it. The ultimate backup-code of TTD.
 	 * It can be disabled. */
-	if (rvf.best_diff == UINT_MAX) {
+	if (best < 0) {
 		front->blocked_ctr = 0;
 		return nullptr;
 	}
 
 	if (update_blocked_ctr && ++front->blocked_ctr > 1480) return nullptr;
 
-	return RoadVehicle::From(rvf.best);
+	return RoadVehicle::From(vehicles[best]);
 }
 
 /**
@@ -757,27 +662,12 @@ int RoadVehicle::UpdateSpeed()
 
 static Direction RoadVehGetNewDirection(const RoadVehicle *v, int x, int y)
 {
-	static const Direction _roadveh_new_dir[] = {
-		Direction::N, Direction::NW, Direction::W, Direction::Invalid,
-		Direction::NE, Direction::N, Direction::SW, Direction::Invalid,
-		Direction::E, Direction::SE, Direction::S
-	};
-
-	x = x - v->x_pos + 1;
-	y = y - v->y_pos + 1;
-
-	if ((uint)x > 2 || (uint)y > 2) return v->direction;
-	return _roadveh_new_dir[y * 4 + x];
+	return static_cast<Direction>(rttd_roadveh_new_direction(v->x_pos, v->y_pos, to_underlying(v->direction), x, y));
 }
 
 static Direction RoadVehGetSlidingDirection(const RoadVehicle *v, int x, int y)
 {
-	Direction new_dir = RoadVehGetNewDirection(v, x, y);
-	Direction old_dir = v->direction;
-
-	if (new_dir == old_dir) return old_dir;
-	DirDiff dirdiff = DirDifference(new_dir, old_dir);
-	return ChangeDir(old_dir, LimitDirDiff(dirdiff));
+	return static_cast<Direction>(rttd_roadveh_sliding_direction(v->x_pos, v->y_pos, to_underlying(v->direction), x, y));
 }
 
 struct OvertakeData {
@@ -866,14 +756,8 @@ static void RoadVehCheckOvertake(RoadVehicle *v, RoadVehicle *u)
 
 static void RoadZPosAffectSpeed(RoadVehicle *v, int old_z)
 {
-	if (old_z == v->z_pos || _settings_game.vehicle.roadveh_acceleration_model != AccelerationModel::Original) return;
-
-	if (old_z < v->z_pos) {
-		v->cur_speed = v->cur_speed * 232 / 256; // slow down by ~10%
-	} else {
-		uint16_t spd = v->cur_speed + 2;
-		if (spd <= v->gcache.cached_max_track_speed) v->cur_speed = spd;
-	}
+	v->cur_speed = rttd_roadveh_z_pos_affect_speed(v->cur_speed, v->gcache.cached_max_track_speed, old_z, v->z_pos,
+			_settings_game.vehicle.roadveh_acceleration_model == AccelerationModel::Original);
 }
 
 /**
