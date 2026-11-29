@@ -13,13 +13,15 @@
 #include "company_type.h"
 #include "goal_type.h"
 #include "core/pool_type.hpp"
+#include "rust/rust_pool.h"
 #include "strings_type.h"
 
-using GoalPool = Pool<Goal, GoalID, 64>;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using GoalPool = RustOpaquePool<Goal>;
 extern GoalPool _goal_pool;
 
 /** Struct about goals, current and completed */
-struct Goal : GoalPool::PoolItem<&_goal_pool> {
+struct Goal : RustOpaquePoolItem<Goal, GoalID, &_goal_pool> {
 	CompanyID company = CompanyID::Invalid(); ///< Goal is for a specific company; CompanyID::Invalid() if it is global
 	GoalType type = GoalType::None; ///< Type of the goal
 	GoalTypeID dst = 0; ///< Index of type
@@ -36,7 +38,7 @@ struct Goal : GoalPool::PoolItem<&_goal_pool> {
 	 * @param text The text of the goal.
 	 */
 	Goal(GoalID index, GoalType type = GoalType::None, GoalTypeID dst = 0, CompanyID company = CompanyID::Invalid(), const EncodedString &text = {}) :
-		GoalPool::PoolItem<&_goal_pool>(index), company(company), type(type), dst(dst), text(text) {}
+		RustOpaquePoolItem<Goal, GoalID, &_goal_pool>(index), company(company), type(type), dst(dst), text(text) {}
 
 	static bool IsValidGoalDestination(CompanyID company, GoalType type, GoalTypeID dest);
 };

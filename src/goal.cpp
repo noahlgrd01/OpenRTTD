@@ -28,8 +28,7 @@
 #include "safeguards.h"
 
 
-GoalPool _goal_pool("Goal");
-INSTANTIATE_POOL_METHODS(Goal)
+GoalPool _goal_pool("Goal", GoalID::End().base(), 64); ///< Pool of Goal objects.
 
 /* static */ bool Goal::IsValidGoalDestination(CompanyID company, GoalType type, GoalTypeID dest)
 {

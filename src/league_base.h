@@ -13,14 +13,15 @@
 #include "company_type.h"
 #include "league_type.h"
 #include "core/pool_type.hpp"
+#include "rust/rust_pool.h"
 #include "strings_type.h"
 
 bool IsValidLink(Link link);
 
-using LeagueTableElementPool = Pool<LeagueTableElement, LeagueTableElementID, 64>;
+using LeagueTableElementPool = RustOpaquePool<LeagueTableElement>;
 extern LeagueTableElementPool _league_table_element_pool;
 
-using LeagueTablePool = Pool<LeagueTable, LeagueTableID, 4>;
+using LeagueTablePool = RustOpaquePool<LeagueTable>;
 extern LeagueTablePool _league_table_pool;
 
 
@@ -28,7 +29,7 @@ extern LeagueTablePool _league_table_pool;
  * Struct about league table elements.
  * Each LeagueTable is composed of one or more elements. Elements are sorted by their rating (higher=better).
  **/
-struct LeagueTableElement : LeagueTableElementPool::PoolItem<&_league_table_element_pool> {
+struct LeagueTableElement : RustOpaquePoolItem<LeagueTableElement, LeagueTableElementID, &_league_table_element_pool> {
 	LeagueTableID table = LeagueTableID::Invalid(); ///< Id of the table which this element belongs to
 	int64_t rating = 0; ///< Value that determines ordering of elements in the table (higher=better)
 	CompanyID company = CompanyID::Invalid(); ///< Company Id to show the colour blob for or CompanyID::Invalid()
@@ -36,20 +37,20 @@ struct LeagueTableElement : LeagueTableElementPool::PoolItem<&_league_table_elem
 	EncodedString score{}; ///< String representation of the score associated with the element
 	Link link{}; ///< What opens when element is clicked
 
-	LeagueTableElement(LeagueTableElementID index) : LeagueTableElementPool::PoolItem<&_league_table_element_pool>(index) { }
+	LeagueTableElement(LeagueTableElementID index) : RustOpaquePoolItem<LeagueTableElement, LeagueTableElementID, &_league_table_element_pool>(index) { }
 	LeagueTableElement(LeagueTableElementID index, LeagueTableID table, int64_t rating, CompanyID company, const EncodedString &text, const EncodedString &score, const Link &link) :
-		LeagueTableElementPool::PoolItem<&_league_table_element_pool>(index), table(table), rating(rating), company(company), text(text), score(score), link(link) {}
+		RustOpaquePoolItem<LeagueTableElement, LeagueTableElementID, &_league_table_element_pool>(index), table(table), rating(rating), company(company), text(text), score(score), link(link) {}
 };
 
 
 /** Struct about custom league tables */
-struct LeagueTable : LeagueTablePool::PoolItem<&_league_table_pool> {
+struct LeagueTable : RustOpaquePoolItem<LeagueTable, LeagueTableID, &_league_table_pool> {
 	EncodedString title{}; ///< Title of the table
 	EncodedString header{}; ///< Text to show above the table
 	EncodedString footer{}; ///< Text to show below the table
 
 	LeagueTable(LeagueTableID index, const EncodedString &title = {}, const EncodedString &header = {}, const EncodedString &footer = {}) :
-		LeagueTablePool::PoolItem<&_league_table_pool>(index), title(title), header(header), footer(footer) { }
+		RustOpaquePoolItem<LeagueTable, LeagueTableID, &_league_table_pool>(index), title(title), header(header), footer(footer) { }
 };
 
 #endif /* LEAGUE_BASE_H */

@@ -14,12 +14,14 @@
 #include "signs_type.h"
 #include "viewport_type.h"
 #include "core/pool_type.hpp"
+#include "rust/rust_pool.h"
 #include "company_type.h"
 
-typedef Pool<Sign, SignID, 16> SignPool;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using SignPool = RustOpaquePool<Sign>;
 extern SignPool _sign_pool;
 
-struct Sign : SignPool::PoolItem<&_sign_pool> {
+struct Sign : RustOpaquePoolItem<Sign, SignID, &_sign_pool> {
 	std::string name{};
 	TrackedViewportSign sign{};
 	int32_t x = 0;
@@ -28,9 +30,9 @@ struct Sign : SignPool::PoolItem<&_sign_pool> {
 	Owner owner = INVALID_OWNER; ///< Placed by this company. Anyone can delete them though. OWNER_NONE for gray signs from old games.
 	Colours text_colour = Colours::White; ///< Colour of the sign's text. Only relevant for OWNER_DEITY.
 
-	Sign(SignID index) : SignPool::PoolItem<&_sign_pool>(index) {}
+	Sign(SignID index) : RustOpaquePoolItem<Sign, SignID, &_sign_pool>(index) {}
 	Sign(SignID index, Owner owner, int32_t x, int32_t y, int32_t z, const std::string &name) :
-		SignPool::PoolItem<&_sign_pool>(index), name(name), x(x), y(y), z(z), owner(owner) {}
+		RustOpaquePoolItem<Sign, SignID, &_sign_pool>(index), name(name), x(x), y(y), z(z), owner(owner) {}
 	~Sign();
 
 	void UpdateVirtCoord();

@@ -120,4 +120,141 @@ struct RustPoolItem {
 	static IterateWrapper Iterate(size_t from = 0) { return {from}; }
 };
 
+/** Handle of a Rust owned pool of opaque C++ objects (objects::opaque::OpaquePool). */
+struct RttdOpaquePool;
+
+extern "C" {
+	RttdOpaquePool *rttd_opool_new(size_t max_size, size_t growth_step, size_t item_size);
+	void *rttd_opool_get(RttdOpaquePool *p, size_t index);
+	size_t rttd_opool_pool_size(const RttdOpaquePool *p);
+	size_t rttd_opool_num_items(const RttdOpaquePool *p);
+	bool rttd_opool_can_allocate(const RttdOpaquePool *p, size_t n);
+	void *rttd_opool_insert(RttdOpaquePool *p, size_t *index);
+	void *rttd_opool_insert_at(RttdOpaquePool *p, size_t index);
+	void rttd_opool_remove(RttdOpaquePool *p, size_t index);
+	void rttd_opool_clean(RttdOpaquePool *p);
+}
+
+/**
+ * A pool whose indices and memory are managed by Rust, holding C++ objects of any kind (strings included);
+ * the replacement of Pool for objects whose logic is still C++.
+ * @tparam Titem The item type.
+ */
+template <class Titem>
+struct RustOpaquePool : PoolBase {
+	const std::string_view name; ///< Name of this pool.
+	const size_t max_size; ///< Maximum number of items.
+	const size_t growth_step; ///< Number of items the storage grows by.
+	RttdOpaquePool *handle = nullptr; ///< The Rust pool, created on first use (the item type must be complete).
+	bool cleaning = false; ///< True while all items are being deleted.
+
+	RustOpaquePool(std::string_view name, size_t max_size, size_t growth_step) : PoolBase(PoolType::Normal), name(name), max_size(max_size), growth_step(growth_step) {}
+
+	/** @return The Rust pool. */
+	RttdOpaquePool *Get()
+	{
+		static_assert(alignof(Titem) <= 8, "Rust allocates blocks aligned to 8 bytes");
+		if (this->handle == nullptr) this->handle = rttd_opool_new(this->max_size, this->growth_step, sizeof(Titem));
+		return this->handle;
+	}
+
+	/** Delete all items (Pool::CleanPool). */
+	void CleanPool() override
+	{
+		this->cleaning = true;
+		size_t size = rttd_opool_pool_size(this->Get());
+		for (size_t i = 0; i < size; i++) {
+			void *item = rttd_opool_get(this->Get(), i);
+			if (item != nullptr) delete static_cast<Titem *>(item);
+		}
+		rttd_opool_clean(this->Get());
+		this->cleaning = false;
+	}
+};
+
+/**
+ * Base class of an item of a RustOpaquePool, with the interface of Pool::PoolItem.
+ * @tparam Titem The item type.
+ * @tparam Tindex The index type.
+ * @tparam Tpool The pool.
+ */
+template <class Titem, typename Tindex, RustOpaquePool<Titem> *Tpool>
+struct RustOpaquePoolItem {
+	const Tindex index; ///< Index of this pool item.
+
+	RustOpaquePoolItem(Tindex index) : index(index) {}
+
+	/** Use Create or CreateAtIndex instead. */
+	inline void *operator new(size_t) = delete;
+	/** Placement new for the Rust owned memory. */
+	inline void *operator new(size_t, void *ptr) { return ptr; }
+
+	/**
+	 * Release the memory of the item, after its destructor ran.
+	 * @param p The item.
+	 */
+	inline void operator delete(void *p)
+	{
+		size_t index = static_cast<RustOpaquePoolItem *>(p)->index.base();
+		rttd_opool_remove(Tpool->Get(), index);
+		if (!Tpool->cleaning) Titem::PostDestructor(index);
+	}
+
+	static constexpr size_t GetRawIndex(size_t index) { return index; }
+	template <typename T> requires std::is_base_of_v<PoolIDBase, T>
+	static constexpr size_t GetRawIndex(const T &index) { return index.base(); }
+
+	template <typename T = Titem, typename... Targs>
+	static inline T *Create(Targs &&... args)
+	{
+		size_t index;
+		void *data = rttd_opool_insert(Tpool->Get(), &index);
+		if (data == nullptr) RustPoolFull(Tpool->name);
+		return ::new (data) T(static_cast<Tindex>(static_cast<Tindex::BaseType>(index)), std::forward<Targs&&>(args)...);
+	}
+
+	template <typename T = Titem, typename... Targs>
+	static inline T *CreateAtIndex(Tindex index, Targs &&... args)
+	{
+		void *data = rttd_opool_insert_at(Tpool->Get(), index.base());
+		if (data == nullptr) RustPoolBadIndex(Tpool->name, index.base());
+		return ::new (data) T(index, std::forward<Targs&&>(args)...);
+	}
+
+	static inline bool CanAllocateItem(size_t n = 1) { return rttd_opool_can_allocate(Tpool->Get(), n); }
+	static inline bool CleaningPool() { return Tpool->cleaning; }
+	static inline bool IsValidID(auto index) { return rttd_opool_get(Tpool->Get(), GetRawIndex(index)) != nullptr; }
+	static inline Titem *Get(auto index) { return static_cast<Titem *>(rttd_opool_get(Tpool->Get(), GetRawIndex(index))); }
+	static inline Titem *GetIfValid(auto index) { return Get(index); }
+	static inline size_t GetPoolSize() { return rttd_opool_pool_size(Tpool->Get()); }
+	static inline size_t GetNumItems() { return rttd_opool_num_items(Tpool->Get()); }
+	/** Called after an item was deleted (not when cleaning the pool). */
+	static inline void PostDestructor(size_t) {}
+
+	/** Iterator over the valid items, robust against removal of the current item. */
+	struct Iterator {
+		size_t index; ///< Current index.
+		explicit Iterator(size_t index) : index(index) { this->Validate(); }
+		bool operator==(const Iterator &other) const { return this->index == other.index; }
+		Titem *operator*() const { return Get(this->index); }
+		Iterator &operator++() { this->index++; this->Validate(); return *this; }
+	private:
+		void Validate()
+		{
+			while (this->index < GetPoolSize() && !IsValidID(this->index)) this->index++;
+			if (this->index >= GetPoolSize()) this->index = Tpool->max_size;
+		}
+	};
+
+	/** Range over the items from a given index. */
+	struct IterateWrapper {
+		size_t from; ///< First index.
+		Iterator begin() { return Iterator(this->from); }
+		Iterator end() { return Iterator(Tpool->max_size); }
+		bool empty() { return this->begin() == this->end(); }
+	};
+
+	static IterateWrapper Iterate(size_t from = 0) { return {from}; }
+};
+
 #endif /* RUST_POOL_H */
