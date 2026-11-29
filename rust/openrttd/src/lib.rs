@@ -20,6 +20,7 @@ pub mod landscape;
 pub mod map;
 pub mod objects;
 pub mod saveload;
+pub mod station;
 pub mod strgen;
 pub mod string;
 pub mod townname;

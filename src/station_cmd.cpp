@@ -8,6 +8,31 @@
 /** @file station_cmd.cpp Handling of station tiles. */
 
 #include "stdafx.h"
+
+/** Inputs of the rating of one cargo (station::rating::RatingInput in Rust). */
+struct RttdStationRatingInput {
+	int32_t rating; ///< Rating from the NewGRF callback or the cheat, when skip is set.
+	bool skip; ///< Skip the speed, waiting time and waiting amount parts.
+	bool ship; ///< The last vehicle was a ship.
+	bool statue; ///< The owner has a statue in the town.
+	uint8_t last_speed; ///< GoodsEntry::last_speed.
+	uint8_t time_since_pickup; ///< GoodsEntry::time_since_pickup.
+	uint8_t last_age; ///< GoodsEntry::last_age.
+	uint8_t old_rating; ///< GoodsEntry::rating before the update.
+	uint32_t max_waiting_cargo; ///< GoodsEntry::max_waiting_cargo.
+	uint32_t waiting; ///< Available cargo.
+	uint32_t num_dests; ///< Number of next hops.
+};
+
+/** Results of the rating of one cargo (station::rating::RatingOutput in Rust). */
+struct RttdStationRatingOutput {
+	uint8_t rating; ///< New rating.
+	uint32_t waiting; ///< Waiting cargo after losses and capping.
+	bool waiting_changed; ///< The waiting amount changed.
+};
+
+struct Randomizer;
+extern "C" void rttd_station_update_rating(const RttdStationRatingInput *input, Randomizer *random, RttdStationRatingOutput *output);
 #include "core/flatset_type.hpp"
 #include "aircraft.h"
 #include "bridge.h"
@@ -4040,72 +4065,19 @@ static void UpdateStationRating(Station *st)
 			}
 		}
 
-		if (!skip) {
-			int b = ge->last_speed - 85;
-			if (b >= 0) rating += b >> 2;
-
-			uint8_t waittime = ge->time_since_pickup;
-			if (st->last_vehicle_type == VehicleType::Ship) waittime >>= 2;
-			if (waittime <= 21) rating += 25;
-			if (waittime <= 12) rating += 25;
-			if (waittime <= 6) rating += 45;
-			if (waittime <= 3) rating += 35;
-
-			rating -= 90;
-			if (ge->max_waiting_cargo <= 1500) rating += 55;
-			if (ge->max_waiting_cargo <= 1000) rating += 35;
-			if (ge->max_waiting_cargo <= 600) rating += 10;
-			if (ge->max_waiting_cargo <= 300) rating += 20;
-			if (ge->max_waiting_cargo <= 100) rating += 10;
-		}
-
-		if (Company::IsValidID(st->owner) && st->town->statues.Test(st->owner)) rating += 26;
-
-		uint8_t age = ge->last_age;
-		if (age < 3) rating += 10;
-		if (age < 2) rating += 10;
-		if (age < 1) rating += 13;
-
+		/* The rating and the random loss of waiting cargo are computed in Rust: rust/openrttd/src/station/rating.rs. */
 		{
-			int or_ = ge->rating; // old rating
 			uint old_waiting = waiting;
-
-			/* only modify rating in steps of -2, -1, 0, 1 or 2 */
-			ge->rating = rating = ClampTo<uint8_t>(or_ + Clamp(rating - or_, -2, 2));
-
-			/* if rating is <= 64 and more than 100 items waiting on average per destination,
-			 * remove some random amount of goods from the station */
-			if (rating <= 64 && waiting_avg >= 100) {
-				int dec = Random() & 0x1F;
-				if (waiting_avg < 200) dec &= 7;
-				waiting -= (dec + 1) * num_dests;
-				waiting_changed = true;
-			}
-
-			/* if rating is <= 127 and there are any items waiting, maybe remove some goods. */
-			if (rating <= 127 && waiting != 0) {
-				uint32_t r = Random();
-				if (rating <= (int)GB(r, 0, 7)) {
-					/* Need to have int, otherwise it will just overflow etc. */
-					waiting = std::max((int)waiting - (int)((GB(r, 8, 2) + 1) * num_dests), 0);
-					waiting_changed = true;
-				}
-			}
-
-			/* At some point we really must cap the cargo. Previously this
-			 * was a strict 4095, but now we'll have a less strict, but
-			 * increasingly aggressive truncation of the amount of cargo. */
-			static const uint WAITING_CARGO_THRESHOLD  = 1 << 12;
-			static const uint WAITING_CARGO_CUT_FACTOR = 1 <<  6;
-			static const uint MAX_WAITING_CARGO        = 1 << 15;
-
-			if (waiting > WAITING_CARGO_THRESHOLD) {
-				uint difference = waiting - WAITING_CARGO_THRESHOLD;
-				waiting -= (difference / WAITING_CARGO_CUT_FACTOR);
-
-				waiting = std::min(waiting, MAX_WAITING_CARGO);
-				waiting_changed = true;
-			}
+			RttdStationRatingInput input{
+				rating, skip, st->last_vehicle_type == VehicleType::Ship,
+				Company::IsValidID(st->owner) && st->town->statues.Test(st->owner),
+				ge->last_speed, ge->time_since_pickup, ge->last_age, ge->rating, ge->max_waiting_cargo, waiting, num_dests,
+			};
+			RttdStationRatingOutput output;
+			rttd_station_update_rating(&input, &_random, &output);
+			ge->rating = output.rating;
+			waiting = output.waiting;
+			waiting_changed |= output.waiting_changed;
 
 			/* We can't truncate cargo that's already reserved for loading.
 			 * Thus StoredCount() here. */
