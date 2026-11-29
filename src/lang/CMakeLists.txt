@@ -73,10 +73,6 @@ set(LANG_SOURCE_FILES
 
 set(LANG_BINARY_DIR ${CMAKE_BINARY_DIR}/lang)
 
-if (HOST_BINARY_DIR)
-    include(${HOST_BINARY_DIR}/strgen.cmake)
-endif()
-
 # Walk over all the (finished) language files, and generate a command to compile them
 foreach(LANG_SOURCE_FILE IN LISTS LANG_SOURCE_FILES)
     get_filename_component(LANG_SOURCE_FILE_NAME_WE ${LANG_SOURCE_FILE} NAME_WE)
@@ -85,11 +81,11 @@ foreach(LANG_SOURCE_FILE IN LISTS LANG_SOURCE_FILES)
 
     add_custom_command(OUTPUT ${LANG_BINARY_FILE}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${LANG_BINARY_DIR}
-            COMMAND strgen
+            COMMAND ${STRGEN_EXECUTABLE}
                     -s ${CMAKE_CURRENT_SOURCE_DIR}
                     -d ${LANG_BINARY_DIR}
                     ${LANG_SOURCE_FILE}
-            DEPENDS strgen ${MASTER_LANG_FILE}
+            DEPENDS openrttd_rust_build ${STRGEN_EXECUTABLE} ${MASTER_LANG_FILE}
             MAIN_DEPENDENCY ${LANG_SOURCE_FILE}
             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
             COMMENT "Compiling language ${LANG_SOURCE_FILE_NAME_WE}"
@@ -114,10 +110,10 @@ set(TABLE_BINARY_DIR ${GENERATED_BINARY_DIR}/table)
 # Generate a command and target to create the strings table
 add_custom_command_timestamp(OUTPUT ${TABLE_BINARY_DIR}/strings.h
         COMMAND ${CMAKE_COMMAND} -E make_directory ${TABLE_BINARY_DIR}
-        COMMAND strgen
+        COMMAND ${STRGEN_EXECUTABLE}
                 -s ${CMAKE_CURRENT_SOURCE_DIR}
                 -d ${TABLE_BINARY_DIR}
-        DEPENDS strgen ${MASTER_LANG_FILE}
+        DEPENDS openrttd_rust_build ${STRGEN_EXECUTABLE} ${MASTER_LANG_FILE}
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
         COMMENT "Generating table/strings.h"
 )

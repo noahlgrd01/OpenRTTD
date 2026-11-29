@@ -18,5 +18,6 @@ pub mod ini;
 pub mod landscape;
 pub mod map;
 pub mod saveload;
+pub mod strgen;
 pub mod string;
 pub mod townname;

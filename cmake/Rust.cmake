@@ -19,15 +19,21 @@ set(RUST_STATIC_LIB "${RUST_BIN_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}openrttd${CMA
 
 # Build tools implemented in Rust (binaries of the openrttd crate).
 set(SETTINGSGEN_EXECUTABLE "${RUST_BIN_DIR}/settingsgen${CMAKE_EXECUTABLE_SUFFIX}")
+set(STRGEN_EXECUTABLE "${RUST_BIN_DIR}/strgen${CMAKE_EXECUTABLE_SUFFIX}")
 
 file(GLOB_RECURSE RUST_SOURCES CONFIGURE_DEPENDS
-    "${RUST_SOURCE_DIR}/*.rs"
+    "${RUST_SOURCE_DIR}/openrttd/*.rs"
     "${RUST_SOURCE_DIR}/*.toml"
+)
+# Headers read by the crate's build script.
+list(APPEND RUST_SOURCES
+    "${CMAKE_SOURCE_DIR}/src/saveload/saveload.h"
+    "${CMAKE_SOURCE_DIR}/src/table/control_codes.h"
 )
 
 add_custom_command(
     OUTPUT "${RUST_STATIC_LIB}"
-    BYPRODUCTS "${SETTINGSGEN_EXECUTABLE}"
+    BYPRODUCTS "${SETTINGSGEN_EXECUTABLE}" "${STRGEN_EXECUTABLE}"
     COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${RUST_TARGET_DIR}"
             "${CARGO_EXECUTABLE}" build ${RUST_PROFILE_ARG} --manifest-path "${RUST_SOURCE_DIR}/Cargo.toml" -p openrttd
     DEPENDS ${RUST_SOURCES}
