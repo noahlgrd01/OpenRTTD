@@ -23,6 +23,9 @@ ko() { echo "FAILED"; fail=1; }
 step "unit tests"; "$NEW/openttd_test" > "$WORK/unit.log" 2>&1 && ok || ko
 step "regression tests"; (cd "$NEW" && ctest -R regression -j4 > "$WORK/regression.log" 2>&1) && ok || ko
 step "determinism"; WORKDIR="$WORK/det" "$HERE/determinism.sh" "$REF/openttd" "$NEW/openttd" 3000 1 12345 987654321 > "$WORK/det.log" 2>&1 && ok || ko
+for climate in arctic tropic toyland; do
+	step "determinism ($climate)"; CFG_EXTRA="[game_creation]\nlandscape = $climate" WORKDIR="$WORK/det-$climate" "$HERE/determinism.sh" "$REF/openttd" "$NEW/openttd" 3000 7 4242 > "$WORK/det-$climate.log" 2>&1 && ok || ko
+done
 step "savegames new -> reference"; "$HERE/crosscompat.sh" "$NEW/openttd" "$REF/openttd" "$WORK/x1" > "$WORK/x1.log" 2>&1; grep -qE "FAILED|differences" "$WORK/x1.log" && ko || ok
 step "savegames reference -> new"; "$HERE/crosscompat.sh" "$REF/openttd" "$NEW/openttd" "$WORK/x2" > "$WORK/x2.log" 2>&1; grep -qE "FAILED|differences" "$WORK/x2.log" && ko || ok
 

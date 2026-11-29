@@ -194,158 +194,32 @@ static int GetSlopePixelZ_Clear(TileIndex tile, uint x, uint y, [[maybe_unused]]
 	return z + GetPartialPixelZ(x & 0xF, y & 0xF, tileh);
 }
 
-static void UpdateFences(TileIndex tile)
-{
-	assert(IsTileType(tile, TileType::Clear) && IsClearGround(tile, ClearGround::Fields));
-	bool dirty = false;
+/* The tile loop of clear tiles is implemented in Rust: rust/openrttd/src/map/clear.rs. */
 
-	for (DiagDirection dir : EnumRange(DiagDirection::End)) {
-		if (GetFence(tile, dir) != 0) continue;
-		TileIndex neighbour = tile + TileOffsByDiagDir(dir);
-		if (IsTileType(neighbour, TileType::Clear) && IsClearGround(neighbour, ClearGround::Fields)) continue;
-		SetFence(tile, dir, 3);
-		dirty = true;
-	}
+/** What the Rust clear tile loop needs from the game; layout identical to map::clear::ClearLoopEnv. */
+struct RttdClearLoopEnv {
+	uint8_t landscape; ///< LandscapeType of the game.
+	bool editor; ///< The scenario editor is running.
+	Randomizer *random; ///< The game random generator.
+	uint8_t (*snow_line)(); ///< GetSnowLine().
+	void (*mark_dirty)(uint32_t tile); ///< MarkTileDirtyByTile().
+};
 
-	if (dirty) MarkTileDirtyByTile(tile);
-}
-
-
-/**
- * Convert to or from snowy tiles.
- * @param tile The tile to consider.
- */
-static void TileLoopClearAlps(TileIndex tile)
-{
-	int k = GetTileZ(tile) - GetSnowLine() + 1;
-
-	if (!IsSnowTile(tile)) {
-		/* Below the snow line, do nothing if no snow. */
-		/* At or above the snow line, make snow tile if needed. */
-		if (k >= 0) {
-			/* Snow density is started at 0 so that it can gradually reach the required density. */
-			MakeSnow(tile, 0);
-			MarkTileDirtyByTile(tile);
-		}
-		return;
-	}
-
-	/* Update snow density. */
-	uint current_density = GetClearDensity(tile);
-	uint req_density = (k < 0) ? 0u : std::min<uint>(k, 3u);
-
-	if (current_density == req_density) {
-		/* Density at the required level. */
-		if (k >= 0) return;
-		ClearSnow(tile);
-	} else {
-		AddClearDensity(tile, current_density < req_density ? 1 : -1);
-	}
-
-	MarkTileDirtyByTile(tile);
-}
-
-/**
- * Tests if at least one surrounding tile is non-desert
- * @param tile tile to check
- * @return does this tile have at least one non-desert tile around?
- */
-static inline bool NeighbourIsNormal(TileIndex tile)
-{
-	for (DiagDirection dir : EnumRange(DiagDirection::End)) {
-		TileIndex t = tile + TileOffsByDiagDir(dir);
-		if (!IsValidTile(t)) continue;
-		if (GetTropicZone(t) != TropicZone::Desert) return true;
-		if (HasTileWaterClass(t) && GetWaterClass(t) == WaterClass::Sea) return true;
-	}
-	return false;
-}
-
-static void TileLoopClearDesert(TileIndex tile)
-{
-	ClearGround ground = GetClearGround(tile);
-
-	/* Current desert level - 0 if it is not desert */
-	uint current = 0;
-	if (ground == ClearGround::Desert || ground == ClearGround::Rocks) current = GetClearDensity(tile);
-
-	/* Expected desert level - 0 if it shouldn't be desert */
-	uint expected = 0;
-	if (GetTropicZone(tile) == TropicZone::Desert) {
-		expected = NeighbourIsNormal(tile) ? 1 : 3;
-	}
-
-	if (current == expected) return;
-
-	if (ground == ClearGround::Rocks) {
-		SetClearGroundDensity(tile, ClearGround::Rocks, expected);
-	} else if (expected == 0) {
-		SetClearGroundDensity(tile, ClearGround::Grass, 3);
-	} else {
-		/* Transition from clear to desert is not smooth (after clearing desert tile) */
-		SetClearGroundDensity(tile, ClearGround::Desert, expected);
-	}
-
-	MarkTileDirtyByTile(tile);
-}
+extern "C" void rttd_tile_loop_clear(uint32_t tile, const RttdClearLoopEnv *env);
 
 /** @copydoc TileLoopProc */
 static void TileLoop_Clear(TileIndex tile)
 {
 	AmbientSoundEffect(tile);
 
-	switch (_settings_game.game_creation.landscape) {
-		case LandscapeType::Tropic: TileLoopClearDesert(tile); break;
-		case LandscapeType::Arctic: TileLoopClearAlps(tile);   break;
-		default: break;
-	}
-
-	if (IsSnowTile(tile)) return;
-
-	switch (GetClearGround(tile)) {
-		case ClearGround::Grass:
-			if (GetClearDensity(tile) == 3) return;
-
-			if (_game_mode != GameMode::Editor) {
-				if (GetClearCounter(tile) < 7) {
-					AddClearCounter(tile, 1);
-					return;
-				} else {
-					SetClearCounter(tile, 0);
-					AddClearDensity(tile, 1);
-				}
-			} else {
-				SetClearGroundDensity(tile, GB(Random(), 0, 8) > 21 ? ClearGround::Grass : ClearGround::Rough, 3);
-			}
-			break;
-
-		case ClearGround::Fields:
-			UpdateFences(tile);
-
-			if (_game_mode == GameMode::Editor) return;
-
-			if (GetClearCounter(tile) < 7) {
-				AddClearCounter(tile, 1);
-				return;
-			} else {
-				SetClearCounter(tile, 0);
-			}
-
-			if (GetIndustryIndexOfField(tile) == IndustryID::Invalid() && GetFieldType(tile) >= 7) {
-				/* This farmfield is no longer farmfield, so make it grass again */
-				MakeClear(tile, ClearGround::Grass, 2);
-			} else {
-				uint field_type = GetFieldType(tile);
-				field_type = (field_type < 8) ? field_type + 1 : 0;
-				SetFieldType(tile, field_type);
-			}
-			break;
-
-		default:
-			return;
-	}
-
-	MarkTileDirtyByTile(tile);
+	RttdClearLoopEnv env{
+		to_underlying(_settings_game.game_creation.landscape),
+		_game_mode == GameMode::Editor,
+		&_random,
+		[]() -> uint8_t { return GetSnowLine(); },
+		[](uint32_t t) { MarkTileDirtyByTile(TileIndex{t}); },
+	};
+	rttd_tile_loop_clear(tile.base(), &env);
 }
 
 /**

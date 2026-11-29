@@ -18,6 +18,9 @@
 
 use std::ptr;
 
+pub mod clear;
+pub mod tile;
+
 /// Smallest supported map edge (`MIN_MAP_SIZE`).
 pub const MIN_MAP_SIZE_BITS: u32 = 6;
 /// Largest supported map edge (`MAX_MAP_SIZE`).

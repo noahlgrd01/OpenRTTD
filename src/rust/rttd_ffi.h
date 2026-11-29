@@ -91,6 +91,13 @@ int32_t rttd_conv_load_array(RttdReadBuffer *rb, uint8_t *ptr, size_t len, uint8
 int32_t rttd_conv_read_file(RttdReadBuffer *rb, uint8_t file, int64_t *out);
 int32_t rttd_conv_write_file(RttdMemoryDumper *d, uint8_t file, int64_t x);
 
+/* map/tile.rs */
+uint8_t rttd_tile_slope_z(uint32_t tile, int32_t *z);
+uint8_t rttd_tile_pixel_slope_outside_map(int32_t x, int32_t y, int32_t *z);
+int32_t rttd_tile_z(uint32_t tile);
+int32_t rttd_tile_max_z(uint32_t tile);
+int32_t rttd_tile_flat_height(uint32_t tile);
+
 }
 
 #endif /* RTTD_FFI_H */

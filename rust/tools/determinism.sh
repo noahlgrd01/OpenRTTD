@@ -8,7 +8,8 @@
 #
 # Usage: determinism.sh <reference-openttd> <openrttd-openttd> [ticks] [seed...]
 # Environment: SAVTOOL (default: rust/target/release/savtool), WORKDIR (default: a temp dir),
-#              FORMAT (savegame format, default: none).
+#              FORMAT (savegame format, default: none), CFG_EXTRA (extra openttd.cfg lines, e.g.
+#              "[game_creation]\nlandscape = arctic").
 set -eu
 
 REF=$(realpath "$1")
@@ -35,6 +36,7 @@ autosave = off
 [network]
 no_http_content_downloads = true
 CFG
+	if [ -n "${CFG_EXTRA:-}" ]; then printf "%b\n" "$CFG_EXTRA" >> "$2/openttd.cfg"; fi
 	(cd "$2" && "$1" -x -c "$2/openttd.cfg" -g -G "$3" -v null:ticks="$TICKS" -s null -m null > run.log 2>&1)
 	test -f "$2/save/autosave/exit.sav" || { echo "no savegame produced in $2"; cat "$2/run.log"; exit 2; }
 }
