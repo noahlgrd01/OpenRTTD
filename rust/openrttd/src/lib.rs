@@ -14,5 +14,6 @@
 //! with `rttd_`; its C declaration is in `src/rust/rttd_ffi.h` on the C++ side.
 
 pub mod core;
+pub mod landscape;
 pub mod map;
 pub mod saveload;
