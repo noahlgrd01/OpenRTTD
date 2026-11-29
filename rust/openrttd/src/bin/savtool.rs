@@ -81,6 +81,27 @@ fn is_ignored(path: &str, ignore: &[String]) -> bool {
     ignore.iter().any(|i| normalized == *i || normalized.starts_with(&format!("{i}.")))
 }
 
+fn dump(path: &str, id: &str, index: Option<u32>) -> Result<bool, String> {
+    let s = load(path)?;
+    let id: [u8; 4] = id.as_bytes().try_into().map_err(|_| "chunk ids have 4 letters".to_string())?;
+    let c = s.chunk(&id).ok_or_else(|| format!("no chunk {}", String::from_utf8_lossy(&id)))?;
+    let fields = parse_header(c.header.as_deref().ok_or("not a table chunk")?).map_err(|e| e.to_string())?;
+    let e = match index {
+        Some(i) => c.elements.iter().find(|e| e.index == i),
+        None => c.elements.first(),
+    }
+    .ok_or("no such element")?;
+    let (values, rest) = decode_element(&fields, &e.data).map_err(|e| e.to_string())?;
+    println!("{}[{}]:", c.name(), e.index);
+    for (f, v) in fields.iter().zip(&values) {
+        println!("  {} = {v}", f.name);
+    }
+    if rest > 0 {
+        println!("  ({rest} bytes of extra data)");
+    }
+    Ok(true)
+}
+
 fn first_diff(a: &[u8], b: &[u8]) -> Option<usize> {
     a.iter().zip(b).position(|(x, y)| x != y).or((a.len() != b.len()).then(|| a.len().min(b.len())))
 }
@@ -177,11 +198,12 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("info") if args.len() == 2 => info(&args[1]).map(|_| true),
         Some("map") if args.len() == 2 => map(&args[1]),
+        Some("dump") if args.len() == 3 || args.len() == 4 => dump(&args[1], &args[2], args.get(3).and_then(|i| i.parse().ok())),
         Some("diff") if args.len() == 3 || (args.len() == 5 && args[3] == "--ignore") => {
             let ignore: Vec<String> = args.get(4).map(|s| s.split(',').map(str::to_owned).collect()).unwrap_or_default();
             diff(&args[1], &args[2], &ignore)
         }
-        _ => Err("usage: savtool info <file> | savtool map <file> | savtool diff <a> <b> [--ignore ID,ID,...]".into()),
+        _ => Err("usage: savtool info <file> | savtool map <file> | savtool dump <file> <CHUNK> [index] | savtool diff <a> <b> [--ignore ID,ID,...]".into()),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,

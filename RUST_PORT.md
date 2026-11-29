@@ -35,6 +35,7 @@ Determinism is a hard requirement: game state code must be bit-identical to the 
 ## Tools
 
 - `rust/target/release/savtool info <file>`: list the chunks of a savegame (any compression).
+- `rust/target/release/savtool dump <file> <CHUNK> [index]`: print the decoded fields of a table chunk element.
 - `rust/target/release/savtool diff <a> <b> [--ignore ID,ID.field]`: compare two savegames chunk by
   chunk; table chunks are decoded generically and compared field by field.
 - `rust/tools/determinism.sh <reference-openttd> <openrttd-openttd> [ticks] [seeds...]`: run the same
@@ -83,6 +84,7 @@ cd build && ctest            # C++ unit tests and regression (AI / GS) tests
 | 2026-11-28 | `src/saveload/map_sl.cpp` (MAPT…MAP8 layer chunks) | `saveload::map_chunks` | Encoding/decoding in Rust, including old formats; the C++ handler only moves bytes |
 | 2026-11-29 | `src/tile_map.cpp`, `src/tile_map.h`, `src/water_map.h` (slopes, heights, tile/owner/tropic/water class accessors) | `map::tile` | Slope and height functions forward to Rust; inline accessors also available in Rust |
 | 2026-11-29 | `src/clear_map.h`, `src/clear_cmd.cpp` (tile loop: grass, snow, desert, fields and fences) | `map::clear` | `TileLoop_Clear` forwards to Rust (ambient sound, snow line and dirty marking through callbacks) |
+| 2026-11-29 | `src/tree_map.h`, `src/tree_cmd.cpp` (tile loop: ground under trees, growth, spreading, death; `CanPlantTreesOnTile`) | `map::trees` | `TileLoop_Trees` forwards to Rust; sounds, shore flooding and `MakeShore` through callbacks |
 | 2026-11-29 | `src/tgp.cpp` (TerraGenesis Perlin terrain generator) | `landscape::tgp` | Whole generator in Rust, bit-identical (integer truncations and float/double mix reproduced); C++ only applies the heights to the map |
 | 2026-11-29 | `src/saveload/saveload.cpp` (`ReadValue`, `WriteValue`, `SlSaveLoadConv`, numeric arrays of `SlCopyInternal`) | `saveload::conv` | Numeric conversions in Rust; labels, old string ids and old names stay C++ |
 | 2026-11-29 | `src/saveload/saveload.cpp` (`SlIterateArray`, `SlSkipArray`, `SlSetLength`, `SlSetArrayIndex`, chunk headers in `SlLoadChunk`/`SlLoadCheckChunk`/`SlSaveChunk`) | `saveload::framing` | Framing state shared with C++ (`RttdFrameState`). A table chunk ending before its header is now a corrupt-savegame error instead of an assertion failure |

@@ -10,7 +10,7 @@
 //! Port of `src/tile_map.h` / `src/tile_map.cpp` and the water class accessors of `src/water_map.h`:
 //! basic accessors of the tile array, slopes and heights.
 
-use super::{MapState, TileBase, TileIndex};
+use super::{MapState, TileBase, TileExtended, TileIndex};
 
 /// Type of a tile (`TileType`), stored in bits 4..7 of `TileBase::type_`.
 #[repr(u8)]
@@ -84,6 +84,20 @@ pub const TILE_HEIGHT: i32 = 8;
 pub const DIAGDIR_OFFSETS: [(i32, i32); 4] = [(-1, 0), (0, 1), (1, 0), (0, -1)];
 
 impl MapState {
+    /// Mutable base data of a tile.
+    pub(crate) fn base_mut(&mut self, t: TileIndex) -> &mut TileBase {
+        assert!(t < self.size);
+        // SAFETY: `t` is on the map, whose array has `size` elements.
+        unsafe { &mut *self.base_tiles.add(t as usize) }
+    }
+
+    /// Mutable extended data of a tile.
+    pub(crate) fn ext_mut(&mut self, t: TileIndex) -> &mut TileExtended {
+        assert!(t < self.size);
+        // SAFETY: as above.
+        unsafe { &mut *self.extended_tiles.add(t as usize) }
+    }
+
     #[inline]
     pub fn base(&self, t: TileIndex) -> &TileBase {
         &self.base_tiles()[t as usize]

@@ -98,6 +98,9 @@ int32_t rttd_tile_z(uint32_t tile);
 int32_t rttd_tile_max_z(uint32_t tile);
 int32_t rttd_tile_flat_height(uint32_t tile);
 
+/* map/trees.rs */
+bool rttd_can_plant_trees_on_tile(uint32_t tile, bool allow_desert);
+
 }
 
 #endif /* RTTD_FFI_H */

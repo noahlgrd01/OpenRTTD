@@ -20,6 +20,7 @@ use std::ptr;
 
 pub mod clear;
 pub mod tile;
+pub mod trees;
 
 /// Smallest supported map edge (`MIN_MAP_SIZE`).
 pub const MIN_MAP_SIZE_BITS: u32 = 6;

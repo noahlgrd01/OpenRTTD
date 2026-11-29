@@ -27,6 +27,7 @@
 #include "newgrf_generic.h"
 #include "timer/timer_game_tick.h"
 #include "tree_cmd.h"
+#include "rust/rttd_ffi.h"
 #include "landscape_cmd.h"
 
 #include "table/strings.h"
@@ -60,17 +61,7 @@ static const uint16_t EDITOR_TREE_DIV = 5;                   ///< Game editor tr
  */
 static bool CanPlantTreesOnTile(TileIndex tile, bool allow_desert)
 {
-	switch (GetTileType(tile)) {
-		case TileType::Water:
-			/* Consistency with normal rocky tiles, coast with rocks is not eligible for trees. */
-			return !IsBridgeAbove(tile) && GetWaterTileType(tile) == WaterTileType::Coast && !IsSlopeWithOneCornerRaised(GetTileSlope(tile));
-
-		case TileType::Clear:
-			return !IsBridgeAbove(tile) && !IsClearGround(tile, ClearGround::Fields) && !IsClearGround(tile, ClearGround::Rocks) &&
-			       (allow_desert || !IsClearGround(tile, ClearGround::Desert));
-
-		default: return false;
-	}
+	return rttd_can_plant_trees_on_tile(tile.base(), allow_desert);
 }
 
 /**
@@ -764,205 +755,52 @@ static void GetTileDesc_Trees(TileIndex tile, TileDesc &td)
 	td.owner[0] = GetTileOwner(tile);
 }
 
-static void TileLoopTreesDesert(TileIndex tile)
-{
-	switch (GetTropicZone(tile)) {
-		case TropicZone::Desert:
-			if (GetTreeGround(tile) != TreeGround::SnowOrDesert) {
-				SetTreeGroundDensity(tile, TreeGround::SnowOrDesert, 3);
-				MarkTileDirtyByTile(tile);
-			}
-			break;
+/* The tile loop of tree tiles is implemented in Rust: rust/openrttd/src/map/trees.rs. */
 
-		case TropicZone::Rainforest: {
+/** What the Rust tree tile loop needs from the game; layout identical to map::trees::TreeLoopEnv. */
+struct RttdTreeLoopEnv {
+	uint8_t landscape; ///< LandscapeType of the game.
+	uint8_t extra_tree_placement; ///< ExtraTreePlacement setting.
+	bool ambient_sounds; ///< Ambient sounds are enabled.
+	uint64_t tick_counter; ///< TimerGameTick::counter.
+	Randomizer *random; ///< The game random generator.
+	uint8_t (*snow_line)(); ///< GetSnowLine().
+	void (*mark_dirty)(uint32_t tile); ///< MarkTileDirtyByTile().
+	void (*tile_loop_water)(uint32_t tile); ///< TileLoop_Water().
+	void (*ambient_sound)(uint32_t tile); ///< AmbientSoundEffect().
+	void (*play_sound)(uint8_t kind, uint8_t variant, uint32_t tile); ///< Tree ambient sound: 0 rainforest, 1 arctic snow.
+	void (*clear_neighbour_non_flooding_states)(uint32_t tile); ///< ClearNeighbourNonFloodingStates().
+	void (*make_shore)(uint32_t tile); ///< MakeShore().
+};
+
+extern "C" void rttd_tile_loop_trees(uint32_t tile, const RttdTreeLoopEnv *env);
+
+/** @copydoc TileLoopProc */
+static void TileLoop_Trees(TileIndex tile)
+{
+	RttdTreeLoopEnv env{
+		to_underlying(_settings_game.game_creation.landscape),
+		_settings_game.construction.extra_tree_placement,
+		_settings_client.sound.ambient,
+		TimerGameTick::counter,
+		&_random,
+		[]() -> uint8_t { return GetSnowLine(); },
+		[](uint32_t t) { MarkTileDirtyByTile(TileIndex{t}); },
+		[](uint32_t t) { TileLoop_Water(TileIndex{t}); },
+		[](uint32_t t) { AmbientSoundEffect(TileIndex{t}); },
+		[](uint8_t kind, uint8_t variant, uint32_t t) {
 			static const SoundFx forest_sounds[] = {
 				SND_42_RAINFOREST_1,
 				SND_43_RAINFOREST_2,
 				SND_44_RAINFOREST_3,
 				SND_48_RAINFOREST_4
 			};
-			uint32_t r = Random();
-
-			if (Chance16I(1, 200, r) && _settings_client.sound.ambient) SndPlayTileFx(forest_sounds[GB(r, 16, 2)], tile);
-			break;
-		}
-
-		default: break;
-	}
-}
-
-static void TileLoopTreesAlps(TileIndex tile)
-{
-	int k = GetTileZ(tile) - GetSnowLine() + 1;
-
-	if (k < 0) {
-		switch (GetTreeGround(tile)) {
-			case TreeGround::SnowOrDesert: SetTreeGroundDensity(tile, TreeGround::Grass, 3); break;
-			case TreeGround::RoughSnow:  SetTreeGroundDensity(tile, TreeGround::Rough, 3); break;
-			default: return;
-		}
-	} else {
-		uint density = std::min<uint>(k, 3);
-
-		if (GetTreeGround(tile) != TreeGround::SnowOrDesert && GetTreeGround(tile) != TreeGround::RoughSnow) {
-			TreeGround tg = GetTreeGround(tile) == TreeGround::Rough ? TreeGround::RoughSnow : TreeGround::SnowOrDesert;
-			SetTreeGroundDensity(tile, tg, density);
-		} else if (GetTreeDensity(tile) != density) {
-			SetTreeGroundDensity(tile, GetTreeGround(tile), density);
-		} else {
-			if (GetTreeDensity(tile) == 3) {
-				uint32_t r = Random();
-				if (Chance16I(1, 200, r) && _settings_client.sound.ambient) {
-					SndPlayTileFx((r & 0x80000000) ? SND_39_ARCTIC_SNOW_2 : SND_34_ARCTIC_SNOW_1, tile);
-				}
-			}
-			return;
-		}
-	}
-	MarkTileDirtyByTile(tile);
-}
-
-/**
- * Check if trees on this tile are allowed to spread.
- * If they are allowed to spread, they are also allowed to die.
- * @param tile The tile to check.
- * @return Whether trees on this tile can spread.
- */
-static bool TreesOnTileCanSpread(TileIndex tile)
-{
-	/* Desert and rainforest trees need special handling. */
-	if (_settings_game.game_creation.landscape == LandscapeType::Tropic) {
-		switch (GetTropicZone(tile)) {
-			case TropicZone::Desert:
-				/* Cacti never spread. */
-				return false;
-			case TropicZone::Rainforest:
-				return (_settings_game.construction.extra_tree_placement == ETP_SPREAD_ALL || _settings_game.construction.extra_tree_placement == ETP_SPREAD_RAINFOREST);
-			default:
-				return _settings_game.construction.extra_tree_placement == ETP_SPREAD_ALL;
-		}
-	}
-
-	return (_settings_game.construction.extra_tree_placement == ETP_SPREAD_ALL);
-}
-
-/** @copydoc TileLoopProc */
-static void TileLoop_Trees(TileIndex tile)
-{
-	if (GetTreeGround(tile) == TreeGround::Shore) {
-		TileLoop_Water(tile);
-	} else {
-		switch (_settings_game.game_creation.landscape) {
-			case LandscapeType::Tropic: TileLoopTreesDesert(tile); break;
-			case LandscapeType::Arctic: TileLoopTreesAlps(tile);   break;
-			default: break;
-		}
-	}
-
-	AmbientSoundEffect(tile);
-
-	/* TimerGameTick::counter is incremented by 256 between each call, so ignore lower 8 bits.
-	 * Also, we use a simple hash to spread the updates evenly over the map.
-	 * 11 and 9 are just some co-prime numbers for better spread.
-	 */
-	uint32_t cycle = 11 * TileX(tile) + 9 * TileY(tile) + (TimerGameTick::counter >> 8);
-
-	/* Handle growth of grass (under trees/on TileType::Trees tiles) at every 8th processings, like it's done for grass on TileType::Clear tiles. */
-	if ((cycle & 7) == 7 && GetTreeGround(tile) == TreeGround::Grass) {
-		uint density = GetTreeDensity(tile);
-		if (density < 3) {
-			SetTreeGroundDensity(tile, TreeGround::Grass, density + 1);
-			MarkTileDirtyByTile(tile);
-		}
-	}
-
-	if (_settings_game.construction.extra_tree_placement == ETP_NO_GROWTH_NO_SPREAD) return;
-
-	static const uint32_t TREE_UPDATE_FREQUENCY = 16;  // How many tile updates happen for one tree update
-	if (cycle % TREE_UPDATE_FREQUENCY != TREE_UPDATE_FREQUENCY - 1) return;
-
-	switch (GetTreeGrowth(tile)) {
-		case TreeGrowthStage::Grown: // regular sized tree
-			if (_settings_game.game_creation.landscape == LandscapeType::Tropic &&
-					GetTreeType(tile) != TREE_CACTUS &&
-					GetTropicZone(tile) == TropicZone::Desert) {
-				AddTreeGrowth(tile, 1);
-			} else {
-				switch (GB(Random(), 0, 3)) {
-					case 0: // start destructing
-						AddTreeGrowth(tile, 1);
-						break;
-
-					case 1: // add a tree
-						if (GetTreeCount(tile) < 4 && TreesOnTileCanSpread(tile)) {
-							AddTreeCount(tile, 1);
-							SetTreeGrowth(tile, TreeGrowthStage::Growing1);
-							break;
-						}
-						[[fallthrough]];
-
-					case 2: { // add a neighbouring tree
-						if (!TreesOnTileCanSpread(tile)) break;
-
-						TreeType treetype = GetTreeType(tile);
-
-						tile += TileOffsByDir(RandomRange(Direction::End));
-
-						if (!CanPlantTreesOnTile(tile, false)) return;
-
-						/* Don't plant trees, if ground was freshly cleared */
-						if (IsTileType(tile, TileType::Clear) && GetClearGround(tile) == ClearGround::Grass && !IsSnowTile(tile) && GetClearDensity(tile) != 3) return;
-
-						PlantTreesOnTile(tile, treetype, 0, TreeGrowthStage::Growing1);
-
-						break;
-					}
-
-					default:
-						return;
-				}
-			}
-			break;
-
-		case TreeGrowthStage::Dead: // final stage of tree destruction
-			if (!TreesOnTileCanSpread(tile)) {
-				/* if trees can't spread just plant a new one to prevent deforestation */
-				SetTreeGrowth(tile, TreeGrowthStage::Growing1);
-			} else if (GetTreeCount(tile) > 1) {
-				/* more than one tree, delete it */
-				AddTreeCount(tile, -1);
-				SetTreeGrowth(tile, TreeGrowthStage::Grown);
-			} else {
-				/* just one tree, change type into TileType::Clear */
-				switch (GetTreeGround(tile)) {
-					case TreeGround::Shore: MakeShore(tile); break;
-					case TreeGround::Grass: MakeClear(tile, ClearGround::Grass, GetTreeDensity(tile)); break;
-					case TreeGround::Rough: MakeClear(tile, ClearGround::Rough, 3); break;
-					case TreeGround::RoughSnow: {
-						uint density = GetTreeDensity(tile);
-						MakeClear(tile, ClearGround::Rough, 3);
-						MakeSnow(tile, density);
-						break;
-					}
-					default: // snow or desert
-						if (_settings_game.game_creation.landscape == LandscapeType::Tropic) {
-							MakeClear(tile, ClearGround::Desert, GetTreeDensity(tile));
-						} else {
-							uint density = GetTreeDensity(tile);
-							MakeClear(tile, ClearGround::Grass, 3);
-							MakeSnow(tile, density);
-						}
-						break;
-				}
-			}
-			break;
-
-		default:
-			AddTreeGrowth(tile, 1);
-			break;
-	}
-
-	MarkTileDirtyByTile(tile);
+			SndPlayTileFx(kind == 0 ? forest_sounds[variant & 3] : (variant != 0 ? SND_39_ARCTIC_SNOW_2 : SND_34_ARCTIC_SNOW_1), TileIndex{t});
+		},
+		[](uint32_t t) { ClearNeighbourNonFloodingStates(TileIndex{t}); },
+		[](uint32_t t) { MakeShore(TileIndex{t}); },
+	};
+	rttd_tile_loop_trees(tile.base(), &env);
 }
 
 /**

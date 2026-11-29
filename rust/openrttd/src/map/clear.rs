@@ -11,7 +11,7 @@
 //! snow, desert and farm fields).
 
 use super::tile::{OWNER_NONE, TileType, tropic_zone, water_class};
-use super::{MapState, TileBase, TileExtended, TileIndex};
+use super::{MapState, TileExtended, TileIndex};
 use crate::core::random::Randomizer;
 
 /// Ground of a clear tile (`ClearGround`).
@@ -35,18 +35,6 @@ pub mod landscape {
 }
 
 impl MapState {
-    fn base_mut(&mut self, t: TileIndex) -> &mut TileBase {
-        assert!(t < self.size);
-        // SAFETY: `t` is on the map, whose array has `size` elements.
-        unsafe { &mut *self.base_tiles.add(t as usize) }
-    }
-
-    fn ext_mut(&mut self, t: TileIndex) -> &mut TileExtended {
-        assert!(t < self.size);
-        // SAFETY: as above.
-        unsafe { &mut *self.extended_tiles.add(t as usize) }
-    }
-
     /// `IsSnowTile`.
     pub fn is_snow_tile(&self, t: TileIndex) -> bool {
         self.base(t).m3 & (1 << 4) != 0
