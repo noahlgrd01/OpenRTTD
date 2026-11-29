@@ -42,6 +42,9 @@ extern "C" {
 	void *rttd_subsidy_insert_at(size_t index);
 	void rttd_subsidy_remove(size_t index);
 	void rttd_subsidy_clean();
+	bool rttd_subsidy_is_duplicate(CargoType cargo_type, Source src, Source dst);
+	size_t rttd_subsidy_with_source(Source source, uint16_t *out, size_t cap);
+	size_t rttd_subsidy_decrement_months(uint16_t *out, size_t cap);
 }
 
 /** Pool for the subsidies, owned by Rust. */
@@ -144,16 +147,12 @@ void RebuildSubsidisedSourceAndDestinationCache()
  */
 void DeleteSubsidyWith(Source source)
 {
-	bool dirty = false;
+	/* The matching subsidies are found by Rust: rust/openrttd/src/objects/subsidy.rs. */
+	std::array<uint16_t, SubsidyID::End().base()> found;
+	size_t n = rttd_subsidy_with_source(source, found.data(), found.size());
+	for (size_t i = 0; i < n; i++) delete Subsidy::Get(found[i]);
 
-	for (Subsidy *s : Subsidy::Iterate()) {
-		if (s->src == source || s->dst == source) {
-			delete s;
-			dirty = true;
-		}
-	}
-
-	if (dirty) {
+	if (n != 0) {
 		InvalidateWindowData(WindowClass::SubsidyList, 0);
 		RebuildSubsidisedSourceAndDestinationCache();
 	}
@@ -168,12 +167,7 @@ void DeleteSubsidyWith(Source source)
  */
 static bool CheckSubsidyDuplicate(CargoType cargo, Source src, Source dst)
 {
-	for (const Subsidy *s : Subsidy::Iterate()) {
-		if (s->cargo_type == cargo && s->src == src && s->dst == dst) {
-			return true;
-		}
-	}
-	return false;
+	return rttd_subsidy_is_duplicate(cargo, src, dst);
 }
 
 /**
@@ -443,10 +437,14 @@ bool FindSubsidyCargoDestination(CargoType cargo_type, Source src)
 /** Perform the economy monthly update of open subsidies, and try to create a new one. */
 static const IntervalTimer<TimerGameEconomy> _economy_subsidies_monthly({TimerGameEconomy::Trigger::Month, TimerGameEconomy::Priority::Subsidy}, [](auto)
 {
-	bool modified = false;
+	/* Rust decrements the remaining months of all subsidies and returns the expired ones, in index order. */
+	std::array<uint16_t, SubsidyID::End().base()> expired;
+	size_t num_expired = rttd_subsidy_decrement_months(expired.data(), expired.size());
+	bool modified = num_expired != 0;
 
-	for (Subsidy *s : Subsidy::Iterate()) {
-		if (--s->remaining == 0) {
+	for (size_t i = 0; i < num_expired; i++) {
+		Subsidy *s = Subsidy::Get(expired[i]);
+		{
 			if (!s->IsAwarded()) {
 				const CargoSpec *cs = CargoSpec::Get(s->cargo_type);
 				EncodedString headline = GetEncodedString(STR_NEWS_OFFER_OF_SUBSIDY_EXPIRED, cs->name, s->src.GetFormat(), s->src.id, s->dst.GetFormat(), s->dst.id);
@@ -463,7 +461,6 @@ static const IntervalTimer<TimerGameEconomy> _economy_subsidies_monthly({TimerGa
 				Game::NewEvent(new ScriptEventSubsidyExpired(s->index));
 			}
 			delete s;
-			modified = true;
 		}
 	}
 

@@ -52,6 +52,92 @@ const _: () = assert!(size_of::<Subsidy>() == 16);
 /// `SubsidyPool`: 256 subsidies, growing one by one.
 pub static mut SUBSIDIES: Pool<Box<Subsidy>> = Pool::new("Subsidy", 256, 1);
 
+#[allow(clippy::deref_addrof)]
+fn subsidies() -> &'static mut Pool<Box<Subsidy>> {
+    // SAFETY: game state is only touched from the game loop thread.
+    unsafe { &mut *(&raw mut SUBSIDIES) }
+}
+
+/// \`CheckSubsidyDuplicate\`: a subsidy for this cargo and route already exists.
+pub fn is_duplicate(pool: &Pool<Box<Subsidy>>, cargo_type: u8, src: Source, dst: Source) -> bool {
+    pool.iter().any(|(_, s)| s.cargo_type == cargo_type && s.src == src && s.dst == dst)
+}
+
+/// Indices of the subsidies with \`source\` as source or destination (\`DeleteSubsidyWith\`).
+pub fn with_source(pool: &Pool<Box<Subsidy>>, source: Source) -> Vec<usize> {
+    pool.iter().filter(|(_, s)| s.src == source || s.dst == source).map(|(i, _)| i).collect()
+}
+
+/// Monthly update: decrement the remaining months of every subsidy (\`_economy_subsidies_monthly\`) and
+/// return the indices of the expired ones, in index order; they are removed by the caller.
+pub fn decrement_months(pool: &mut Pool<Box<Subsidy>>) -> Vec<usize> {
+    let indices: Vec<usize> = pool.iter().map(|(i, _)| i).collect();
+    let mut expired = Vec::new();
+    for i in indices {
+        let s = pool.get_mut(i).unwrap();
+        s.remaining = s.remaining.wrapping_sub(1);
+        if s.remaining == 0 {
+            expired.push(i);
+        }
+    }
+    expired
+}
+
+pub mod logic_ffi {
+    use super::{Source, decrement_months, is_duplicate, subsidies, with_source};
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rttd_subsidy_is_duplicate(cargo_type: u8, src: Source, dst: Source) -> bool {
+        is_duplicate(subsidies(), cargo_type, src, dst)
+    }
+
+    /// Write up to \`cap\` indices of the subsidies linked to \`source\` to \`out\`; returns their number.
+    ///
+    /// # Safety
+    /// \`out\` must be valid for \`cap\` entries.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_subsidy_with_source(source: Source, out: *mut u16, cap: usize) -> usize {
+        let v = with_source(subsidies(), source);
+        for (k, &i) in v.iter().take(cap).enumerate() {
+            unsafe { *out.add(k) = i as u16 };
+        }
+        v.len()
+    }
+
+    /// Decrement all subsidies; write the expired indices (at most \`cap\`) to \`out\` and return their number.
+    ///
+    /// # Safety
+    /// \`out\` must be valid for \`cap\` entries.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_subsidy_decrement_months(out: *mut u16, cap: usize) -> usize {
+        let v = decrement_months(subsidies());
+        for (k, &i) in v.iter().take(cap).enumerate() {
+            unsafe { *out.add(k) = i as u16 };
+        }
+        v.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logic() {
+        let mut p: Pool<Box<Subsidy>> = Pool::new("Subsidy", 256, 1);
+        let town = |id| Source { id, kind: 1 };
+        for (i, rem) in [3u16, 1, 2].iter().enumerate() {
+            p.insert(Box::new(Subsidy { index: i as u16, cargo_type: 0, remaining: *rem, awarded: 0xFF, src: town(i as u16), dst: town(9) })).unwrap();
+        }
+        assert!(is_duplicate(&p, 0, town(1), town(9)));
+        assert!(!is_duplicate(&p, 1, town(1), town(9)));
+        assert_eq!(with_source(&p, town(9)), vec![0, 1, 2]);
+        assert_eq!(with_source(&p, town(2)), vec![2]);
+        assert_eq!(decrement_months(&mut p), vec![1]);
+        assert_eq!(p.get(0).unwrap().remaining, 2);
+    }
+}
+
 pub mod ffi {
     use super::{SUBSIDIES, Subsidy};
     crate::object_pool_ffi!(SUBSIDIES: Subsidy;
