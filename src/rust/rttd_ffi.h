@@ -83,6 +83,14 @@ int32_t rttd_frame_begin_load_chunk(RttdFrameState *st, RttdReadBuffer *rb);
 int32_t rttd_frame_begin_save_chunk(RttdFrameState *st, RttdMemoryDumper *d, const uint8_t *id, uint8_t chunk_type);
 int32_t rttd_frame_end_save_chunk(RttdFrameState *st, RttdMemoryDumper *d);
 
+/* saveload/conv.rs; status codes 0-3 as stream.rs, 8 out of range / unsupported type. */
+int64_t rttd_read_value(const uint8_t *ptr, uint8_t mem, bool *ok);
+bool rttd_write_value(uint8_t *ptr, uint8_t mem, int64_t val);
+int32_t rttd_conv_save_array(RttdMemoryDumper *d, const uint8_t *ptr, size_t len, uint8_t file, uint8_t mem);
+int32_t rttd_conv_load_array(RttdReadBuffer *rb, uint8_t *ptr, size_t len, uint8_t file, uint8_t mem);
+int32_t rttd_conv_read_file(RttdReadBuffer *rb, uint8_t file, int64_t *out);
+int32_t rttd_conv_write_file(RttdMemoryDumper *d, uint8_t file, int64_t x);
+
 }
 
 #endif /* RTTD_FFI_H */

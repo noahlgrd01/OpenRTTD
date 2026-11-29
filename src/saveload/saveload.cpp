@@ -874,19 +874,10 @@ size_t SlGetFieldLength()
  */
 int64_t ReadValue(const void *ptr, VarMemType conv)
 {
-	switch (conv) {
-		case VarMemType::Bool: return (*static_cast<const bool *>(ptr) != 0);
-		case VarMemType::I8: return *static_cast<const int8_t *>(ptr);
-		case VarMemType::U8: return *static_cast<const uint8_t *>(ptr);
-		case VarMemType::I16: return *static_cast<const int16_t *>(ptr);
-		case VarMemType::U16: return *static_cast<const uint16_t *>(ptr);
-		case VarMemType::I32: return *static_cast<const int32_t *>(ptr);
-		case VarMemType::U32: return *static_cast<const uint32_t *>(ptr);
-		case VarMemType::I64: return *static_cast<const int64_t *>(ptr);
-		case VarMemType::U64: return *static_cast<const uint64_t *>(ptr);
-		case VarMemType::Null: return 0;
-		default: NOT_REACHED();
-	}
+	bool ok;
+	int64_t val = rttd_read_value(static_cast<const uint8_t *>(ptr), to_underlying(conv), &ok);
+	if (!ok) NOT_REACHED();
+	return val;
 }
 
 /**
@@ -898,19 +889,25 @@ int64_t ReadValue(const void *ptr, VarMemType conv)
  */
 void WriteValue(void *ptr, VarMemType conv, int64_t val)
 {
-	switch (conv) {
-		case VarMemType::Bool: *static_cast<bool *>(ptr) = (val != 0); break;
-		case VarMemType::I8: *static_cast<int8_t *>(ptr) = val; break;
-		case VarMemType::U8: *static_cast<uint8_t *>(ptr) = val; break;
-		case VarMemType::I16: *static_cast<int16_t *>(ptr) = val; break;
-		case VarMemType::U16: *static_cast<uint16_t *>(ptr) = val; break;
-		case VarMemType::I32: *static_cast<int32_t *>(ptr) = val; break;
-		case VarMemType::U32: *static_cast<uint32_t *>(ptr) = val; break;
-		case VarMemType::I64: *static_cast<int64_t *>(ptr) = val; break;
-		case VarMemType::U64: *static_cast<uint64_t *>(ptr) = val; break;
-		case VarMemType::Name: *reinterpret_cast<std::string *>(ptr) = CopyFromOldName(static_cast<StringID>(val)); break;
-		case VarMemType::Null: break;
-		default: NOT_REACHED();
+	if (conv == VarMemType::Name) {
+		*reinterpret_cast<std::string *>(ptr) = CopyFromOldName(static_cast<StringID>(val));
+		return;
+	}
+	if (!rttd_write_value(static_cast<uint8_t *>(ptr), to_underlying(conv), val)) NOT_REACHED();
+}
+
+/**
+ * Turn a status code of the Rust conversion functions into the matching error.
+ * @param status The status code: 0 ok, 1-3 stream errors, 8 value out of range or unsupported type.
+ */
+static void SlCheckConv(int32_t status)
+{
+	switch (status) {
+		case RTTD_STREAM_OK: return;
+		case RTTD_STREAM_END:
+		case RTTD_STREAM_CALLBACK:
+		case RTTD_STREAM_BAD_GAMMA: _sl.reader->Check(status); return;
+		default: NOT_REACHED(); // An assertion on the value range in the original code.
 	}
 }
 
@@ -937,40 +934,7 @@ static void SlSaveLoadConv(void *ptr, VarType conv)
 			int64_t x = ReadValue(ptr, conv.mem);
 
 			/* Write the value to the file and check if its value is in the desired range */
-			switch (conv.file) {
-				case VarFileType::I8:
-					assert(x >= -128 && x <= 127);
-					SlWriteByte(x);
-					break;
-
-				case VarFileType::U8:
-					assert(x >= 0 && x <= 255);
-					SlWriteByte(x);
-					break;
-
-				case VarFileType::I16:
-					assert(x >= -32768 && x <= 32767);
-					SlWriteUint16(x);
-					break;
-
-				case VarFileType::StringID:
-				case VarFileType::U16:
-					assert(x >= 0 && x <= 65535);
-					SlWriteUint16(x);
-					break;
-
-				case VarFileType::I32:
-				case VarFileType::U32:
-					SlWriteUint32(static_cast<uint32_t>(x));
-					break;
-
-				case VarFileType::I64:
-				case VarFileType::U64:
-					SlWriteUint64(x);
-					break;
-
-				default: NOT_REACHED();
-			}
+			SlCheckConv(rttd_conv_write_file(_sl.dumper->d, to_underlying(conv.file), x));
 			break;
 		}
 		case SaveLoadAction::LoadCheck:
@@ -987,18 +951,8 @@ static void SlSaveLoadConv(void *ptr, VarType conv)
 
 			int64_t x;
 			/* Read a value from the file */
-			switch (conv.file) {
-				case VarFileType::I8: x = static_cast<int8_t>(SlReadByte()); break;
-				case VarFileType::U8: x = static_cast<uint8_t>(SlReadByte()); break;
-				case VarFileType::I16: x = static_cast<int16_t>(SlReadUint16()); break;
-				case VarFileType::U16: x = static_cast<uint16_t>(SlReadUint16()); break;
-				case VarFileType::I32: x = static_cast<int32_t>(SlReadUint32()); break;
-				case VarFileType::U32: x = static_cast<uint32_t>(SlReadUint32()); break;
-				case VarFileType::I64: x = static_cast<int64_t>(SlReadUint64()); break;
-				case VarFileType::U64: x = static_cast<uint64_t>(SlReadUint64()); break;
-				case VarFileType::StringID: x = RemapOldStringID(static_cast<StringID>(SlReadUint16())).base(); break;
-				default: NOT_REACHED();
-			}
+			SlCheckConv(rttd_conv_read_file(_sl.reader->rb, to_underlying(conv.file), &x));
+			if (conv.file == VarFileType::StringID) x = RemapOldStringID(static_cast<StringID>(x)).base();
 
 			/* Write The value to the struct. These ARE endian safe. */
 			WriteValue(ptr, conv.mem, x);
@@ -1226,6 +1180,13 @@ static void SlCopyInternal(void *object, size_t length, VarType conv)
 	 * conversion is needed, use specialized copy-copy function to speed up things */
 	if (conv == VarTypes::I8 || conv == VarTypes::U8) {
 		SlCopyBytes(object, length);
+	} else if (conv.mem <= VarMemType::U64 && conv.file <= VarFileType::U64 && conv != VarTypes::LABEL) {
+		/* Plain numbers: converted in bulk by Rust (rust/openrttd/src/saveload/conv.rs). */
+		if (_sl.action == SaveLoadAction::Save) {
+			SlCheckConv(rttd_conv_save_array(_sl.dumper->d, static_cast<const uint8_t *>(object), length, to_underlying(conv.file), to_underlying(conv.mem)));
+		} else {
+			SlCheckConv(rttd_conv_load_array(_sl.reader->rb, static_cast<uint8_t *>(object), length, to_underlying(conv.file), to_underlying(conv.mem)));
+		}
 	} else {
 		uint8_t *a = static_cast<uint8_t *>(object);
 		uint8_t mem_size = SlCalcConvMemLen(conv.mem);
