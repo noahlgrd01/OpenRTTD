@@ -19,6 +19,8 @@
 #include "../core/geometry_func.hpp"
 #include "../map_func.h"
 #include "../rust/rttd_ffi.h"
+#include "../core/pool_type.hpp"
+#include "../core/pool_func.hpp"
 
 #include "../safeguards.h"
 
@@ -137,4 +139,61 @@ TEST_CASE("Rust map storage and distances")
 
 	rttd_map_free();
 	CHECK_FALSE(Map::IsInitialized());
+}
+
+
+struct TestPoolItem;
+using TestPoolItemID = PoolID<uint16_t, struct TestPoolItemIDTag, 1000, 0xFFFF>;
+using TestItemPool = Pool<TestPoolItem, TestPoolItemID, 16>;
+static TestItemPool _test_item_pool("TestItem");
+/** Item of the pool used to compare the C++ and Rust pools. */
+struct TestPoolItem : TestItemPool::PoolItem<&_test_item_pool> {
+	TestPoolItem(TestPoolItemID index) : TestItemPool::PoolItem<&_test_item_pool>(index) {}
+};
+INSTANTIATE_POOL_METHODS(TestItem)
+
+struct RttdTestPool;
+extern "C" {
+	RttdTestPool *rttd_test_pool_new(size_t max_size, size_t growth_step);
+	void rttd_test_pool_free(RttdTestPool *p);
+	size_t rttd_test_pool_insert(RttdTestPool *p);
+	bool rttd_test_pool_insert_at(RttdTestPool *p, size_t index);
+	bool rttd_test_pool_remove(RttdTestPool *p, size_t index);
+	void rttd_test_pool_clean(RttdTestPool *p);
+}
+
+TEST_CASE("Rust pool allocates the same indices as the C++ pool")
+{
+	RttdTestPool *rust = rttd_test_pool_new(TestItemPool::MAX_SIZE, 16);
+	Randomizer r;
+	r.SetSeed(4242);
+	std::vector<size_t> live;
+
+	for (int round = 0; round < 3; round++) {
+		/* Savegame-like explicit placements, then random allocations and removals. */
+		for (size_t index : {3U, 40U, 41U, 200U}) {
+			TestPoolItem::CreateAtIndex(TestPoolItemID(static_cast<uint16_t>(index)));
+			REQUIRE(rttd_test_pool_insert_at(rust, index));
+			live.push_back(index);
+		}
+		for (int i = 0; i < 20000; i++) {
+			if (live.empty() || (r.Next(100) < 60 && TestPoolItem::CanAllocateItem())) {
+				if (!TestPoolItem::CanAllocateItem()) continue;
+				size_t cpp = TestPoolItem::Create()->index.base();
+				size_t rs = rttd_test_pool_insert(rust);
+				REQUIRE(cpp == rs);
+				live.push_back(cpp);
+			} else {
+				size_t pos = r.Next(static_cast<uint32_t>(live.size()));
+				size_t index = live[pos];
+				live.erase(live.begin() + pos);
+				delete TestPoolItem::Get(index);
+				REQUIRE(rttd_test_pool_remove(rust, index));
+			}
+		}
+		_test_item_pool.CleanPool();
+		rttd_test_pool_clean(rust);
+		live.clear();
+	}
+	rttd_test_pool_free(rust);
 }

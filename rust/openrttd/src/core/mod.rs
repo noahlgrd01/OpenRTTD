@@ -11,4 +11,5 @@
 
 pub mod geometry;
 pub mod math;
+pub mod pool;
 pub mod random;
