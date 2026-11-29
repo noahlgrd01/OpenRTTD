@@ -14,6 +14,8 @@
 #include "table/airport_movement.h"
 #include "table/airporttile_ids.h"
 
+#include "rust/rttd_vehicle.h"
+
 #include "safeguards.h"
 
 
@@ -80,32 +82,9 @@ static void AirportBuildAutomata(std::vector<AirportFTA> &layout, uint8_t nofele
  */
 AirportMovingData RotateAirportMovingData(const AirportMovingData *orig, Direction rotation, uint num_tiles_x, uint num_tiles_y)
 {
+	static_assert(sizeof(AirportMovingData) == 8 && offsetof(AirportMovingData, flags) == 4 && offsetof(AirportMovingData, direction) == 6);
 	AirportMovingData amd;
-	amd.flags = orig->flags;
-	amd.direction = ChangeDir(orig->direction, static_cast<DirDiff>(rotation));
-	switch (rotation) {
-		case Direction::N:
-			amd.x = orig->x;
-			amd.y = orig->y;
-			break;
-
-		case Direction::E:
-			amd.x = orig->y;
-			amd.y = num_tiles_y * TILE_SIZE - orig->x - 1;
-			break;
-
-		case Direction::S:
-			amd.x = num_tiles_x * TILE_SIZE - orig->x - 1;
-			amd.y = num_tiles_y * TILE_SIZE - orig->y - 1;
-			break;
-
-		case Direction::W:
-			amd.x = num_tiles_x * TILE_SIZE - orig->y - 1;
-			amd.y = orig->x;
-			break;
-
-		default: NOT_REACHED();
-	}
+	rttd_airport_rotate_moving_data(orig, to_underlying(rotation), num_tiles_x, num_tiles_y, &amd);
 	return amd;
 }
 

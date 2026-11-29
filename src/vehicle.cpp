@@ -66,6 +66,8 @@
 
 #include "table/strings.h"
 
+#include "rust/rttd_vehicle.h"
+
 #include "safeguards.h"
 
 /** @{
@@ -1827,31 +1829,9 @@ GetNewVehiclePosResult GetNewVehiclePos(const Vehicle *v)
 	return gp;
 }
 
-static const Direction _new_direction_table[] = {
-	Direction::N,  Direction::NW, Direction::W,
-	Direction::NE, Direction::SE, Direction::SW,
-	Direction::E,  Direction::SE, Direction::S
-};
-
 Direction GetDirectionTowards(const Vehicle *v, int x, int y)
 {
-	int i = 0;
-
-	if (y >= v->y_pos) {
-		if (y != v->y_pos) i += 3;
-		i += 3;
-	}
-
-	if (x >= v->x_pos) {
-		if (x != v->x_pos) i++;
-		i++;
-	}
-
-	Direction dir = v->GetMovingDirection();
-
-	DirDiff dirdiff = DirDifference(_new_direction_table[i], dir);
-	if (dirdiff == DirDiff::Same) return dir;
-	return ChangeDir(dir, LimitDirDiff(dirdiff));
+	return static_cast<Direction>(rttd_vehicle_direction_towards(v->x_pos, v->y_pos, to_underlying(v->GetMovingDirection()), x, y));
 }
 
 /**

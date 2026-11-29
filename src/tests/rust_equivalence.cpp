@@ -27,6 +27,7 @@
 #include "../sprite.h"
 #include "../direction_func.h"
 #include "../vehicle_type.h"
+#include "../airport.h"
 
 #include "../safeguards.h"
 
@@ -396,5 +397,83 @@ TEST_CASE("Rust road vehicle geometry matches C++")
 				REQUIRE(rttd_roadveh_sliding_direction(100, 200, dir, 100 + dx, 200 + dy) == to_underlying(reference::RoadVehGetSlidingDirection(100, 200, d, 100 + dx, 200 + dy)));
 			}
 		}
+	}
+}
+
+namespace reference {
+
+/** Copy of the original RotateAirportMovingData. */
+static AirportMovingData RotateAirportMovingData(const AirportMovingData *orig, Direction rotation, uint num_tiles_x, uint num_tiles_y)
+{
+	AirportMovingData amd;
+	amd.flags = orig->flags;
+	amd.direction = ChangeDir(orig->direction, static_cast<DirDiff>(rotation));
+	switch (rotation) {
+		case Direction::N: amd.x = orig->x; amd.y = orig->y; break;
+		case Direction::E: amd.x = orig->y; amd.y = num_tiles_y * TILE_SIZE - orig->x - 1; break;
+		case Direction::S: amd.x = num_tiles_x * TILE_SIZE - orig->x - 1; amd.y = num_tiles_y * TILE_SIZE - orig->y - 1; break;
+		case Direction::W: amd.x = num_tiles_x * TILE_SIZE - orig->y - 1; amd.y = orig->x; break;
+		default: NOT_REACHED();
+	}
+	return amd;
+}
+
+/** Copy of the original GetDirectionTowards. */
+static Direction GetDirectionTowards(int x_pos, int y_pos, Direction dir, int x, int y)
+{
+	static const Direction new_direction_table[] = {
+		Direction::N,  Direction::NW, Direction::W,
+		Direction::NE, Direction::SE, Direction::SW,
+		Direction::E,  Direction::SE, Direction::S
+	};
+	int i = 0;
+	if (y >= y_pos) {
+		if (y != y_pos) i += 3;
+		i += 3;
+	}
+	if (x >= x_pos) {
+		if (x != x_pos) i++;
+		i++;
+	}
+	DirDiff dirdiff = DirDifference(new_direction_table[i], dir);
+	if (dirdiff == DirDiff::Same) return dir;
+	return ChangeDir(dir, LimitDirDiff(dirdiff));
+}
+
+/** Copy of the original landing glide of AircraftController. */
+static int LandingZ(int z, int airport_z, uint dist)
+{
+	int t = std::max(1U, dist - 4);
+	int delta = z - airport_z;
+	if (delta >= t) z -= CeilDiv(z - airport_z, t);
+	if (z < airport_z) z = airport_z;
+	return z;
+}
+
+} // namespace reference
+
+TEST_CASE("Rust airport movement matches C++")
+{
+	Randomizer r;
+	r.SetSeed(4242);
+	for (int i = 0; i < 100000; i++) {
+		AirportMovingData orig{static_cast<int16_t>(r.Next(200) - 50), static_cast<int16_t>(r.Next(200) - 50), AirportMovingDataFlags{static_cast<uint16_t>(r.Next(512))}, static_cast<Direction>(r.Next(8))};
+		Direction rotation = static_cast<Direction>(r.Next(4) * 2);
+		uint w = 1 + r.Next(10), h = 1 + r.Next(10);
+		AirportMovingData expected = reference::RotateAirportMovingData(&orig, rotation, w, h);
+		AirportMovingData actual = RotateAirportMovingData(&orig, rotation, w, h);
+		REQUIRE(expected.x == actual.x);
+		REQUIRE(expected.y == actual.y);
+		REQUIRE(expected.flags == actual.flags);
+		REQUIRE(expected.direction == actual.direction);
+
+		int x_pos = r.Next(64), y_pos = r.Next(64), x = r.Next(64), y = r.Next(64);
+		uint8_t dir = r.Next(8);
+		REQUIRE(rttd_vehicle_direction_towards(x_pos, y_pos, dir, x, y) == to_underlying(reference::GetDirectionTowards(x_pos, y_pos, static_cast<Direction>(dir), x, y)));
+
+		int airport_z = r.Next(200);
+		int z = airport_z + r.Next(400);
+		uint dist = r.Next(600);
+		REQUIRE(rttd_aircraft_landing_z(z, airport_z, dist) == reference::LandingZ(z, airport_z, dist));
 	}
 }

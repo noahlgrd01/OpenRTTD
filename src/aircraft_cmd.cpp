@@ -631,9 +631,7 @@ void UpdateAircraftCache(Aircraft *v, bool update_range)
  * Special velocities for aircraft
  */
 static constexpr uint16_t SPEED_LIMIT_TAXI = 50; ///< Maximum speed of an aircraft while taxiing
-static constexpr uint16_t SPEED_LIMIT_APPROACH = 230; ///< Maximum speed of an aircraft on finals
 static constexpr uint16_t SPEED_LIMIT_BROKEN = 320; ///< Maximum speed of an aircraft that is broken
-static constexpr uint16_t SPEED_LIMIT_HOLD = 425; ///< Maximum speed of an aircraft that flies the holding pattern
 static constexpr uint16_t SPEED_LIMIT_NONE = UINT16_MAX; ///< No environmental speed limit. Speed limit is type dependent
 
 /**
@@ -943,24 +941,8 @@ static bool AircraftController(Aircraft *v)
 		if (v->vehstatus.Test(VehState::Crashed)) return false;
 	}
 
-	uint speed_limit = SPEED_LIMIT_TAXI;
-	bool hard_limit = true;
-
-	if (amd.flags.Test(AirportMovingDataFlag::NoSpeedClamp)) {
-		speed_limit = SPEED_LIMIT_NONE;
-	}
-	if (amd.flags.Test(AirportMovingDataFlag::Hold)) {
-		speed_limit = SPEED_LIMIT_HOLD;
-		hard_limit = false;
-	}
-	if (amd.flags.Test(AirportMovingDataFlag::Land)) {
-		speed_limit = SPEED_LIMIT_APPROACH;
-		hard_limit = false;
-	}
-	if (amd.flags.Test(AirportMovingDataFlag::Brake)) {
-		speed_limit = SPEED_LIMIT_TAXI;
-		hard_limit = false;
-	}
+	bool hard_limit;
+	uint speed_limit = rttd_aircraft_speed_limit(amd.flags.base(), &hard_limit);
 
 	int count = UpdateAircraftSpeed(v, speed_limit, hard_limit);
 	if (count == 0) return false;
@@ -980,12 +962,8 @@ static bool AircraftController(Aircraft *v)
 
 		if (nudge_towards_target || amd.flags.Test(AirportMovingDataFlag::Land)) {
 			/* move vehicle one pixel towards target */
-			gp.x = (v->x_pos != (x + amd.x)) ?
-					v->x_pos + ((x + amd.x > v->x_pos) ? 1 : -1) :
-					v->x_pos;
-			gp.y = (v->y_pos != (y + amd.y)) ?
-					v->y_pos + ((y + amd.y > v->y_pos) ? 1 : -1) :
-					v->y_pos;
+			gp.x = rttd_aircraft_step_towards(v->x_pos, x + amd.x);
+			gp.y = rttd_aircraft_step_towards(v->y_pos, y + amd.y);
 
 			/* Oilrigs must keep v->tile as st->airport.tile, since the landing pad is in a non-airport tile */
 			gp.new_tile = (st->airport.type == AT_OILRIG) ? st->airport.tile : TileVirtXY(gp.x, gp.y);
@@ -1080,26 +1058,12 @@ static bool AircraftController(Aircraft *v)
 
 			/* We're not flying below our destination, right? */
 			assert(airport_z <= z);
-			int t = std::max(1U, dist - 4);
-			int delta = z - airport_z;
-
 			/* Only start lowering when we're sufficiently close for a 1:1 glide */
-			if (delta >= t) {
-				z -= CeilDiv(z - airport_z, t);
-			}
-			if (z < airport_z) z = airport_z;
+			z = rttd_aircraft_landing_z(z, airport_z, dist);
 		}
 
 		/* We've landed. Decrease speed when we're reaching end of runway. */
-		if (amd.flags.Test(AirportMovingDataFlag::Brake)) {
-
-			if (z > airport_z) {
-				z--;
-			} else if (z < airport_z) {
-				z++;
-			}
-
-		}
+		if (amd.flags.Test(AirportMovingDataFlag::Brake)) z = rttd_aircraft_brake_z(z, airport_z);
 
 		SetAircraftPosition(v, gp.x, gp.y, z);
 	} while (--count != 0);

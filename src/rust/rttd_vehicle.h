@@ -83,6 +83,12 @@ struct RttdRoadVehSpeedPart {
 };
 
 extern "C" {
+	void rttd_airport_rotate_moving_data(const struct AirportMovingData *orig, uint8_t rotation, uint32_t num_tiles_x, uint32_t num_tiles_y, struct AirportMovingData *out);
+	uint8_t rttd_vehicle_direction_towards(int32_t x_pos, int32_t y_pos, uint8_t moving_dir, int32_t x, int32_t y);
+	uint32_t rttd_aircraft_speed_limit(uint16_t flags, bool *hard_limit);
+	int32_t rttd_aircraft_landing_z(int32_t z, int32_t airport_z, uint32_t dist);
+	int32_t rttd_aircraft_brake_z(int32_t z, int32_t airport_z);
+	int32_t rttd_aircraft_step_towards(int32_t pos, int32_t target);
 	intptr_t rttd_roadveh_find_blocking(const RttdRoadVehQuery *q, const RttdRoadVehCandidate *candidates, size_t count);
 	uint8_t rttd_roadveh_new_direction(int32_t x_pos, int32_t y_pos, uint8_t direction, int32_t x, int32_t y);
 	uint8_t rttd_roadveh_sliding_direction(int32_t x_pos, int32_t y_pos, uint8_t direction, int32_t x, int32_t y);

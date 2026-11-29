@@ -10,5 +10,6 @@
 //! Port of the vehicle code.
 
 pub mod aircraft;
+pub mod airport;
 pub mod physics;
 pub mod road;
