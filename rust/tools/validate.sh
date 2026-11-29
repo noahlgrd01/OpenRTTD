@@ -27,6 +27,10 @@ step "determinism"; WORKDIR="$WORK/det" "$HERE/determinism.sh" "$REF/openttd" "$
 for climate in temperate arctic tropic toyland; do
 	step "7 years ($climate)"; CFG_EXTRA="[game_creation]\nlandscape = $climate" WORKDIR="$WORK/det-$climate" "$HERE/determinism.sh" "$REF/openttd" "$NEW/openttd" 200000 99 > "$WORK/det-$climate.log" 2>&1 && ok || ko
 done
+# The original (non TerraGenesis) land generator, in the climates with special generation steps.
+for climate in arctic tropic; do
+	step "original generator ($climate)"; CFG_EXTRA="[game_creation]\nlandscape = $climate\nland_generator = 0" WORKDIR="$WORK/orig-$climate" "$HERE/determinism.sh" "$REF/openttd" "$NEW/openttd" 2000 3 77 > "$WORK/orig-$climate.log" 2>&1 && ok || ko
+done
 step "savegames new -> reference"; "$HERE/crosscompat.sh" "$NEW/openttd" "$REF/openttd" "$WORK/x1" > "$WORK/x1.log" 2>&1; grep -qE "FAILED|differences" "$WORK/x1.log" && ko || ok
 step "savegames reference -> new"; "$HERE/crosscompat.sh" "$REF/openttd" "$NEW/openttd" "$WORK/x2" > "$WORK/x2.log" 2>&1; grep -qE "FAILED|differences" "$WORK/x2.log" && ko || ok
 

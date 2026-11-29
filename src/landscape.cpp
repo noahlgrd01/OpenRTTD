@@ -10,6 +10,7 @@
 /** @defgroup SnowLineGroup Snowline functions and data structures */
 
 #include "stdafx.h"
+#include "rust/rttd_ffi.h"
 #include "bridge_map.h"
 #include "heightmap.h"
 #include "clear_map.h"
@@ -984,21 +985,26 @@ static void GenerateTerrain(int type, uint flag)
 
 static void CreateDesertOrRainForest(uint desert_tropic_line)
 {
-	uint update_freq = Map::Size() / 4;
-
-	for (const auto tile : Map::Iterate()) {
-		if ((tile % update_freq) == 0) IncreaseGeneratingWorldProgress(GenWorldProgress::Landscape);
-
-		if (!IsValidTile(tile)) continue;
-
-		auto allows_desert = [tile, desert_tropic_line](auto &offset) {
-			TileIndex t = AddTileIndexDiffCWrap(tile, offset);
-			return t == INVALID_TILE || (TileHeight(t) < desert_tropic_line && !IsTileType(t, TileType::Water));
-		};
-		if (std::all_of(std::begin(_make_desert_or_rainforest_data), std::end(_make_desert_or_rainforest_data), allows_desert)) {
-			SetTropicZone(tile, TropicZone::Desert);
+	/* The zone passes are implemented in Rust: rust/openrttd/src/landscape/generate.rs.
+	 * Aborting the generation throws from the progress callback; that must not unwind through Rust. */
+	std::exception_ptr abort;
+	auto progress = [](void *ctx) -> bool {
+		try {
+			IncreaseGeneratingWorldProgress(GenWorldProgress::Landscape);
+			return true;
+		} catch (...) {
+			*static_cast<std::exception_ptr *>(ctx) = std::current_exception();
+			return false;
 		}
-	}
+	};
+	auto zones = [&](bool rainforest) {
+		if (!rttd_make_tropic_zones(rainforest, desert_tropic_line, progress, &abort)) {
+			if (abort != nullptr) std::rethrow_exception(abort);
+			NOT_REACHED();
+		}
+	};
+
+	zones(false);
 
 	for (uint i = 0; i != TILE_UPDATE_FREQUENCY; i++) {
 		if ((i % 64) == 0) IncreaseGeneratingWorldProgress(GenWorldProgress::Landscape);
@@ -1006,19 +1012,7 @@ static void CreateDesertOrRainForest(uint desert_tropic_line)
 		RunTileLoop();
 	}
 
-	for (const auto tile : Map::Iterate()) {
-		if ((tile % update_freq) == 0) IncreaseGeneratingWorldProgress(GenWorldProgress::Landscape);
-
-		if (!IsValidTile(tile)) continue;
-
-		auto allows_rainforest = [tile](auto &offset) {
-			TileIndex t = AddTileIndexDiffCWrap(tile, offset);
-			return t == INVALID_TILE || !IsTileType(t, TileType::Clear) || !IsClearGround(t, ClearGround::Desert);
-		};
-		if (std::all_of(std::begin(_make_desert_or_rainforest_data), std::end(_make_desert_or_rainforest_data), allows_rainforest)) {
-			SetTropicZone(tile, TropicZone::Rainforest);
-		}
-	}
+	zones(true);
 }
 
 /**
@@ -1532,68 +1526,8 @@ static void CreateRivers()
  */
 static uint CalculateCoverageLine(uint coverage, uint edge_multiplier)
 {
-	/* Histogram of how many tiles per height level exist. */
-	std::array<int, MAX_TILE_HEIGHT + 1> histogram = {};
-	/* Histogram of how many neighbour tiles are lower than the tiles of the height level. */
-	std::array<int, MAX_TILE_HEIGHT + 1> edge_histogram = {};
-
-	/* Build a histogram of the map height. */
-	for (const auto tile : Map::Iterate()) {
-		uint h = TileHeight(tile);
-		histogram[h]++;
-
-		if (edge_multiplier != 0) {
-			/* Check if any of our neighbours is below us. */
-			for (DiagDirection dir : EnumRange(DiagDirection::End)) {
-				TileIndex neighbour_tile = AddTileIndexDiffCWrap(tile, TileIndexDiffCByDiagDir(dir));
-				if (IsValidTile(neighbour_tile) && TileHeight(neighbour_tile) < h) {
-					edge_histogram[h]++;
-				}
-			}
-		}
-	}
-
-	/* The amount of land we have is the map size minus the first (sea) layer. */
-	uint land_tiles = Map::Size() - histogram[0];
-	int best_score = land_tiles;
-
-	/* Our goal is the coverage amount of the land-mass. */
-	int goal_tiles = land_tiles * coverage / 100;
-
-	/* We scan from top to bottom. */
-	uint h = MAX_TILE_HEIGHT;
-	uint best_h = h;
-
-	int current_tiles = 0;
-	for (; h > 0; h--) {
-		current_tiles += histogram[h];
-		int current_score = goal_tiles - current_tiles;
-
-		/* Tropic grows from water and mountains into the desert. This is a
-		 * great visual, but it also means we* need to take into account how
-		 * much less desert tiles are being created if we are on this
-		 * height-level. We estimate this based on how many neighbouring
-		 * tiles are below us for a given length, assuming that is where
-		 * tropic is growing from.
-		 */
-		if (edge_multiplier != 0 && h > 1) {
-			/* From water tropic tiles grow for a few tiles land inward. */
-			current_score -= edge_histogram[1] * edge_multiplier;
-			/* Tropic tiles grow into the desert for a few tiles. */
-			current_score -= edge_histogram[h] * edge_multiplier;
-		}
-
-		if (std::abs(current_score) < std::abs(best_score)) {
-			best_score = current_score;
-			best_h = h;
-		}
-
-		/* Always scan all height-levels, as h == 1 might give a better
-		 * score than any before. This is true for example with 0% desert
-		 * coverage. */
-	}
-
-	return best_h;
+	/* Implemented in Rust: rust/openrttd/src/landscape/generate.rs. */
+	return rttd_coverage_line(coverage, edge_multiplier);
 }
 
 /**

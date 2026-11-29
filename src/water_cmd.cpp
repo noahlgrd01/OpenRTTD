@@ -8,6 +8,7 @@
 /** @file water_cmd.cpp Handling of water tiles. */
 
 #include "stdafx.h"
+#include "rust/rttd_ffi.h"
 #include "bridge.h"
 #include "landscape.h"
 #include "tilearea_spiral.h"
@@ -1382,37 +1383,8 @@ void TileLoop_Water(TileIndex tile)
 
 void ConvertGroundTilesIntoWaterTiles()
 {
-	for (const auto tile : Map::Iterate()) {
-		auto [slope, z] = GetTileSlopeZ(tile);
-		if (IsTileType(tile, TileType::Clear) && z == 0) {
-			/* Make both water for tiles at level 0
-			 * and make shore, as that looks much better
-			 * during the generation. */
-			switch (slope) {
-				case SLOPE_FLAT:
-					MakeSea(tile);
-					break;
-
-				case SLOPE_N:
-				case SLOPE_E:
-				case SLOPE_S:
-				case SLOPE_W:
-					MakeShore(tile);
-					break;
-
-				default:
-					for (Direction dir : _flood_from_dirs[RemoveSteepSlope(slope)]) {
-						TileIndex dest = TileAddByDir(tile, dir);
-						Slope slope_dest = RemoveSteepSlope(GetTileSlope(dest));
-						if (slope_dest == SLOPE_FLAT || IsSlopeWithOneCornerRaised(slope_dest) || IsTileType(dest, TileType::Void)) {
-							MakeShore(tile);
-							break;
-						}
-					}
-					break;
-			}
-		}
-	}
+	/* Implemented in Rust: rust/openrttd/src/landscape/generate.rs. */
+	rttd_convert_ground_tiles_into_water_tiles();
 }
 
 /** @copydoc GetTileTrackStatusProc */

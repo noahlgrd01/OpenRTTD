@@ -8,6 +8,7 @@
 /** @file heightmap.cpp Creating of maps from heightmaps. */
 
 #include "stdafx.h"
+#include "rust/rttd_ffi.h"
 #include "core/random_func.hpp"
 #include "heightmap.h"
 #include "landscape.h"
@@ -421,71 +422,8 @@ static void GreyscaleToMapHeights(uint img_width, uint img_height, std::span<con
  */
 void FixSlopes()
 {
-	uint width, height;
-	int row, col;
-	uint8_t current_height;
-	uint8_t max_height = _settings_game.construction.map_height_limit;
-
-	/* Adjust height difference to maximum one horizontal/vertical change. */
-	width   = Map::SizeX();
-	height  = Map::SizeY();
-
-	/* Top and left edge */
-	for (row = 0; (uint)row < height; row++) {
-		for (col = 0; (uint)col < width; col++) {
-			current_height = MAX_TILE_HEIGHT;
-			if (col != 0) {
-				/* Find lowest tile; either the top or left one */
-				current_height = TileHeight(TileXY(col - 1, row)); // top edge
-			}
-			if (row != 0) {
-				if (TileHeight(TileXY(col, row - 1)) < current_height) {
-					current_height = TileHeight(TileXY(col, row - 1)); // left edge
-				}
-			}
-
-			/* Does the height differ more than one? */
-			TileIndex tile = TileXY(col, row);
-			if (TileHeight(tile) >= (uint)current_height + 2) {
-				/* Then change the height to be no more than one */
-				SetTileHeight(tile, current_height + 1);
-				/* Height was changed so now there's a chance, more likely at higher altitude, of the
-				 * tile turning into rock. */
-				if (IsInnerTile(tile) && RandomRange(max_height) <= current_height) {
-					MakeClear(tile, ClearGround::Rocks, 3);
-				}
-			}
-		}
-	}
-
-	/* Bottom and right edge */
-	for (row = height - 1; row >= 0; row--) {
-		for (col = width - 1; col >= 0; col--) {
-			current_height = MAX_TILE_HEIGHT;
-			if ((uint)col != width - 1) {
-				/* Find lowest tile; either the bottom and right one */
-				current_height = TileHeight(TileXY(col + 1, row)); // bottom edge
-			}
-
-			if ((uint)row != height - 1) {
-				if (TileHeight(TileXY(col, row + 1)) < current_height) {
-					current_height = TileHeight(TileXY(col, row + 1)); // right edge
-				}
-			}
-
-			/* Does the height differ more than one? */
-			TileIndex tile = TileXY(col, row);
-			if (TileHeight(tile) >= (uint)current_height + 2) {
-				/* Then change the height to be no more than one */
-				SetTileHeight(tile, current_height + 1);
-				/* Height was changed so now there's a chance, more likely at higher altitude, of the
-				 * tile turning into rock. */
-				if (IsInnerTile(tile) && RandomRange(max_height) <= current_height) {
-					MakeClear(tile, ClearGround::Rocks, 3);
-				}
-			}
-		}
-	}
+	/* Implemented in Rust: rust/openrttd/src/landscape/generate.rs. */
+	rttd_fix_slopes(&_random, _settings_game.construction.map_height_limit, _settings_game.construction.freeform_edges);
 }
 
 /**

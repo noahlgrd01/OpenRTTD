@@ -101,6 +101,12 @@ int32_t rttd_tile_flat_height(uint32_t tile);
 /* map/trees.rs */
 bool rttd_can_plant_trees_on_tile(uint32_t tile, bool allow_desert);
 
+/* landscape/generate.rs */
+void rttd_fix_slopes(Randomizer *random, uint8_t max_height, bool freeform_edges);
+void rttd_convert_ground_tiles_into_water_tiles();
+uint32_t rttd_coverage_line(uint32_t coverage, uint32_t edge_multiplier);
+bool rttd_make_tropic_zones(bool rainforest, uint32_t desert_tropic_line, bool (*progress)(void *ctx), void *ctx);
+
 }
 
 #endif /* RTTD_FFI_H */
