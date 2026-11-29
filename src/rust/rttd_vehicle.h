@@ -43,7 +43,22 @@ struct RttdAircraftSpeedInput {
 	uint32_t cached_max_speed; ///< Maximum speed of the aircraft.
 };
 
+/** Position and type data of a flying vehicle (vehicle::aircraft::FlyingVehicle). */
+struct RttdFlyingVehicle {
+	int32_t x_pos; ///< X position.
+	int32_t y_pos; ///< Y position.
+	int32_t z_pos; ///< Z position.
+	uint8_t direction; ///< Direction.
+	bool helicopter; ///< An aircraft of subtype helicopter.
+	uint8_t flags; ///< VehicleAirFlags storage.
+	uint16_t cached_max_speed; ///< Maximum speed.
+};
+
 extern "C" {
+	int32_t rttd_aircraft_tile_height_below(const RttdFlyingVehicle *v);
+	void rttd_aircraft_flight_level_bounds(const RttdFlyingVehicle *v, int32_t *min_level, int32_t *max_level);
+	int32_t rttd_aircraft_hold_max_altitude(const RttdFlyingVehicle *v);
+	int32_t rttd_aircraft_flight_level(RttdFlyingVehicle *v, bool takeoff);
 	int32_t rttd_ground_acceleration(const RttdAccelerationInput *input);
 	uint32_t rttd_ground_update_speed(RttdSpeedState *state, uint32_t accel, int32_t min_speed, int32_t max_speed);
 	int32_t rttd_aircraft_update_speed(RttdSpeedState *state, const RttdAircraftSpeedInput *input);

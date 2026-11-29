@@ -9,4 +9,5 @@
 
 //! Port of the vehicle code.
 
+pub mod aircraft;
 pub mod physics;

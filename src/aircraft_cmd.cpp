@@ -661,6 +661,20 @@ static int UpdateAircraftSpeed(Aircraft *v, uint speed_limit = SPEED_LIMIT_NONE,
 	return steps;
 }
 
+/* The flight levels are implemented in Rust: rust/openrttd/src/vehicle/aircraft.rs. */
+
+/**
+ * Collect the data of a flying vehicle needed by Rust.
+ * @param v The vehicle.
+ * @param flags The VehicleAirFlags storage of the vehicle.
+ * @return The data.
+ */
+static RttdFlyingVehicle ToFlyingVehicle(const Vehicle *v, uint8_t flags = 0)
+{
+	bool helicopter = v->type == VehicleType::Aircraft && Aircraft::From(v)->subtype == AIR_HELICOPTER;
+	return {v->x_pos, v->y_pos, v->z_pos, to_underlying(v->direction), helicopter, flags, v->vcache.cached_max_speed};
+}
+
 /**
  * Get the tile height below the aircraft.
  * This function is needed because aircraft can leave the mapborders.
@@ -670,9 +684,8 @@ static int UpdateAircraftSpeed(Aircraft *v, uint speed_limit = SPEED_LIMIT_NONE,
  */
 int GetTileHeightBelowAircraft(const Vehicle *v)
 {
-	int safe_x = Clamp(v->x_pos, 0, Map::MaxX() * TILE_SIZE);
-	int safe_y = Clamp(v->y_pos, 0, Map::MaxY() * TILE_SIZE);
-	return TileHeight(TileVirtXY(safe_x, safe_y)) * TILE_HEIGHT;
+	RttdFlyingVehicle fv = ToFlyingVehicle(v);
+	return rttd_aircraft_tile_height_below(&fv);
 }
 
 /**
@@ -687,30 +700,11 @@ int GetTileHeightBelowAircraft(const Vehicle *v)
  */
 void GetAircraftFlightLevelBounds(const Vehicle *v, int *min_level, int *max_level)
 {
-	int base_altitude = GetTileHeightBelowAircraft(v);
-	if (v->type == VehicleType::Aircraft && Aircraft::From(v)->subtype == AIR_HELICOPTER) {
-		base_altitude += HELICOPTER_HOLD_MAX_FLYING_ALTITUDE - PLANE_HOLD_MAX_FLYING_ALTITUDE;
-	}
-
-	/* Make sure eastbound and westbound planes do not "crash" into each
-	 * other by providing them with vertical separation
-	 */
-	switch (v->direction) {
-		case Direction::N:
-		case Direction::NE:
-		case Direction::E:
-		case Direction::SE:
-			base_altitude += 10;
-			break;
-
-		default: break;
-	}
-
-	/* Make faster planes fly higher so that they can overtake slower ones */
-	base_altitude += std::min(20 * (v->vcache.cached_max_speed / 200) - 90, 0);
-
-	if (min_level != nullptr) *min_level = base_altitude + AIRCRAFT_MIN_FLYING_ALTITUDE;
-	if (max_level != nullptr) *max_level = base_altitude + AIRCRAFT_MAX_FLYING_ALTITUDE;
+	RttdFlyingVehicle fv = ToFlyingVehicle(v);
+	int32_t min, max;
+	rttd_aircraft_flight_level_bounds(&fv, &min, &max);
+	if (min_level != nullptr) *min_level = min;
+	if (max_level != nullptr) *max_level = max;
 }
 
 /**
@@ -722,47 +716,16 @@ void GetAircraftFlightLevelBounds(const Vehicle *v, int *min_level, int *max_lev
  */
 int GetAircraftHoldMaxAltitude(const Aircraft *v)
 {
-	int tile_height = GetTileHeightBelowAircraft(v);
-
-	return tile_height + ((v->subtype == AIR_HELICOPTER) ? HELICOPTER_HOLD_MAX_FLYING_ALTITUDE : PLANE_HOLD_MAX_FLYING_ALTITUDE);
+	RttdFlyingVehicle fv = ToFlyingVehicle(v);
+	return rttd_aircraft_hold_max_altitude(&fv);
 }
 
 template <class T>
 int GetAircraftFlightLevel(T *v, bool takeoff)
 {
-	/* Aircraft is in flight. We want to enforce it being somewhere
-	 * between the minimum and the maximum allowed altitude. */
-	int aircraft_min_altitude;
-	int aircraft_max_altitude;
-	GetAircraftFlightLevelBounds(v, &aircraft_min_altitude, &aircraft_max_altitude);
-	int aircraft_middle_altitude = (aircraft_min_altitude + aircraft_max_altitude) / 2;
-
-	/* If those assumptions would be violated, aircraft would behave fairly strange. */
-	assert(aircraft_min_altitude < aircraft_middle_altitude);
-	assert(aircraft_middle_altitude < aircraft_max_altitude);
-
-	int z = v->z_pos;
-	if (z < aircraft_min_altitude ||
-			(v->flags.Test(VehicleAirFlag::InMinimumHeightCorrection) && z < aircraft_middle_altitude)) {
-		/* Ascend. And don't fly into that mountain right ahead.
-		 * And avoid our aircraft become a stairclimber, so if we start
-		 * correcting altitude, then we stop correction not too early. */
-		v->flags.Set(VehicleAirFlag::InMinimumHeightCorrection);
-		z += takeoff ? 2 : 1;
-	} else if (!takeoff && (z > aircraft_max_altitude ||
-			(v->flags.Test(VehicleAirFlag::InMaximumHeightCorrection) && z > aircraft_middle_altitude))) {
-		/* Descend lower. You are an aircraft, not an space ship.
-		 * And again, don't stop correcting altitude too early. */
-		v->flags.Set(VehicleAirFlag::InMaximumHeightCorrection);
-		z--;
-	} else if (v->flags.Test(VehicleAirFlag::InMinimumHeightCorrection) && z >= aircraft_middle_altitude) {
-		/* Now, we have corrected altitude enough. */
-		v->flags.Reset(VehicleAirFlag::InMinimumHeightCorrection);
-	} else if (v->flags.Test(VehicleAirFlag::InMaximumHeightCorrection) && z <= aircraft_middle_altitude) {
-		/* Now, we have corrected altitude enough. */
-		v->flags.Reset(VehicleAirFlag::InMaximumHeightCorrection);
-	}
-
+	RttdFlyingVehicle fv = ToFlyingVehicle(v, v->flags.base());
+	int z = rttd_aircraft_flight_level(&fv, takeoff);
+	v->flags = decltype(v->flags){fv.flags};
 	return z;
 }
 
