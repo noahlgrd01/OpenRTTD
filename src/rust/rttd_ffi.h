@@ -107,6 +107,9 @@ void rttd_convert_ground_tiles_into_water_tiles();
 uint32_t rttd_coverage_line(uint32_t coverage, uint32_t edge_multiplier);
 bool rttd_make_tropic_zones(bool rainforest, uint32_t desert_tropic_line, bool (*progress)(void *ctx), void *ctx);
 
+/* economy/income.rs */
+int64_t rttd_transported_goods_income(int64_t current_payment, uint32_t dist, uint32_t num_pieces, uint16_t transit_periods, uint8_t periods1, uint8_t periods2);
+
 }
 
 #endif /* RTTD_FFI_H */

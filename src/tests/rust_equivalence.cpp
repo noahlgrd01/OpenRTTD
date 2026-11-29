@@ -19,6 +19,7 @@
 #include "../core/geometry_func.hpp"
 #include "../map_func.h"
 #include "../rust/rttd_ffi.h"
+#include "../economy_type.h"
 #include "../core/pool_type.hpp"
 #include "../core/pool_func.hpp"
 
@@ -196,4 +197,52 @@ TEST_CASE("Rust pool allocates the same indices as the C++ pool")
 		live.clear();
 	}
 	rttd_test_pool_free(rust);
+}
+
+namespace reference {
+
+/** The income formula of GetTransportedGoodsIncome before it moved to Rust. */
+static Money TransportedGoodsIncome(Money current_payment, uint num_pieces, uint dist, uint16_t transit_periods, int periods1, int periods2)
+{
+	static const int MIN_TIME_FACTOR = 31;
+	static const int MAX_TIME_FACTOR = 255;
+	static const int TIME_FACTOR_FRAC_BITS = 4;
+	static const int TIME_FACTOR_FRAC = 1 << TIME_FACTOR_FRAC_BITS;
+
+	const int periods_over_periods1 = std::max(transit_periods - periods1, 0);
+	const int periods_over_periods2 = std::max(periods_over_periods1 - periods2, 0);
+	int periods_over_max = MIN_TIME_FACTOR - MAX_TIME_FACTOR;
+	if (periods2 > -periods_over_max) {
+		periods_over_max += transit_periods - periods1;
+	} else {
+		periods_over_max += 2 * (transit_periods - periods1) - periods2;
+	}
+
+	if (periods_over_max > 0) {
+		const int time_factor = std::max(2 * MIN_TIME_FACTOR * TIME_FACTOR_FRAC * TIME_FACTOR_FRAC / (periods_over_max + 2 * TIME_FACTOR_FRAC), 1);
+		return (current_payment * dist * time_factor * num_pieces) >> (21 + TIME_FACTOR_FRAC_BITS);
+	} else {
+		const int time_factor = std::max(MAX_TIME_FACTOR - periods_over_periods1 - periods_over_periods2, MIN_TIME_FACTOR);
+		return (current_payment * dist * time_factor * num_pieces) >> 21;
+	}
+}
+
+} // namespace reference
+
+TEST_CASE("Rust delivery income matches C++")
+{
+	for (int64_t payment : std::initializer_list<int64_t>{0, 1, 3185 << 8, 5916 << 8, int64_t{1} << 40, -12345, INT64_MAX / 3}) {
+		for (uint dist : {0U, 1U, 20U, 300U, 5000U, UINT32_MAX}) {
+			for (uint pieces : {1U, 30U, 1000U, 65535U}) {
+				for (int p1 = 0; p1 <= 255; p1 += 51) {
+					for (int p2 = 0; p2 <= 255; p2 += 17) {
+						for (uint t = 0; t <= 65535; t = t * 2 + 3) {
+							Money expected = reference::TransportedGoodsIncome(Money(payment), pieces, dist, static_cast<uint16_t>(t), p1, p2);
+							REQUIRE(rttd_transported_goods_income(payment, dist, pieces, static_cast<uint16_t>(t), static_cast<uint8_t>(p1), static_cast<uint8_t>(p2)) == expected.base());
+						}
+					}
+				}
+			}
+		}
+	}
 }

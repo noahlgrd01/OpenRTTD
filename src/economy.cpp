@@ -8,6 +8,7 @@
 /** @file economy.cpp Handling of the economy. */
 
 #include "stdafx.h"
+#include "rust/rttd_ffi.h"
 #include <ranges>
 #include "company_base.h"
 #include "company_func.h"
@@ -966,40 +967,8 @@ Money GetTransportedGoodsIncome(uint num_pieces, uint dist, uint16_t transit_per
 		}
 	}
 
-	static const int MIN_TIME_FACTOR = 31;
-	static const int MAX_TIME_FACTOR = 255;
-	static const int TIME_FACTOR_FRAC_BITS = 4;
-	static const int TIME_FACTOR_FRAC = 1 << TIME_FACTOR_FRAC_BITS;
-
-	const int periods1 = cs->transit_periods[0];
-	const int periods2 = cs->transit_periods[1];
-	const int periods_over_periods1 = std::max(transit_periods - periods1, 0);
-	const int periods_over_periods2 = std::max(periods_over_periods1 - periods2, 0);
-	int periods_over_max = MIN_TIME_FACTOR - MAX_TIME_FACTOR;
-	if (periods2 > -periods_over_max) {
-		periods_over_max += transit_periods - periods1;
-	} else {
-		periods_over_max += 2 * (transit_periods - periods1) - periods2;
-	}
-
-	/*
-	 * The time factor is calculated based on the time it took
-	 * (transit_periods) compared two cargo-depending values. The
-	 * range is divided into four parts:
-	 *
-	 *  - constant for fast transits
-	 *  - linear decreasing with time with a slope of -1 for medium transports
-	 *  - linear decreasing with time with a slope of -2 for slow transports
-	 *  - after hitting MIN_TIME_FACTOR, the time factor will be asymptotically decreased to a limit of 1 with a scaled 1/(x+1) function.
-	 *
-	 */
-	if (periods_over_max > 0) {
-		const int time_factor = std::max(2 * MIN_TIME_FACTOR * TIME_FACTOR_FRAC * TIME_FACTOR_FRAC / (periods_over_max + 2 * TIME_FACTOR_FRAC), 1); // MIN_TIME_FACTOR / (x/(2 * TIME_FACTOR_FRAC) + 1) + 1, expressed as fixed point with TIME_FACTOR_FRAC_BITS.
-		return (cs->current_payment * dist * time_factor * num_pieces) >> (21 + TIME_FACTOR_FRAC_BITS);
-	} else {
-		const int time_factor = std::max(MAX_TIME_FACTOR - periods_over_periods1 - periods_over_periods2, MIN_TIME_FACTOR);
-		return (cs->current_payment * dist * time_factor * num_pieces) >> 21;
-	}
+	/* The income formula is implemented in Rust: rust/openrttd/src/economy/income.rs. */
+	return rttd_transported_goods_income(cs->current_payment.base(), dist, num_pieces, transit_periods, cs->transit_periods[0], cs->transit_periods[1]);
 }
 
 /** The industries we've currently brought cargo to. */
