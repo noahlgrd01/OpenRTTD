@@ -9,4 +9,5 @@
 
 //! Port of the landscape generation code.
 
+pub mod generate;
 pub mod tgp;
