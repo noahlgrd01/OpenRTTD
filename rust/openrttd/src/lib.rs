@@ -17,3 +17,4 @@ pub mod core;
 pub mod landscape;
 pub mod map;
 pub mod saveload;
+pub mod townname;
