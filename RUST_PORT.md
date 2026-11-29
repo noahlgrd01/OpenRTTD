@@ -66,6 +66,10 @@ must be the same as in OpenTTD.
   every commit.
 - `rust/tools/tgp_matrix.sh <reference-openttd> <openrttd-openttd> [workdir]`: terrain generation with
   12 combinations of the world generation settings, compared between both builds.
+- `rust/tools/ai_game.sh <reference-openttd> <openrttd-openttd> [ticks] [workdir] [seeds...]`: two copies of
+  a test AI (`rust/tools/test_ai`: bus lines in the biggest towns and an air route, growing over time) play
+  in both builds; AI logs and savegames must match. This covers companies, stations, vehicles, orders,
+  pathfinding and cargo.
 - `rust/tools/gs_objects.sh <reference-openttd> <openrttd-openttd> [workdir]`: a game script creating,
   changing and removing signs, goals, story pages and league tables at random; output and savegames must
   match.
@@ -83,7 +87,8 @@ Found by the comparison tools; they exist in the unmodified OpenTTD code and are
 
 - `BaseConsist::round_trip_time` is not initialised when loading a savegame older than
   `SaveLoadVersion::DepotUnbunching`: two runs of the same binary on `regression/stationlist/test.sav`
-  save different values. Ignore `VEHS` when comparing runs started from such savegames.
+  save different values. Some vehicles of new games (aircraft shadows and rotors, ...) also leave it
+  uninitialised, so `ai_game.sh` ignores `round_trip_time`.
 
 ## Performance
 

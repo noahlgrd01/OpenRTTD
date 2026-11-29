@@ -84,6 +84,8 @@ jobs:
       run: |
         cargo build --release --manifest-path rust/Cargo.toml --bin savtool
         rust/tools/determinism.sh ../build-ref/openttd build/openttd 2000 1 12345 987654321
+    - name: AI games (companies, stations, vehicles)
+      run: rust/tools/ai_game.sh ../build-ref/openttd build/openttd 30000 /tmp/ai 1 42
     - name: Savegame compatibility
       run: |
         out=$(rust/tools/crosscompat.sh build/openttd ../build-ref/openttd /tmp/xc1; rust/tools/crosscompat.sh ../build-ref/openttd build/openttd /tmp/xc2)
