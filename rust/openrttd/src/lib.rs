@@ -17,6 +17,7 @@ pub mod core;
 pub mod ini;
 pub mod landscape;
 pub mod map;
+pub mod objects;
 pub mod saveload;
 pub mod strgen;
 pub mod string;

@@ -33,8 +33,34 @@
 
 #include "safeguards.h"
 
-SubsidyPool _subsidy_pool("Subsidy"); ///< Pool for the subsidies.
-INSTANTIATE_POOL_METHODS(Subsidy)
+extern "C" {
+	void *rttd_subsidy_get(size_t index);
+	size_t rttd_subsidy_pool_size();
+	size_t rttd_subsidy_num_items();
+	bool rttd_subsidy_can_allocate(size_t n);
+	void *rttd_subsidy_insert(size_t *index);
+	void *rttd_subsidy_insert_at(size_t index);
+	void rttd_subsidy_remove(size_t index);
+	void rttd_subsidy_clean();
+}
+
+/** Pool for the subsidies, owned by Rust. */
+extern const RttdPoolOps _subsidy_pool{"Subsidy", SubsidyID::End().base(), rttd_subsidy_get, rttd_subsidy_pool_size, rttd_subsidy_num_items,
+		rttd_subsidy_can_allocate, rttd_subsidy_insert, rttd_subsidy_insert_at, rttd_subsidy_remove, rttd_subsidy_clean};
+static RustPoolCleaner _subsidy_pool_cleaner(_subsidy_pool); ///< Cleans the subsidies with the other pools.
+
+/* Subsidy is not "standard layout" (the index is in the base class), but the base comes first in practice;
+ * the offsets are checked anyway. */
+static_assert(std::is_trivially_destructible_v<Subsidy> && sizeof(Subsidy) == 16);
+#if defined(__GNUC__) || defined(__clang__)
+#	pragma GCC diagnostic push
+#	pragma GCC diagnostic ignored "-Winvalid-offsetof"
+#endif
+static_assert(offsetof(Subsidy, index) == 0 && offsetof(Subsidy, cargo_type) == 2 && offsetof(Subsidy, remaining) == 4 && offsetof(Subsidy, awarded) == 6);
+static_assert(offsetof(Subsidy, src) == 8 && offsetof(Subsidy, dst) == 12, "Layout must match objects::subsidy::Subsidy in Rust");
+#if defined(__GNUC__) || defined(__clang__)
+#	pragma GCC diagnostic pop
+#endif
 
 /**
  * Get the NewsReference for a subsidy Source.

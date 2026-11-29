@@ -15,12 +15,13 @@
 #include "source_type.h"
 #include "subsidy_type.h"
 #include "core/pool_type.hpp"
+#include "rust/rust_pool.h"
 
-using SubsidyPool = Pool<Subsidy, SubsidyID, 1>;
-extern SubsidyPool _subsidy_pool;
+/** The pool of subsidies; its storage is owned by Rust (rust/openrttd/src/objects/subsidy.rs). */
+extern const RttdPoolOps _subsidy_pool;
 
-/** Struct about subsidies, offered and awarded */
-struct Subsidy : SubsidyPool::PoolItem<&_subsidy_pool> {
+/** Struct about subsidies, offered and awarded. The layout must match objects::subsidy::Subsidy in Rust. */
+struct Subsidy : RustPoolItem<Subsidy, SubsidyID, _subsidy_pool> {
 	CargoType cargo_type = INVALID_CARGO;  ///< Cargo type involved in this subsidy, INVALID_CARGO for invalid subsidy
 	uint16_t remaining = 0;    ///< Remaining months when this subsidy is valid
 	CompanyID awarded = CompanyID::Invalid();   ///< Subsidy is awarded to this company; CompanyID::Invalid() if it's not awarded to anyone
@@ -28,7 +29,7 @@ struct Subsidy : SubsidyPool::PoolItem<&_subsidy_pool> {
 	Source dst{}; ///< Destination of subsidised path
 
 	Subsidy(SubsidyID index, CargoType cargo_type = INVALID_CARGO, Source src = {}, Source dst = {}, uint16_t remaining = 0) :
-		SubsidyPool::PoolItem<&_subsidy_pool>(index), cargo_type(cargo_type), remaining(remaining), src(src), dst(dst) {}
+		RustPoolItem<Subsidy, SubsidyID, _subsidy_pool>(index), cargo_type(cargo_type), remaining(remaining), src(src), dst(dst) {}
 
 	/**
 	 * Tests whether this subsidy has been awarded to someone
