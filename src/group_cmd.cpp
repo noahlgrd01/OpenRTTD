@@ -26,7 +26,6 @@
 #include "safeguards.h"
 
 GroupPool _group_pool("Group");
-INSTANTIATE_POOL_METHODS(Group)
 
 /**
  * Clear all caches.

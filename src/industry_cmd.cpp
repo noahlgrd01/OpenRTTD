@@ -61,7 +61,6 @@
 #include "safeguards.h"
 
 IndustryPool _industry_pool("Industry");
-INSTANTIATE_POOL_METHODS(Industry)
 
 void ShowIndustryViewWindow(IndustryID industry);
 void BuildOilRig(TileIndex tile);

@@ -18,10 +18,10 @@
 
 bool IsValidLink(Link link);
 
-using LeagueTableElementPool = RustOpaquePool<LeagueTableElement>;
+using LeagueTableElementPool = RustOpaquePool<LeagueTableElement, LeagueTableElementID, 64>;
 extern LeagueTableElementPool _league_table_element_pool;
 
-using LeagueTablePool = RustOpaquePool<LeagueTable>;
+using LeagueTablePool = RustOpaquePool<LeagueTable, LeagueTableID, 4>;
 extern LeagueTablePool _league_table_pool;
 
 

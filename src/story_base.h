@@ -20,8 +20,8 @@
 #include "rust/rust_pool.h"
 
 /* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
-using StoryPageElementPool = RustOpaquePool<StoryPageElement>;
-using StoryPagePool = RustOpaquePool<StoryPage>;
+using StoryPageElementPool = RustOpaquePool<StoryPageElement, StoryPageElementID, 64>;
+using StoryPagePool = RustOpaquePool<StoryPage, StoryPageID, 64>;
 extern StoryPageElementPool _story_page_element_pool;
 extern StoryPagePool _story_page_pool;
 extern uint32_t _story_page_element_next_sort_value;

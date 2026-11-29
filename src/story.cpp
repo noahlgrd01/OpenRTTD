@@ -31,8 +31,8 @@ uint32_t _story_page_element_next_sort_value;
 uint32_t _story_page_next_sort_value;
 
 /* Indices and memory of the pools are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
-StoryPageElementPool _story_page_element_pool("StoryPageElement", StoryPageElementID::End().base(), 64); ///< Pool of story page elements.
-StoryPagePool _story_page_pool("StoryPage", StoryPageID::End().base(), 64); ///< Pool of story pages.
+StoryPageElementPool _story_page_element_pool("StoryPageElement"); ///< Pool of story page elements.
+StoryPagePool _story_page_pool("StoryPage"); ///< Pool of story pages.
 
 /** Delete all of our StoryPageElements. */
 StoryPage::~StoryPage()

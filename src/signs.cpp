@@ -21,7 +21,7 @@
 #include "safeguards.h"
 
 /** Initialize the sign-pool */
-SignPool _sign_pool("Sign", SignID::End().base(), 16); ///< Pool of Sign objects.
+SignPool _sign_pool("Sign"); ///< Pool of Sign objects.
 
 /** Destroy the sign */
 Sign::~Sign()

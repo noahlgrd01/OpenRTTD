@@ -10,6 +10,7 @@
 #ifndef INDUSTRY_H
 #define INDUSTRY_H
 
+#include "rust/rust_pool.h"
 #include "core/flatset_type.hpp"
 #include "misc/history_type.hpp"
 #include "newgrf_storage.h"
@@ -22,7 +23,8 @@
 #include "timer/timer_game_economy.h"
 
 
-typedef Pool<Industry, IndustryID, 64> IndustryPool;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using IndustryPool = RustOpaquePool<Industry, IndustryID, 64>;
 extern IndustryPool _industry_pool;
 
 static const TimerGameEconomy::Year PROCESSING_INDUSTRY_ABANDONMENT_YEARS{5}; ///< If a processing industry doesn't produce for this many consecutive economy years, it may close.
@@ -61,7 +63,7 @@ using IndustryControlFlags = EnumBitSet<IndustryControlFlag, uint8_t, IndustryCo
 /**
  * Defines the internal data of a functional industry.
  */
-struct Industry : IndustryPool::PoolItem<&_industry_pool> {
+struct Industry : RustOpaquePoolItem<Industry, IndustryID, &_industry_pool> {
 	struct ProducedHistory {
 		uint16_t production = 0; ///< Total produced
 		uint16_t transported = 0; ///< Total transported
@@ -137,7 +139,7 @@ struct Industry : IndustryPool::PoolItem<&_industry_pool> {
 
 	PersistentStorage *psa = nullptr; ///< Persistent storage for NewGRF industries.
 
-	Industry(IndustryID index, TileIndex tile = INVALID_TILE) : IndustryPool::PoolItem<&_industry_pool>(index), location(tile, 0, 0) {}
+	Industry(IndustryID index, TileIndex tile = INVALID_TILE) : RustOpaquePoolItem<Industry, IndustryID, &_industry_pool>(index), location(tile, 0, 0) {}
 	~Industry();
 
 	void RecomputeProductionMultipliers();

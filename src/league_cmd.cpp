@@ -22,8 +22,8 @@
 #include "safeguards.h"
 
 /* Indices and memory of the pools are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
-LeagueTableElementPool _league_table_element_pool("LeagueTableElement", LeagueTableElementID::End().base(), 64); ///< Pool of league table elements.
-LeagueTablePool _league_table_pool("LeagueTable", LeagueTableID::End().base(), 4); ///< Pool of league tables.
+LeagueTableElementPool _league_table_element_pool("LeagueTableElement"); ///< Pool of league table elements.
+LeagueTablePool _league_table_pool("LeagueTable"); ///< Pool of league tables.
 
 /**
  * Checks whether a link is valid, i.e. has a valid target.

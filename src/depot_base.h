@@ -12,12 +12,14 @@
 
 #include "depot_map.h"
 #include "core/pool_type.hpp"
+#include "rust/rust_pool.h"
 #include "timer/timer_game_calendar.h"
 
-typedef Pool<Depot, DepotID, 64> DepotPool;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using DepotPool = RustOpaquePool<Depot, DepotID, 64>;
 extern DepotPool _depot_pool;
 
-struct Depot : DepotPool::PoolItem<&_depot_pool> {
+struct Depot : RustOpaquePoolItem<Depot, DepotID, &_depot_pool> {
 	/* DepotID index member of DepotPool is 2 bytes. */
 	uint16_t town_cn = 0; ///< The N-1th depot for this town (consecutive number)
 	TileIndex xy = INVALID_TILE;
@@ -25,7 +27,7 @@ struct Depot : DepotPool::PoolItem<&_depot_pool> {
 	std::string name{};
 	TimerGameCalendar::Date build_date{}; ///< Date of construction
 
-	Depot(DepotID index, TileIndex xy = INVALID_TILE) : DepotPool::PoolItem<&_depot_pool>(index), xy(xy), build_date(TimerGameCalendar::date) {}
+	Depot(DepotID index, TileIndex xy = INVALID_TILE) : RustOpaquePoolItem<Depot, DepotID, &_depot_pool>(index), xy(xy), build_date(TimerGameCalendar::date) {}
 	~Depot();
 
 	static inline Depot *GetByTile(TileIndex tile)

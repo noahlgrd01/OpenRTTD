@@ -80,6 +80,12 @@ impl<T> Pool<T> {
         index < self.first_unused && self.data[index].is_some()
     }
 
+    /// The storage: one slot per index below \`capacity()\`, \`None\` for free indices. With a pointer-like
+    /// \`T\` (e.g. \`NonNull\`), \`Option<T>\` has the layout of a nullable pointer, so C++ can read the slots.
+    pub fn slots_ptr(&self) -> *const Option<T> {
+        self.data.as_ptr()
+    }
+
     /// Iterate over the valid items with their index (`Iterate`).
     pub fn iter(&self) -> impl Iterator<Item = (usize, &T)> {
         self.data[..self.first_unused.min(self.data.len())].iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|t| (i, t)))

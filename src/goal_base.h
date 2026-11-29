@@ -17,7 +17,7 @@
 #include "strings_type.h"
 
 /* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
-using GoalPool = RustOpaquePool<Goal>;
+using GoalPool = RustOpaquePool<Goal, GoalID, 64>;
 extern GoalPool _goal_pool;
 
 /** Struct about goals, current and completed */

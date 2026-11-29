@@ -12,29 +12,121 @@
 //! `RustOpaquePool` / `RustOpaquePoolItem` in `src/rust/rust_pool.h`.
 
 use crate::core::pool::Pool;
+use std::ptr::NonNull;
+
+/// Memory of one item (a thin pointer, so \`Option<Block>\` is a nullable pointer for C++).
+#[repr(transparent)]
+pub struct Block(NonNull<u64>);
+
+/// What C++ reads directly for fast lookups (\`RttdOpaquePoolView\` in rust_pool.h); kept up to date after
+/// every change of the pool.
+#[repr(C)]
+pub struct View {
+    /// Item pointers, null for free indices; valid below \`first_unused\`.
+    pub data: *const *mut u8,
+    /// One past the highest used index.
+    pub first_unused: usize,
+    /// Number of items.
+    pub items: usize,
+}
 
 /// A pool of zeroed memory blocks of a fixed size, aligned to 8 bytes.
 pub struct OpaquePool {
-    pool: Pool<Box<[u64]>>,
+    pool: Pool<Block>,
     words: usize,
+    view: View,
 }
 
 impl OpaquePool {
     pub fn new(max_size: usize, growth_step: usize, item_size: usize) -> Self {
-        Self { pool: Pool::new("opaque", max_size, growth_step), words: item_size.div_ceil(8) }
+        let mut p = Self {
+            pool: Pool::new("opaque", max_size, growth_step),
+            words: item_size.div_ceil(8).max(1),
+            view: View { data: std::ptr::null(), first_unused: 0, items: 0 },
+        };
+        p.refresh();
+        p
     }
 
-    fn block(&self) -> Box<[u64]> {
-        vec![0u64; self.words].into_boxed_slice()
+    fn refresh(&mut self) {
+        self.view = View { data: self.pool.slots_ptr() as *const *mut u8, first_unused: self.pool.pool_size(), items: self.pool.items };
     }
 
-    fn ptr(b: &mut [u64]) -> *mut u8 {
-        b.as_mut_ptr() as *mut u8
+    fn alloc(&self) -> Block {
+        let b: Box<[u64]> = vec![0u64; self.words].into_boxed_slice();
+        Block(NonNull::new(Box::into_raw(b) as *mut u64).unwrap())
+    }
+
+    fn free(&self, b: Block) {
+        // SAFETY: the block was allocated by \`alloc\` with \`words\` elements.
+        unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(b.0.as_ptr(), self.words))) };
+    }
+
+    fn get(&self, index: usize) -> *mut u8 {
+        self.pool.get(index).map_or(std::ptr::null_mut(), |b| b.0.as_ptr() as *mut u8)
+    }
+
+    fn insert(&mut self) -> Option<(usize, *mut u8)> {
+        let b = self.alloc();
+        let ptr = b.0.as_ptr() as *mut u8;
+        let r = match self.pool.insert(b) {
+            Ok(i) => Some((i, ptr)),
+            Err(_) => {
+                // The block was dropped by the failed insert without being freed: free a fresh handle to it.
+                self.free(Block(NonNull::new(ptr as *mut u64).unwrap()));
+                None
+            }
+        };
+        self.refresh();
+        r
+    }
+
+    fn insert_at(&mut self, index: usize) -> *mut u8 {
+        let b = self.alloc();
+        let ptr = b.0.as_ptr() as *mut u8;
+        let r = match self.pool.insert_at(index, b) {
+            Ok(_) => ptr,
+            Err(_) => {
+                self.free(Block(NonNull::new(ptr as *mut u64).unwrap()));
+                std::ptr::null_mut()
+            }
+        };
+        self.refresh();
+        r
+    }
+
+    fn remove(&mut self, index: usize) {
+        if let Some(b) = self.pool.remove(index) {
+            self.free(b);
+        }
+        self.refresh();
+    }
+
+    fn clean(&mut self) {
+        let indices: Vec<usize> = self.pool.iter().map(|(i, _)| i).collect();
+        for i in indices {
+            if let Some(b) = self.pool.remove(i) {
+                self.free(b);
+            }
+        }
+        self.pool.clean();
+        self.refresh();
     }
 }
 
+const _: () = assert!(size_of::<Option<Block>>() == size_of::<*mut u8>());
+
 pub mod ffi {
-    use super::OpaquePool;
+    use super::{OpaquePool, View};
+
+    /// The view C++ reads for fast lookups; its address is stable for the life of the pool.
+    ///
+    /// # Safety
+    /// \`p\` must come from \`rttd_opool_new\`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_opool_view(p: *const OpaquePool) -> *const View {
+        unsafe { &(*p).view }
+    }
     use std::ptr::null_mut;
 
     #[unsafe(no_mangle)]
@@ -46,7 +138,7 @@ pub mod ffi {
     /// `p` must come from `rttd_opool_new`; the same applies to all functions below.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_opool_get(p: *mut OpaquePool, index: usize) -> *mut u8 {
-        unsafe { (*p).pool.get_mut(index).map_or(null_mut(), |b| OpaquePool::ptr(b)) }
+        unsafe { (*p).get(index) }
     }
 
     /// # Safety
@@ -77,13 +169,12 @@ pub mod ffi {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_opool_insert(p: *mut OpaquePool, index: *mut usize) -> *mut u8 {
         unsafe {
-            let b = (*p).block();
-            match (*p).pool.insert(b) {
-                Ok(i) => {
+            match (*p).insert() {
+                Some((i, ptr)) => {
                     *index = i;
-                    rttd_opool_get(p, i)
+                    ptr
                 }
-                Err(_) => null_mut(),
+                None => null_mut(),
             }
         }
     }
@@ -94,13 +185,7 @@ pub mod ffi {
     /// See `rttd_opool_get`.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_opool_insert_at(p: *mut OpaquePool, index: usize) -> *mut u8 {
-        unsafe {
-            let b = (*p).block();
-            match (*p).pool.insert_at(index, b) {
-                Ok(i) => rttd_opool_get(p, i),
-                Err(_) => null_mut(),
-            }
-        }
+        unsafe { (*p).insert_at(index) }
     }
 
     /// Free the memory of an item; the C++ object must have been destructed.
@@ -109,9 +194,7 @@ pub mod ffi {
     /// See `rttd_opool_get`.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_opool_remove(p: *mut OpaquePool, index: usize) {
-        unsafe {
-            (*p).pool.remove(index);
-        }
+        unsafe { (*p).remove(index) }
     }
 
     /// Free all memory; all C++ objects must have been destructed.
@@ -120,6 +203,6 @@ pub mod ffi {
     /// See `rttd_opool_get`.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_opool_clean(p: *mut OpaquePool) {
-        unsafe { (*p).pool.clean() }
+        unsafe { (*p).clean() }
     }
 }

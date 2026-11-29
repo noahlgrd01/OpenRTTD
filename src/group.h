@@ -14,12 +14,14 @@
 #include "group_type.h"
 #include "core/flatset_type.hpp"
 #include "core/pool_type.hpp"
+#include "rust/rust_pool.h"
 #include "company_type.h"
 #include "vehicle_type.h"
 #include "engine_type.h"
 #include "livery.h"
 
-using GroupPool = Pool<Group, GroupID, 16>;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using GroupPool = RustOpaquePool<Group, GroupID, 16>;
 extern GroupPool _group_pool; ///< Pool of groups.
 
 /** Statistics and caches on the vehicles in a group. */
@@ -74,7 +76,7 @@ enum class GroupFlag : uint8_t {
 using GroupFlags = EnumBitSet<GroupFlag, uint8_t>;
 
 /** Group data. */
-struct Group : GroupPool::PoolItem<&_group_pool> {
+struct Group : RustOpaquePoolItem<Group, GroupID, &_group_pool> {
 	std::string name{}; ///< Group Name
 	Owner owner = INVALID_OWNER; ///< Group Owner
 	VehicleType vehicle_type = VehicleType::Invalid; ///< Vehicle type of the group
@@ -98,7 +100,7 @@ struct Group : GroupPool::PoolItem<&_group_pool> {
 	 * @param vehicle_type Vehicle type of the group.
 	 */
 	Group(GroupID index, CompanyID owner = INVALID_OWNER, VehicleType vehicle_type = VehicleType::Invalid) :
-		GroupPool::PoolItem<&_group_pool>(index), owner(owner), vehicle_type(vehicle_type) {}
+		RustOpaquePoolItem<Group, GroupID, &_group_pool>(index), owner(owner), vehicle_type(vehicle_type) {}
 };
 
 

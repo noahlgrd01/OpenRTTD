@@ -47,7 +47,6 @@
 #include "safeguards.h"
 
 ObjectPool _object_pool("Object");
-INSTANTIATE_POOL_METHODS(Object)
 /* static */ std::array<uint16_t, NUM_OBJECTS> Object::counts;
 
 /**

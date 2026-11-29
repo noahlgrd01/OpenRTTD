@@ -10,6 +10,7 @@
 #ifndef TOWN_H
 #define TOWN_H
 
+#include "rust/rust_pool.h"
 #include "misc/history_type.hpp"
 #include "viewport_type.h"
 #include "timer/timer_game_tick.h"
@@ -34,7 +35,8 @@ static const uint TOWN_GROWTH_DESERT = 0xFFFFFFFF; ///< The town needs the cargo
 static const uint16_t TOWN_GROWTH_RATE_NONE = 0xFFFF; ///< Special value for Town::growth_rate to disable town growth.
 static const uint16_t MAX_TOWN_GROWTH_TICKS = 930; ///< Max amount of original town ticks that still fit into uint16_t, about equal to UINT16_MAX / TOWN_GROWTH_TICKS but slightly less to simplify calculations
 
-typedef Pool<Town, TownID, 64> TownPool;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using TownPool = RustOpaquePool<Town, TownID, 64>;
 extern TownPool _town_pool;
 
 /** Flags controlling various town behaviours. */
@@ -61,7 +63,7 @@ struct TownCache {
 };
 
 /** Town data structure. */
-struct Town : TownPool::PoolItem<&_town_pool> {
+struct Town : RustOpaquePoolItem<Town, TownID, &_town_pool> {
 	TileIndex xy = INVALID_TILE; ///< town center tile
 
 	TownCache cache{}; ///< Container for all cacheable data.
@@ -208,7 +210,7 @@ struct Town : TownPool::PoolItem<&_town_pool> {
 	 * @param index the index within the town pool
 	 * @param tile center tile of the town
 	 */
-	Town(TownID index, TileIndex tile = INVALID_TILE) : TownPool::PoolItem<&_town_pool>(index), xy(tile) { }
+	Town(TownID index, TileIndex tile = INVALID_TILE) : RustOpaquePoolItem<Town, TownID, &_town_pool>(index), xy(tile) { }
 
 	/** Destroy the town. */
 	~Town();

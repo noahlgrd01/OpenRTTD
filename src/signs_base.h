@@ -18,7 +18,7 @@
 #include "company_type.h"
 
 /* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
-using SignPool = RustOpaquePool<Sign>;
+using SignPool = RustOpaquePool<Sign, SignID, 16>;
 extern SignPool _sign_pool;
 
 struct Sign : RustOpaquePoolItem<Sign, SignID, &_sign_pool> {

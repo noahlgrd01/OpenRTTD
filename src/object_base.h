@@ -11,16 +11,18 @@
 #define OBJECT_BASE_H
 
 #include "core/pool_type.hpp"
+#include "rust/rust_pool.h"
 #include "object_type.h"
 #include "tilearea_orthogonal.h"
 #include "town_type.h"
 #include "timer/timer_game_calendar.h"
 
-using ObjectPool = Pool<Object, ObjectID, 64>;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using ObjectPool = RustOpaquePool<Object, ObjectID, 64>;
 extern ObjectPool _object_pool;
 
 /** An object, such as transmitter, on the map. */
-struct Object : ObjectPool::PoolItem<&_object_pool> {
+struct Object : RustOpaquePoolItem<Object, ObjectID, &_object_pool> {
 	ObjectType type = INVALID_OBJECT_TYPE; ///< Type of the object
 	Town *town = nullptr; ///< Town the object is built in
 	TileArea location{INVALID_TILE, 0, 0}; ///< Location of the object
@@ -28,9 +30,9 @@ struct Object : ObjectPool::PoolItem<&_object_pool> {
 	uint8_t recolour_offset = 0; ///< Recolour offset of the object (basically the 2CC colour offset), for display purpose.
 	uint8_t view = 0; ///< The view setting for this object
 
-	Object(ObjectID index) : ObjectPool::PoolItem<&_object_pool>(index) {}
+	Object(ObjectID index) : RustOpaquePoolItem<Object, ObjectID, &_object_pool>(index) {}
 	Object(ObjectID index, ObjectType type, Town *town, TileArea location, TimerGameCalendar::Date build_date, uint8_t view) :
-		ObjectPool::PoolItem<&_object_pool>(index), type(type), town(town), location(location), build_date(build_date), view(view) {}
+		RustOpaquePoolItem<Object, ObjectID, &_object_pool>(index), type(type), town(town), location(location), build_date(build_date), view(view) {}
 
 	static Object *GetByTile(TileIndex tile);
 

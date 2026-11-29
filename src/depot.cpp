@@ -20,7 +20,6 @@
 
 /** All our depots tucked away in a pool. */
 DepotPool _depot_pool("Depot");
-INSTANTIATE_POOL_METHODS(Depot)
 
 /**
  * Remove any references to this depot.

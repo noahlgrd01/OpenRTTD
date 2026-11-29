@@ -74,7 +74,6 @@
 
 /* Initialize the town-pool */
 TownPool _town_pool("Town");
-INSTANTIATE_POOL_METHODS(Town)
 
 
 TownKdtree _town_kdtree{};
