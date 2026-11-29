@@ -61,7 +61,6 @@ std::string _company_manager_face; ///< for company manager face storage in open
 uint _cur_company_tick_index;             ///< used to generate a name for one company that doesn't have a name yet per tick
 
 CompanyPool _company_pool("Company"); ///< Pool of companies.
-INSTANTIATE_POOL_METHODS(Company)
 
 /**
  * Constructor.
@@ -69,7 +68,7 @@ INSTANTIATE_POOL_METHODS(Company)
  * @param name_1 Name of the company.
  * @param is_ai  A computer program is running for this company.
  */
-Company::Company(CompanyID index, StringID name_1, bool is_ai) : CompanyPool::PoolItem<&_company_pool>(index)
+Company::Company(CompanyID index, StringID name_1, bool is_ai) : RustOpaquePoolItem<Company, CompanyID, &_company_pool>(index)
 {
 	this->name_1 = name_1;
 	this->is_ai = is_ai;

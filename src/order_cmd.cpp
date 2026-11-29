@@ -39,7 +39,6 @@ static_assert(sizeof(DestinationID) >= sizeof(DepotID));
 static_assert(sizeof(DestinationID) >= sizeof(StationID));
 
 OrderListPool _orderlist_pool("OrderList");
-INSTANTIATE_POOL_METHODS(OrderList)
 
 /**
  * 'Free' the order

@@ -25,7 +25,6 @@
 #include "safeguards.h"
 
 OrderBackupPool _order_backup_pool("BackupOrder");
-INSTANTIATE_POOL_METHODS(OrderBackup)
 
 OrderBackup::~OrderBackup() = default;
 
@@ -34,7 +33,7 @@ OrderBackup::~OrderBackup() = default;
  * @param index The index of the order backup pool.
  */
 OrderBackup::OrderBackup(OrderBackupID index) :
-	OrderBackupPool::PoolItem<&_order_backup_pool>(index)
+	RustOpaquePoolItem<OrderBackup, OrderBackupID, &_order_backup_pool>(index)
 {
 }
 
@@ -45,7 +44,7 @@ OrderBackup::OrderBackup(OrderBackupID index) :
  * @param user The user that is requesting the backup.
  */
 OrderBackup::OrderBackup(OrderBackupID index, const Vehicle *v, ClientID user) :
-	OrderBackupPool::PoolItem<&_order_backup_pool>(index), user(user), tile(v->tile), group(v->group_id)
+	RustOpaquePoolItem<OrderBackup, OrderBackupID, &_order_backup_pool>(index), user(user), tile(v->tile), group(v->group_id)
 {
 	this->CopyConsistPropertiesFrom(v);
 

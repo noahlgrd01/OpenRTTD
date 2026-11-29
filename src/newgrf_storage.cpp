@@ -16,7 +16,6 @@
 #include "safeguards.h"
 
 PersistentStoragePool _persistent_storage_pool("PersistentStorage");
-INSTANTIATE_POOL_METHODS(PersistentStorage)
 
 /** The changed storage arrays */
 static std::set<BasePersistentStorageArray*> *_changed_storage_arrays = new std::set<BasePersistentStorageArray*>;

@@ -15,6 +15,7 @@
 #include "vehicle_type.h"
 #include "core/enum_type.hpp"
 #include "core/pool_type.hpp"
+#include "rust/rust_pool.h"
 #include "newgrf_commons.h"
 #include "timer/timer_game_calendar.h"
 
@@ -34,10 +35,11 @@ enum class EngineDisplayFlag : uint8_t {
 /** Bitset of \c EngineDisplayFlag elements. */
 using EngineDisplayFlags = EnumBitSet<EngineDisplayFlag, uint8_t>;
 
-typedef Pool<Engine, EngineID, 64> EnginePool;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using EnginePool = RustOpaquePool<Engine, EngineID, 64>;
 extern EnginePool _engine_pool;
 
-class Engine : public EnginePool::PoolItem<&_engine_pool> {
+class Engine : public RustOpaquePoolItem<Engine, EngineID, &_engine_pool> {
 public:
 	CompanyMask company_avail{}; ///< Bit for each company whether the engine is available for that company.
 	CompanyMask company_hidden{}; ///< Bit for each company whether the engine is normally hidden in the build gui for that company.

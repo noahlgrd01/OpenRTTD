@@ -19,7 +19,6 @@
 
 /** The pool of roadstops. */
 RoadStopPool _roadstop_pool("RoadStop");
-INSTANTIATE_POOL_METHODS(RoadStop)
 
 /**
  * De-Initializes RoadStops.

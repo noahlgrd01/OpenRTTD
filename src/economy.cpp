@@ -69,7 +69,6 @@
 
 /* Initialize the cargo payment-pool */
 CargoPaymentPool _cargo_payment_pool("CargoPayment");
-INSTANTIATE_POOL_METHODS(CargoPayment)
 
 typedef std::vector<Industry *> SmallIndustryList;
 
@@ -1161,7 +1160,7 @@ static void TriggerIndustryProduction(Industry *i)
  * @param front The front of the train
  */
 CargoPayment::CargoPayment(CargoPaymentID index, Vehicle *front) :
-	CargoPaymentPool::PoolItem<&_cargo_payment_pool>(index),
+	RustOpaquePoolItem<CargoPayment, CargoPaymentID, &_cargo_payment_pool>(index),
 	current_station(front->last_station_visited),
 	front(front)
 {

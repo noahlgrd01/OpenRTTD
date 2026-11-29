@@ -10,6 +10,7 @@
 #ifndef COMPANY_BASE_H
 #define COMPANY_BASE_H
 
+#include "rust/rust_pool.h"
 #include "road_type.h"
 #include "livery.h"
 #include "autoreplace_type.h"
@@ -67,7 +68,8 @@ private:
 	std::vector<BitmapStorage> used_bitmap{};
 };
 
-typedef Pool<Company, CompanyID, 1> CompanyPool;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using CompanyPool = RustOpaquePool<Company, CompanyID, 1>;
 extern CompanyPool _company_pool;
 
 /** Statically loadable part of Company pool item */
@@ -130,7 +132,7 @@ struct CompanyProperties {
 	CompanySettings settings{}; ///< settings specific for each company
 };
 
-struct Company : CompanyProperties, CompanyPool::PoolItem<&_company_pool> {
+struct Company : CompanyProperties, RustOpaquePoolItem<Company, CompanyID, &_company_pool> {
 	Company(CompanyID index, StringID name_1 = {}, bool is_ai = false);
 	~Company();
 

@@ -131,14 +131,14 @@ struct RttdOpaquePoolView {
 };
 
 extern "C" {
-	RttdOpaquePool *rttd_opool_new(size_t max_size, size_t growth_step, size_t item_size);
+	RttdOpaquePool *rttd_opool_new(size_t max_size, size_t growth_step);
 	const RttdOpaquePoolView *rttd_opool_view(const RttdOpaquePool *p);
 	void *rttd_opool_get(RttdOpaquePool *p, size_t index);
 	size_t rttd_opool_pool_size(const RttdOpaquePool *p);
 	size_t rttd_opool_num_items(const RttdOpaquePool *p);
 	bool rttd_opool_can_allocate(const RttdOpaquePool *p, size_t n);
-	void *rttd_opool_insert(RttdOpaquePool *p, size_t *index);
-	void *rttd_opool_insert_at(RttdOpaquePool *p, size_t index);
+	void *rttd_opool_insert(RttdOpaquePool *p, size_t size, size_t *index);
+	void *rttd_opool_insert_at(RttdOpaquePool *p, size_t index, size_t size);
 	void rttd_opool_remove(RttdOpaquePool *p, size_t index);
 	void rttd_opool_clean(RttdOpaquePool *p);
 }
@@ -168,7 +168,7 @@ struct RustOpaquePool : PoolBase {
 	{
 		static_assert(alignof(Titem) <= 8, "Rust allocates blocks aligned to 8 bytes");
 		if (this->handle == nullptr) {
-			this->handle = rttd_opool_new(MAX_SIZE, Tgrowth_step, sizeof(Titem));
+			this->handle = rttd_opool_new(MAX_SIZE, Tgrowth_step);
 			this->view = rttd_opool_view(this->handle);
 		}
 		return this->handle;
@@ -191,6 +191,86 @@ struct RustOpaquePool : PoolBase {
 		const RttdOpaquePoolView *v = this->View();
 		return index < v->first_unused ? static_cast<Titem *>(v->data[index]) : nullptr;
 	}
+
+	/**
+	 * Iterator over the items valid as T (Pool::PoolIterator); T may be a derived class with its own IsValidID.
+	 * @tparam T The type of the items.
+	 */
+	template <class T>
+	struct PoolIterator {
+		typedef T value_type;
+		typedef T *pointer;
+		typedef T &reference;
+		typedef size_t difference_type;
+		typedef std::forward_iterator_tag iterator_category;
+
+		explicit PoolIterator(size_t index) : index(index) { this->ValidateIndex(); }
+		bool operator==(const PoolIterator &other) const { return this->index == other.index; }
+		T *operator*() const { return T::Get(this->index); }
+		PoolIterator &operator++() { this->index++; this->ValidateIndex(); return *this; }
+	private:
+		size_t index; ///< Current index.
+		void ValidateIndex()
+		{
+			while (this->index < T::GetPoolSize() && !(T::IsValidID(this->index))) this->index++;
+			if (this->index >= T::GetPoolSize()) this->index = MAX_SIZE;
+		}
+	};
+
+	/**
+	 * Range over the items valid as T (Pool::IterateWrapper).
+	 * @tparam T The type of the items.
+	 */
+	template <class T>
+	struct IterateWrapper {
+		size_t from; ///< First index.
+		IterateWrapper(size_t from = 0) : from(from) {}
+		PoolIterator<T> begin() { return PoolIterator<T>(this->from); }
+		PoolIterator<T> end() { return PoolIterator<T>(MAX_SIZE); }
+		bool empty() { return this->begin() == this->end(); }
+	};
+
+	/**
+	 * Iterator over the items valid as T and accepted by a filter (Pool::PoolIteratorFiltered).
+	 * @tparam T The type of the items.
+	 * @tparam F The filter, called with the index.
+	 */
+	template <class T, class F>
+	struct PoolIteratorFiltered {
+		typedef T value_type;
+		typedef T *pointer;
+		typedef T &reference;
+		typedef size_t difference_type;
+		typedef std::forward_iterator_tag iterator_category;
+
+		explicit PoolIteratorFiltered(size_t index, F filter) : index(index), filter(filter) { this->ValidateIndex(); }
+		bool operator==(const PoolIteratorFiltered &other) const { return this->index == other.index; }
+		T *operator*() const { return T::Get(this->index); }
+		PoolIteratorFiltered &operator++() { this->index++; this->ValidateIndex(); return *this; }
+	private:
+		size_t index; ///< Current index.
+		F filter; ///< The filter.
+		void ValidateIndex()
+		{
+			while (this->index < T::GetPoolSize() && !(T::IsValidID(this->index) && this->filter(this->index))) this->index++;
+			if (this->index >= T::GetPoolSize()) this->index = MAX_SIZE;
+		}
+	};
+
+	/**
+	 * Range over the items valid as T and accepted by a filter (Pool::IterateWrapperFiltered).
+	 * @tparam T The type of the items.
+	 * @tparam F The filter.
+	 */
+	template <class T, class F>
+	struct IterateWrapperFiltered {
+		size_t from; ///< First index.
+		F filter; ///< The filter.
+		IterateWrapperFiltered(size_t from, F filter) : from(from), filter(filter) {}
+		PoolIteratorFiltered<T, F> begin() { return PoolIteratorFiltered<T, F>(this->from, this->filter); }
+		PoolIteratorFiltered<T, F> end() { return PoolIteratorFiltered<T, F>(MAX_SIZE, this->filter); }
+		bool empty() { return this->begin() == this->end(); }
+	};
 
 	/** Delete all items (Pool::CleanPool). */
 	void CleanPool() override
@@ -230,7 +310,8 @@ struct RustOpaquePoolItem {
 	 */
 	inline void operator delete(void *p)
 	{
-		size_t index = static_cast<RustOpaquePoolItem *>(p)->index.base();
+		/* Through Titem: the pool item is not always the first base class (e.g. Company). */
+		size_t index = static_cast<Titem *>(p)->index.base();
 		rttd_opool_remove(Tpool->Get(), index);
 		if (!Tpool->cleaning) Titem::PostDestructor(index);
 	}
@@ -243,7 +324,8 @@ struct RustOpaquePoolItem {
 	static inline T *Create(Targs &&... args)
 	{
 		size_t index;
-		void *data = rttd_opool_insert(Tpool->Get(), &index);
+		static_assert(alignof(T) <= 8, "Rust allocates blocks aligned to 8 bytes");
+		void *data = rttd_opool_insert(Tpool->Get(), sizeof(T), &index);
 		if (data == nullptr) RustPoolFull(Tpool->name);
 		return ::new (data) T(static_cast<Tindex>(static_cast<Tindex::BaseType>(index)), std::forward<Targs&&>(args)...);
 	}
@@ -251,7 +333,8 @@ struct RustOpaquePoolItem {
 	template <typename T = Titem, typename... Targs>
 	static inline T *CreateAtIndex(Tindex index, Targs &&... args)
 	{
-		void *data = rttd_opool_insert_at(Tpool->Get(), index.base());
+		static_assert(alignof(T) <= 8, "Rust allocates blocks aligned to 8 bytes");
+		void *data = rttd_opool_insert_at(Tpool->Get(), index.base(), sizeof(T));
 		if (data == nullptr) RustPoolBadIndex(Tpool->name, index.base());
 		return ::new (data) T(index, std::forward<Targs&&>(args)...);
 	}
@@ -266,30 +349,12 @@ struct RustOpaquePoolItem {
 	/** Called after an item was deleted (not when cleaning the pool). */
 	static inline void PostDestructor(size_t) {}
 
-	/** Iterator over the valid items, robust against removal of the current item. */
-	struct Iterator {
-		size_t index; ///< Current index.
-		explicit Iterator(size_t index) : index(index) { this->Validate(); }
-		bool operator==(const Iterator &other) const { return this->index == other.index; }
-		Titem *operator*() const { return Get(this->index); }
-		Iterator &operator++() { this->index++; this->Validate(); return *this; }
-	private:
-		void Validate()
-		{
-			while (this->index < GetPoolSize() && !IsValidID(this->index)) this->index++;
-			if (this->index >= GetPoolSize()) this->index = Tpool->max_size;
-		}
-	};
-
-	/** Range over the items from a given index. */
-	struct IterateWrapper {
-		size_t from; ///< First index.
-		Iterator begin() { return Iterator(this->from); }
-		Iterator end() { return Iterator(Tpool->max_size); }
-		bool empty() { return this->begin() == this->end(); }
-	};
-
-	static IterateWrapper Iterate(size_t from = 0) { return {from}; }
+	/**
+	 * Iterate over all valid items.
+	 * @param from Index of the first item to consider.
+	 * @return The range of items.
+	 */
+	static typename Pool::template IterateWrapper<Titem> Iterate(size_t from = 0) { return typename Pool::template IterateWrapper<Titem>(from); }
 };
 
 #endif /* RUST_POOL_H */

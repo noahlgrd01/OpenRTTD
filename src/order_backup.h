@@ -11,6 +11,7 @@
 #define ORDER_BACKUP_H
 
 #include "core/pool_type.hpp"
+#include "rust/rust_pool.h"
 #include "group_type.h"
 #include "tile_type.h"
 #include "vehicle_type.h"
@@ -23,11 +24,12 @@ struct OrderBackup;
 enum class ClientID : uint32_t;
 
 /** The pool type for order backups. */
-using OrderBackupPool = Pool<OrderBackup, OrderBackupID, 1>;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using OrderBackupPool = RustOpaquePool<OrderBackup, OrderBackupID, 1>;
 /** The pool with order backups. */
 extern OrderBackupPool _order_backup_pool;
 /** An item in the OrderBackupPool. */
-using OrderBackupPoolItem = OrderBackupPool::PoolItem<&_order_backup_pool>;
+using OrderBackupPoolItem = RustOpaquePoolItem<OrderBackup, OrderBackupID, &_order_backup_pool>;
 
 /**
  * Data for backing up an order of a vehicle so it can be

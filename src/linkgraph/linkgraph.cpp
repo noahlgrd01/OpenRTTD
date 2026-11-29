@@ -15,7 +15,6 @@
 
 /* Initialize the link-graph-pool */
 LinkGraphPool _link_graph_pool("LinkGraph");
-INSTANTIATE_POOL_METHODS(LinkGraph)
 
 /**
  * Create a node or clear it.

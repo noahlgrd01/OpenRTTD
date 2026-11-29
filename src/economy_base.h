@@ -10,17 +10,19 @@
 #ifndef ECONOMY_BASE_H
 #define ECONOMY_BASE_H
 
+#include "rust/rust_pool.h"
 #include "cargopacket.h"
 
 /** Type of pool to store cargo payments in; little over 1 million. */
-using CargoPaymentPool = Pool<CargoPayment, CargoPaymentID, 512>;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using CargoPaymentPool = RustOpaquePool<CargoPayment, CargoPaymentID, 512>;
 /** The actual pool to store cargo payments in. */
 extern CargoPaymentPool _cargo_payment_pool;
 
 /**
  * Helper class to perform the cargo payment.
  */
-struct CargoPayment : CargoPaymentPool::PoolItem<&_cargo_payment_pool> {
+struct CargoPayment : RustOpaquePoolItem<CargoPayment, CargoPaymentID, &_cargo_payment_pool> {
 	/* CargoPaymentID index member of CargoPaymentPool is 4 bytes. */
 	StationID current_station = StationID::Invalid(); ///< NOSAVE: The current station
 
@@ -29,7 +31,7 @@ struct CargoPayment : CargoPaymentPool::PoolItem<&_cargo_payment_pool> {
 	Money visual_profit = 0; ///< The visual profit to show
 	Money visual_transfer = 0; ///< The transfer credits to be shown
 
-	CargoPayment(CargoPaymentID index) : CargoPaymentPool::PoolItem<&_cargo_payment_pool>(index) {}
+	CargoPayment(CargoPaymentID index) : RustOpaquePoolItem<CargoPayment, CargoPaymentID, &_cargo_payment_pool>(index) {}
 	CargoPayment(CargoPaymentID index, Vehicle *front);
 	~CargoPayment();
 

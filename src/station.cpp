@@ -34,7 +34,6 @@
 
 /** The pool of stations. */
 StationPool _station_pool("Station");
-INSTANTIATE_POOL_METHODS(Station)
 
 
 StationKdtree _station_kdtree{};

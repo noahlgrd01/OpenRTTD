@@ -10,6 +10,7 @@
 #ifndef LINKGRAPHJOB_H
 #define LINKGRAPHJOB_H
 
+#include "../rust/rust_pool.h"
 #include "linkgraph.h"
 #include <atomic>
 #include <thread>
@@ -19,14 +20,15 @@ class Path;
 typedef std::list<Path *> PathList;
 
 /** Type of the pool for link graph jobs. */
-using LinkGraphJobPool = Pool<LinkGraphJob, LinkGraphJobID, 32>;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using LinkGraphJobPool = RustOpaquePool<LinkGraphJob, LinkGraphJobID, 32>;
 /** The actual pool with link graph jobs. */
 extern LinkGraphJobPool _link_graph_job_pool;
 
 /**
  * Class for calculation jobs to be run on link graphs.
  */
-class LinkGraphJob : public LinkGraphJobPool::PoolItem<&_link_graph_job_pool> {
+class LinkGraphJob : public RustOpaquePoolItem<LinkGraphJob, LinkGraphJobID, &_link_graph_job_pool> {
 public:
 	/**
 	 * Demand between two nodes.
@@ -186,7 +188,7 @@ public:
 	 * settings have to be brutally const-casted in order to populate them.
 	 * @param index Index into the LinkGraphJob pool.
 	 */
-	LinkGraphJob(LinkGraphJobID index) : LinkGraphJobPool::PoolItem<&_link_graph_job_pool>(index), link_graph(LinkGraphID::Invalid()), settings(_settings_game.linkgraph) {}
+	LinkGraphJob(LinkGraphJobID index) : RustOpaquePoolItem<LinkGraphJob, LinkGraphJobID, &_link_graph_job_pool>(index), link_graph(LinkGraphID::Invalid()), settings(_settings_game.linkgraph) {}
 
 	LinkGraphJob(LinkGraphJobID index, const LinkGraph &orig);
 	~LinkGraphJob();

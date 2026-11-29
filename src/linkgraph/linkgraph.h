@@ -10,6 +10,7 @@
 #ifndef LINKGRAPH_H
 #define LINKGRAPH_H
 
+#include "../rust/rust_pool.h"
 #include "../core/pool_type.hpp"
 #include "../station_base.h"
 #include "../timer/timer_game_economy.h"
@@ -22,7 +23,8 @@ class LinkGraph;
  * Type of the pool for link graph components. Each station can be in at up to
  * 32 link graphs. So we allow for plenty of them to be created.
  */
-using LinkGraphPool = Pool<LinkGraph, LinkGraphID, 32>;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using LinkGraphPool = RustOpaquePool<LinkGraph, LinkGraphID, 32>;
 /** The actual pool with link graphs. */
 extern LinkGraphPool _link_graph_pool;
 
@@ -32,7 +34,7 @@ extern LinkGraphPool _link_graph_pool;
  * the link graph settings at the time of its creation. The global settings
  * might change between the creation and join time so we can't rely on them.
  */
-class LinkGraph : public LinkGraphPool::PoolItem<&_link_graph_pool> {
+class LinkGraph : public RustOpaquePoolItem<LinkGraph, LinkGraphID, &_link_graph_pool> {
 public:
 	/**
 	 * An edge in the link graph. Corresponds to a link between two stations.
@@ -207,7 +209,7 @@ public:
 	 * @param cargo Cargo the link graph is about.
 	 */
 	LinkGraph(LinkGraphID index, CargoType cargo = INVALID_CARGO) :
-		LinkGraphPool::PoolItem<&_link_graph_pool>(index), cargo(cargo), last_compression(TimerGameEconomy::date) {}
+		RustOpaquePoolItem<LinkGraph, LinkGraphID, &_link_graph_pool>(index), cargo(cargo), last_compression(TimerGameEconomy::date) {}
 
 	void Init(uint size);
 	void ShiftDates(TimerGameEconomy::Date interval);

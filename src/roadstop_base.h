@@ -12,13 +12,15 @@
 
 #include "station_type.h"
 #include "core/pool_type.hpp"
+#include "rust/rust_pool.h"
 #include "vehicle_type.h"
 
-using RoadStopPool = Pool<RoadStop, RoadStopID, 32>;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using RoadStopPool = RustOpaquePool<RoadStop, RoadStopID, 32>;
 extern RoadStopPool _roadstop_pool;
 
 /** A Stop for a Road Vehicle */
-struct RoadStop : RoadStopPool::PoolItem<&_roadstop_pool> {
+struct RoadStop : RustOpaquePoolItem<RoadStop, RoadStopID, &_roadstop_pool> {
 	/** Flags describing the status of a single road stop. */
 	enum class RoadStopStatusFlag : uint8_t {
 		Bay0Free  = 0, ///< Non-zero when bay 0 is free
@@ -78,7 +80,7 @@ struct RoadStop : RoadStopPool::PoolItem<&_roadstop_pool> {
 	 * @param index The pool identifier of the road stop.
 	 * @param tile The tile the road stop is at.
 	 */
-	inline RoadStop(RoadStopID index, TileIndex tile = INVALID_TILE) : RoadStopPool::PoolItem<&_roadstop_pool>(index), xy(tile) { }
+	inline RoadStop(RoadStopID index, TileIndex tile = INVALID_TILE) : RustOpaquePoolItem<RoadStop, RoadStopID, &_roadstop_pool>(index), xy(tile) { }
 
 	~RoadStop();
 

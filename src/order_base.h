@@ -12,6 +12,7 @@
 
 #include "order_type.h"
 #include "core/pool_type.hpp"
+#include "rust/rust_pool.h"
 #include "core/bitmath_func.hpp"
 #include "cargo_type.h"
 #include "station_type.h"
@@ -19,7 +20,8 @@
 #include "timer/timer_game_tick.h"
 #include "saveload/saveload_type.h"
 
-using OrderListPool = Pool<OrderList, OrderListID, 128>;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using OrderListPool = RustOpaquePool<OrderList, OrderListID, 128>;
 extern OrderListPool _orderlist_pool;
 
 template <typename, typename>
@@ -370,7 +372,7 @@ void DeleteOrder(Vehicle *v, VehicleOrderID sel_ord);
  * Shared order list linking together the linked list of orders and the list
  *  of vehicles sharing this order list.
  */
-struct OrderList : OrderListPool::PoolItem<&_orderlist_pool> {
+struct OrderList : RustOpaquePoolItem<OrderList, OrderListID, &_orderlist_pool> {
 private:
 	friend void AfterLoadVehiclesPhase1(bool part_of_load); ///< For instantiating the shared vehicle chain
 	friend SaveLoadTable GetOrderListDescription(); ///< Saving and loading of order lists.
@@ -392,7 +394,7 @@ public:
 	 * Default constructor producing an invalid order list.
 	 * @param index index of the list within the order list pool
 	 */
-	OrderList(OrderListID index) : OrderListPool::PoolItem<&_orderlist_pool>(index) {}
+	OrderList(OrderListID index) : RustOpaquePoolItem<OrderList, OrderListID, &_orderlist_pool>(index) {}
 
 	/**
 	 * Create an order list with the order for the given vehicle.
@@ -400,19 +402,19 @@ public:
 	 * @param order Rvalue reference to the order.
 	 * @param v any vehicle using this orderlist
 	 */
-	OrderList(OrderListID index, Order &&order, Vehicle *v) : OrderListPool::PoolItem<&_orderlist_pool>(index)
+	OrderList(OrderListID index, Order &&order, Vehicle *v) : RustOpaquePoolItem<OrderList, OrderListID, &_orderlist_pool>(index)
 	{
 		this->orders.emplace_back(std::move(order));
 		this->Initialize(v);
 	}
 
-	OrderList(OrderListID index, std::vector<Order> &&orders, Vehicle *v) : OrderListPool::PoolItem<&_orderlist_pool>(index)
+	OrderList(OrderListID index, std::vector<Order> &&orders, Vehicle *v) : RustOpaquePoolItem<OrderList, OrderListID, &_orderlist_pool>(index)
 	{
 		this->orders = std::move(orders);
 		this->Initialize(v);
 	}
 
-	OrderList(OrderListID index, Vehicle *v) : OrderListPool::PoolItem<&_orderlist_pool>(index)
+	OrderList(OrderListID index, Vehicle *v) : RustOpaquePoolItem<OrderList, OrderListID, &_orderlist_pool>(index)
 	{
 		this->Initialize(v);
 	}

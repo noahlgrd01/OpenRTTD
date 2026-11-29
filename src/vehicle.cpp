@@ -116,7 +116,6 @@ static const uint GEN_HASHY_MASK = ((1 << GEN_HASHY_BITS) - 1) << GEN_HASHX_BITS
 
 /** The pool with all our precious vehicles. */
 VehiclePool _vehicle_pool("Vehicle");
-INSTANTIATE_POOL_METHODS(Vehicle)
 
 
 /**
@@ -380,7 +379,7 @@ void VehicleLengthChanged(const Vehicle *u)
  * @param index The index within the vehicle pool.
  * @param type Type of the new vehicle.
  */
-Vehicle::Vehicle(VehicleID index, VehicleType type) : VehiclePool::PoolItem<&_vehicle_pool>(index)
+Vehicle::Vehicle(VehicleID index, VehicleType type) : RustOpaquePoolItem<Vehicle, VehicleID, &_vehicle_pool>(index)
 {
 	this->type               = type;
 	this->coord.left         = INVALID_COORD;

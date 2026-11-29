@@ -11,11 +11,13 @@
 #define BASE_STATION_BASE_H
 
 #include "core/pool_type.hpp"
+#include "rust/rust_pool.h"
 #include "viewport_type.h"
 #include "station_map.h"
 #include "timer/timer_game_calendar.h"
 
-typedef Pool<BaseStation, StationID, 32> StationPool;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using StationPool = RustOpaquePool<BaseStation, StationID, 32>;
 extern StationPool _station_pool;
 
 template <typename T>
@@ -32,7 +34,7 @@ struct RoadStopTileData {
 };
 
 /** Base class for all station-ish types */
-struct BaseStation : StationPool::PoolItem<&_station_pool> {
+struct BaseStation : RustOpaquePoolItem<BaseStation, StationID, &_station_pool> {
 	TileIndex xy = INVALID_TILE; ///< Base tile of the station
 	TrackedViewportSign sign{}; ///< NOSAVE: Dimensions of sign
 	uint8_t delete_ctr = 0; ///< Delete counter. If greater than 0 then it is decremented until it reaches 0; the waypoint is then is deleted.
@@ -68,7 +70,7 @@ struct BaseStation : StationPool::PoolItem<&_station_pool> {
 	 * @param index The index of the station within the pool.
 	 * @param tile The location of the station sign
 	 */
-	BaseStation(StationID index, TileIndex tile) : StationPool::PoolItem<&_station_pool>(index), xy(tile) {}
+	BaseStation(StationID index, TileIndex tile) : RustOpaquePoolItem<BaseStation, StationID, &_station_pool>(index), xy(tile) {}
 
 	/** Ensure the destructor of the sub classes are called as well. */
 	virtual ~BaseStation();

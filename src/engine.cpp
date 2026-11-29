@@ -43,7 +43,6 @@
 #include "safeguards.h"
 
 EnginePool _engine_pool("Engine");
-INSTANTIATE_POOL_METHODS(Engine)
 
 EngineOverrideManager _engine_mngr;
 
@@ -93,7 +92,7 @@ uint8_t GetOriginalEngineOffset(VehicleType type)
 
 static_assert(lengthof(_orig_rail_vehicle_info) + lengthof(_orig_road_vehicle_info) + lengthof(_orig_ship_vehicle_info) + lengthof(_orig_aircraft_vehicle_info) == lengthof(_orig_engine_info));
 
-Engine::Engine(EngineID index, VehicleType type, uint16_t local_id) : EnginePool::PoolItem<&_engine_pool>(index)
+Engine::Engine(EngineID index, VehicleType type, uint16_t local_id) : RustOpaquePoolItem<Engine, EngineID, &_engine_pool>(index)
 {
 	this->type = type;
 

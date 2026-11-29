@@ -11,6 +11,7 @@
 #define NEWGRF_STORAGE_H
 
 #include "core/pool_type.hpp"
+#include "rust/rust_pool.h"
 #include "newgrf.h"
 #include "tile_type.h"
 
@@ -190,14 +191,15 @@ typedef PersistentStorageArray<int32_t, 16> OldPersistentStorage;
 using PersistentStorageID = PoolID<uint32_t, struct PersistentStorageIDTag, 0xFF000, 0xFFFFF>;
 
 struct PersistentStorage;
-using PersistentStoragePool = Pool<PersistentStorage, PersistentStorageID, 1>;
+/* Indices and memory of the pool are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
+using PersistentStoragePool = RustOpaquePool<PersistentStorage, PersistentStorageID, 1>;
 
 extern PersistentStoragePool _persistent_storage_pool;
 
 /**
  * Class for pooled persistent storage of data.
  */
-struct PersistentStorage : PersistentStorageArray<int32_t, 256>, PersistentStoragePool::PoolItem<&_persistent_storage_pool> {
+struct PersistentStorage : PersistentStorageArray<int32_t, 256>, RustOpaquePoolItem<PersistentStorage, PersistentStorageID, &_persistent_storage_pool> {
 	/**
 	 * Create the pooled storage.
 	 * @param index The unique identifier of the pool item.
@@ -205,7 +207,7 @@ struct PersistentStorage : PersistentStorageArray<int32_t, 256>, PersistentStora
 	 * @param feature The feature associated with this storage.
 	 * @param tile The tile associated with this storage.
 	 */
-	PersistentStorage(PersistentStorageID index, GrfID grfid, GrfSpecFeature feature, TileIndex tile) : PersistentStoragePool::PoolItem<&_persistent_storage_pool>(index)
+	PersistentStorage(PersistentStorageID index, GrfID grfid, GrfSpecFeature feature, TileIndex tile) : RustOpaquePoolItem<PersistentStorage, PersistentStorageID, &_persistent_storage_pool>(index)
 	{
 		this->grfid = grfid;
 		this->feature = feature;

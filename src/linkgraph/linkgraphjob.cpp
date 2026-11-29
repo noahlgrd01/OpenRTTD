@@ -19,7 +19,6 @@
 
 /* Initialize the link-graph-job-pool */
 LinkGraphJobPool _link_graph_job_pool("LinkGraphJob");
-INSTANTIATE_POOL_METHODS(LinkGraphJob)
 
 /**
  * Static instance of an invalid path.
@@ -36,7 +35,7 @@ INSTANTIATE_POOL_METHODS(LinkGraphJob)
  * @param orig Original LinkGraph to be copied.
  */
 LinkGraphJob::LinkGraphJob(LinkGraphJobID index, const LinkGraph &orig) :
-		LinkGraphJobPool::PoolItem<&_link_graph_job_pool>(index),
+		RustOpaquePoolItem<LinkGraphJob, LinkGraphJobID, &_link_graph_job_pool>(index),
 		/* Copying the link graph here also copies its index member.
 		 * This is on purpose. */
 		link_graph(orig),
