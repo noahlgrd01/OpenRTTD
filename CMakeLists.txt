@@ -103,6 +103,10 @@ endif()
 
 include(AddCustomXXXTimestamp)
 
+# The Rust crate (library and tools such as settingsgen) is needed by the tools and by the game.
+find_package(Threads REQUIRED)
+include(Rust)
+
 if(OPTION_TOOLS_ONLY)
     if(HOST_BINARY_DIR)
         unset(HOST_BINARY_DIR CACHE)
@@ -275,7 +279,6 @@ add_subdirectory(${CMAKE_SOURCE_DIR}/media)
 add_dependencies(openttd
     find_version)
 
-include(Rust)
 add_dependencies(openttd_lib openrttd_rust_build)
 
 target_link_libraries(openttd_lib

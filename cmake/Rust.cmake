@@ -14,7 +14,11 @@ else()
     set(RUST_PROFILE_DIR "release")
 endif()
 
-set(RUST_STATIC_LIB "${RUST_TARGET_DIR}/${RUST_PROFILE_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}openrttd${CMAKE_STATIC_LIBRARY_SUFFIX}")
+set(RUST_BIN_DIR "${RUST_TARGET_DIR}/${RUST_PROFILE_DIR}")
+set(RUST_STATIC_LIB "${RUST_BIN_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}openrttd${CMAKE_STATIC_LIBRARY_SUFFIX}")
+
+# Build tools implemented in Rust (binaries of the openrttd crate).
+set(SETTINGSGEN_EXECUTABLE "${RUST_BIN_DIR}/settingsgen${CMAKE_EXECUTABLE_SUFFIX}")
 
 file(GLOB_RECURSE RUST_SOURCES CONFIGURE_DEPENDS
     "${RUST_SOURCE_DIR}/*.rs"
@@ -23,6 +27,7 @@ file(GLOB_RECURSE RUST_SOURCES CONFIGURE_DEPENDS
 
 add_custom_command(
     OUTPUT "${RUST_STATIC_LIB}"
+    BYPRODUCTS "${SETTINGSGEN_EXECUTABLE}"
     COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${RUST_TARGET_DIR}"
             "${CARGO_EXECUTABLE}" build ${RUST_PROFILE_ARG} --manifest-path "${RUST_SOURCE_DIR}/Cargo.toml" -p openrttd
     DEPENDS ${RUST_SOURCES}
@@ -36,11 +41,8 @@ add_library(openrttd_rust STATIC IMPORTED GLOBAL)
 set_target_properties(openrttd_rust PROPERTIES IMPORTED_LOCATION "${RUST_STATIC_LIB}")
 add_dependencies(openrttd_rust openrttd_rust_build)
 # System libraries used by Rust crates (liblzma-sys links the system liblzma through pkg-config).
-if(TARGET LibLZMA::LibLZMA)
-    set(RUST_LZMA_LIB LibLZMA::LibLZMA)
-else()
-    set(RUST_LZMA_LIB lzma)
-endif()
+# LibLZMA is searched later in the configuration, hence the generator expression.
+set(RUST_LZMA_LIB "$<IF:$<TARGET_EXISTS:LibLZMA::LibLZMA>,LibLZMA::LibLZMA,lzma>")
 
 if(UNIX)
     set_property(TARGET openrttd_rust PROPERTY INTERFACE_LINK_LIBRARIES ${RUST_LZMA_LIB} Threads::Threads ${CMAKE_DL_LIBS} m)
