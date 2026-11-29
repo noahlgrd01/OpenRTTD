@@ -106,80 +106,22 @@ int GroundVehicle<T, Type>::GetAcceleration() const
 {
 	/* Templated class used for function calls for performance reasons. */
 	const T *v = T::From(this);
-	/* Speed is used squared later on, so U16 * U16, and then multiplied by other values. */
-	int64_t speed = v->GetCurrentSpeed(); // [km/h-ish]
 
-	/* Weight is stored in tonnes. */
-	int64_t mass = this->gcache.cached_weight;
-
-	/* Power is stored in HP, we need it in watts.
-	 * Each vehicle can have U16 power, 128 vehicles, HP -> watt
-	 * and km/h to m/s conversion below result in a maximum of
-	 * about 1.1E11, way more than 4.3E9 of int32. */
-	int64_t power = this->gcache.cached_power * 746ll;
-
-	/* This is constructed from:
-	 *  - axle resistance:  U16 power * 10 for 128 vehicles.
-	 *     * 8.3E7
-	 *  - rolling friction: U16 power * 144 for 128 vehicles.
-	 *     * 1.2E9
-	 *  - slope resistance: U16 weight * 100 * 10 (steepness) for 128 vehicles.
-	 *     * 8.4E9
-	 *  - air drag: 28 * (U8 drag + 3 * U8 drag * 128 vehicles / 20) * U16 speed * U16 speed
-	 *     * 6.2E14 before dividing by 1000
-	 * Sum is 6.3E11, more than 4.3E9 of int32_t, so int64_t is needed.
-	 */
-	int64_t resistance = 0;
-
-	bool maglev = v->GetAccelerationType() == VehicleAccelerationModel::Maglev;
-
-	const int area = v->GetAirDragArea();
-	if (!maglev) {
-		/* Static resistance plus rolling friction. */
-		resistance = this->gcache.cached_axle_resistance;
-		resistance += mass * v->GetRollingFriction();
-	}
-	/* Air drag; the air drag coefficient is in an arbitrary NewGRF-unit,
-	 * so we need some magic conversion factor. */
-	resistance += static_cast<int64_t>(area) * this->gcache.cached_air_drag * speed * speed / 1000;
-
-	resistance += this->GetSlopeResistance();
-
-	/* This value allows to know if the vehicle is accelerating or braking. */
-	AccelStatus mode = v->GetAccelerationStatus();
-
-	const int max_te = this->gcache.cached_max_te; // [N]
-	/* Constructed from power, with need to multiply by 18 and assuming
-	 * low speed, it needs to be a 64 bit integer too. */
-	int64_t force;
-	if (speed > 0) {
-		if (!maglev) {
-			/* Conversion factor from km/h to m/s is 5/18 to get [N] in the end. */
-			force = power * 18 / (speed * 5);
-			if (mode == AS_ACCEL && force > max_te) force = max_te;
-		} else {
-			force = power / 25;
-		}
-	} else {
-		/* "Kickoff" acceleration. */
-		force = (mode == AS_ACCEL && !maglev) ? std::min<int>(max_te, power) : power;
-		force = std::max(force, (mass * 8) + resistance);
-	}
-
-	if (mode == AS_ACCEL) {
-		/* Easy way out when there is no acceleration. */
-		if (force == resistance) return 0;
-
-		/* When we accelerate, make sure we always keep doing that, even when
-		 * the excess force is more than the mass. Otherwise a vehicle going
-		 * down hill will never slow down enough, and a vehicle that came up
-		 * a hill will never speed up enough to (eventually) get back to the
-		 * same (maximum) speed. */
-		int accel = ClampTo<int32_t>((force - resistance) / (mass * 4));
-		return force < resistance ? std::min(-1, accel) : std::max(1, accel);
-	} else {
-		return ClampTo<int32_t>(std::min<int64_t>(-force - resistance, -10000) / mass);
-	}
+	/* The physics are implemented in Rust: rust/openrttd/src/vehicle/physics.rs. */
+	RttdAccelerationInput input{
+		v->GetCurrentSpeed(),
+		this->gcache.cached_weight,
+		this->gcache.cached_power,
+		this->gcache.cached_axle_resistance,
+		v->GetRollingFriction(),
+		v->GetAirDragArea(),
+		this->gcache.cached_air_drag,
+		this->GetSlopeResistance(),
+		static_cast<int32_t>(this->gcache.cached_max_te),
+		v->GetAccelerationType() == VehicleAccelerationModel::Maglev,
+		v->GetAccelerationStatus() == AS_ACCEL,
+	};
+	return rttd_ground_acceleration(&input);
 }
 
 /**

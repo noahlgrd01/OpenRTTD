@@ -23,3 +23,4 @@ pub mod saveload;
 pub mod strgen;
 pub mod string;
 pub mod townname;
+pub mod vehicle;

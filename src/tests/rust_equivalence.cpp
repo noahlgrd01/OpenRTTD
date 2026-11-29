@@ -20,6 +20,8 @@
 #include "../map_func.h"
 #include "../rust/rttd_ffi.h"
 #include "../economy_type.h"
+#include "../rust/rttd_vehicle.h"
+#include "../core/math_func.hpp"
 #include "../core/pool_type.hpp"
 #include "../core/pool_func.hpp"
 
@@ -244,5 +246,68 @@ TEST_CASE("Rust delivery income matches C++")
 				}
 			}
 		}
+	}
+}
+
+namespace reference {
+
+/** GroundVehicle::GetAcceleration before it moved to Rust, on explicit inputs. */
+static int GroundAcceleration(const RttdAccelerationInput &in)
+{
+	int64_t speed = in.speed;
+	int64_t mass = in.mass;
+	int64_t power = in.power * 746ll;
+	int64_t resistance = 0;
+	bool maglev = in.maglev;
+	const int area = static_cast<int>(in.air_drag_area);
+	if (!maglev) {
+		resistance = in.axle_resistance;
+		resistance += mass * in.rolling_friction;
+	}
+	resistance += static_cast<int64_t>(area) * in.air_drag * speed * speed / 1000;
+	resistance += in.slope_resistance;
+	bool accel_mode = in.accelerating;
+	const int max_te = in.max_te;
+	int64_t force;
+	if (speed > 0) {
+		if (!maglev) {
+			force = power * 18 / (speed * 5);
+			if (accel_mode && force > max_te) force = max_te;
+		} else {
+			force = power / 25;
+		}
+	} else {
+		force = (accel_mode && !maglev) ? std::min<int>(max_te, power) : power;
+		force = std::max(force, (mass * 8) + resistance);
+	}
+	if (accel_mode) {
+		if (force == resistance) return 0;
+		int accel = ClampTo<int32_t>((force - resistance) / (mass * 4));
+		return force < resistance ? std::min(-1, accel) : std::max(1, accel);
+	} else {
+		return ClampTo<int32_t>(std::min<int64_t>(-force - resistance, -10000) / mass);
+	}
+}
+
+} // namespace reference
+
+TEST_CASE("Rust ground vehicle acceleration matches C++")
+{
+	Randomizer r;
+	r.SetSeed(777);
+	for (int i = 0; i < 200000; i++) {
+		RttdAccelerationInput in{};
+		in.speed = r.Next(4) == 0 ? 0 : r.Next(700);
+		in.mass = 1 + r.Next(5000);
+		in.power = r.Next(20000);
+		in.axle_resistance = r.Next(100000);
+		in.rolling_friction = r.Next(200);
+		in.air_drag_area = r.Next(200);
+		in.air_drag = r.Next(256);
+		in.slope_resistance = static_cast<int64_t>(r.Next(400000)) - 200000;
+		in.max_te = static_cast<int32_t>(r.Next(800000));
+		in.maglev = r.Next(5) == 0;
+		in.accelerating = r.Next(3) != 0;
+		REQUIRE(rttd_ground_acceleration(&in) == reference::GroundAcceleration(in));
 	}
 }

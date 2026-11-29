@@ -9,6 +9,7 @@
 
 #include "stdafx.h"
 #include "aircraft.h"
+#include "rust/rttd_vehicle.h"
 #include "landscape.h"
 #include "news_func.h"
 #include "newgrf_engine.h"
@@ -644,60 +645,20 @@ static constexpr uint16_t SPEED_LIMIT_NONE = UINT16_MAX; ///< No environmental s
  */
 static int UpdateAircraftSpeed(Aircraft *v, uint speed_limit = SPEED_LIMIT_NONE, bool hard_limit = true)
 {
-	/**
-	 * 'acceleration' has the unit 3/8 mph/tick. This function is called twice per tick.
-	 * So the speed amount we need to accelerate is:
-	 *     acceleration * 3 / 16 mph = acceleration * 3 / 16 * 16 / 10 km-ish/h
-	 *                               = acceleration * 3 / 10 * 256 * (km-ish/h / 256)
-	 *                               ~ acceleration * 77 (km-ish/h / 256)
-	 */
-	uint spd = v->acceleration * 77;
-	uint8_t t;
-
-	/* Adjust speed limits by plane speed factor to prevent taxiing
-	 * and take-off speeds being too low. */
-	speed_limit *= _settings_game.vehicle.plane_speed;
-
-	/* adjust speed for broken vehicles */
-	if (v->vehstatus.Test(VehState::AircraftBroken)) {
-		if (SPEED_LIMIT_BROKEN < speed_limit) hard_limit = false;
-		speed_limit = std::min<uint>(speed_limit, SPEED_LIMIT_BROKEN);
-	}
-
-	if (v->vcache.cached_max_speed < speed_limit) {
-		if (v->cur_speed < speed_limit) hard_limit = false;
-		speed_limit = v->vcache.cached_max_speed;
-	}
-
-	v->subspeed = (t = v->subspeed) + (uint8_t)spd;
-
-	/* Aircraft's current speed is used twice so that very fast planes are
-	 * forced to slow down rapidly in the short distance needed. The magic
-	 * value 16384 was determined to give similar results to the old speed/48
-	 * method at slower speeds. This also results in less reduction at slow
-	 * speeds to that aircraft do not get to taxi speed straight after
-	 * touchdown. */
-	if (!hard_limit && v->cur_speed > speed_limit) {
-		speed_limit = v->cur_speed - std::max(1, ((v->cur_speed * v->cur_speed) / 16384) / _settings_game.vehicle.plane_speed);
-	}
-
-	spd = std::min(v->cur_speed + (spd >> 8) + (v->subspeed < t), speed_limit);
+	/* Implemented in Rust: rust/openrttd/src/vehicle/physics.rs. */
+	RttdSpeedState state{v->cur_speed, v->subspeed, v->progress};
+	RttdAircraftSpeedInput input{v->acceleration, speed_limit, hard_limit, v->vehstatus.Test(VehState::AircraftBroken),
+		IsDiagonalDirection(v->GetMovingDirection()), _settings_game.vehicle.plane_speed, v->vcache.cached_max_speed};
+	int steps = rttd_aircraft_update_speed(&state, &input);
 
 	/* updates statusbar only if speed have changed to save CPU time */
-	if (spd != v->cur_speed) {
-		v->cur_speed = spd;
+	if (state.cur_speed != v->cur_speed) {
+		v->cur_speed = state.cur_speed;
 		SetWindowWidgetDirty(WindowClass::VehicleView, v->index, WID_VV_START_STOP);
 	}
-
-	/* Adjust distance moved by plane speed setting */
-	if (_settings_game.vehicle.plane_speed > 1) spd /= _settings_game.vehicle.plane_speed;
-
-	/* Convert direction-independent speed into direction-dependent speed. (old movement method) */
-	spd = v->GetOldAdvanceSpeed(spd);
-
-	spd += v->progress;
-	v->progress = (uint8_t)spd;
-	return spd >> 8;
+	v->subspeed = state.subspeed;
+	v->progress = state.progress;
+	return steps;
 }
 
 /**
