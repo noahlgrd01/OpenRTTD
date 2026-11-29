@@ -107,7 +107,7 @@ impl MapState {
             0 => (b.m3 >> 5) & 7,
             1 => (b.m4 >> 2) & 7,
             2 => (b.m4 >> 5) & 7,
-            3 => (self.extended_tiles()[t as usize].m6 >> 2) & 7,
+            3 => (self.ext(t).m6 >> 2) & 7,
             _ => unreachable!("invalid direction"),
         }
     }
@@ -174,6 +174,10 @@ pub struct ClearLoopEnv {
     pub snow_line: extern "C" fn() -> u8,
     /// `MarkTileDirtyByTile`.
     pub mark_dirty: extern "C" fn(TileIndex),
+    /// The NewGRF ambient sound callback is enabled; `ambient_sound` is only called then.
+    pub ambient_sound_callback: bool,
+    /// `AmbientSoundEffectCallback` (uses the game random generator).
+    pub ambient_sound: extern "C" fn(TileIndex),
 }
 
 /// `UpdateFences`: put fences on the sides of a field that do not border another field.
@@ -250,8 +254,12 @@ fn tile_loop_desert(m: &mut MapState, env: &ClearLoopEnv, t: TileIndex) {
     (env.mark_dirty)(t);
 }
 
-/// `TileLoop_Clear` (without the ambient sound, which stays in C++).
+/// `TileLoop_Clear`.
 pub fn tile_loop_clear(m: &mut MapState, env: &ClearLoopEnv, t: TileIndex) {
+    if env.ambient_sound_callback {
+        (env.ambient_sound)(t);
+    }
+
     match env.landscape {
         landscape::TROPIC => tile_loop_desert(m, env, t),
         landscape::ARCTIC => tile_loop_alps(m, env, t),
@@ -330,7 +338,7 @@ mod tests {
     }
 
     fn env(landscape: u8, random: &mut Randomizer) -> ClearLoopEnv {
-        ClearLoopEnv { landscape, editor: false, random, snow_line, mark_dirty }
+        ClearLoopEnv { landscape, editor: false, random, snow_line, mark_dirty, ambient_sound_callback: false, ambient_sound: mark_dirty }
     }
 
     fn new_map() -> MapState {

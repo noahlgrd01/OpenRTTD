@@ -173,6 +173,9 @@ pub struct TreeLoopEnv {
     pub extra_tree_placement: u8,
     /// Ambient sounds are enabled (client setting; only decides whether the sound callback is called).
     pub ambient_sounds: bool,
+    /// The NewGRF ambient sound callback is enabled (\`HasGrfMiscBit(GrfMiscBit::AmbientSoundCallback)\`);
+    /// \`ambient_sound\` is only called then. It uses the game random generator.
+    pub ambient_sound_callback: bool,
     /// `TimerGameTick::counter`.
     pub tick_counter: u64,
     /// The game random generator (`_random`).
@@ -305,7 +308,9 @@ pub fn tile_loop_trees(m: &mut MapState, env: &TreeLoopEnv, mut t: TileIndex) {
         }
     }
 
-    (env.ambient_sound)(t);
+    if env.ambient_sound_callback {
+        (env.ambient_sound)(t);
+    }
 
     // The tick counter grows by 256 between two calls; a simple hash spreads the updates over the map.
     let cycle = (11u32.wrapping_mul(m.tile_x(t))).wrapping_add(9u32.wrapping_mul(m.tile_y(t))).wrapping_add((env.tick_counter >> 8) as u32);

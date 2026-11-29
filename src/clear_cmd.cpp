@@ -203,23 +203,35 @@ struct RttdClearLoopEnv {
 	Randomizer *random; ///< The game random generator.
 	uint8_t (*snow_line)(); ///< GetSnowLine().
 	void (*mark_dirty)(uint32_t tile); ///< MarkTileDirtyByTile().
+	bool ambient_sound_callback; ///< The NewGRF ambient sound callback is enabled.
+	void (*ambient_sound)(uint32_t tile); ///< AmbientSoundEffectCallback().
 };
 
 extern "C" void rttd_tile_loop_clear(uint32_t tile, const RttdClearLoopEnv *env);
 
-/** @copydoc TileLoopProc */
-static void TileLoop_Clear(TileIndex tile)
+/**
+ * Get the environment of the Rust clear tile loop, up to date with the game state.
+ * @return The environment.
+ */
+const RttdClearLoopEnv *GetClearLoopEnv()
 {
-	AmbientSoundEffect(tile);
-
-	RttdClearLoopEnv env{
+	static RttdClearLoopEnv env{};
+	env = {
 		to_underlying(_settings_game.game_creation.landscape),
 		_game_mode == GameMode::Editor,
 		&_random,
 		[]() -> uint8_t { return GetSnowLine(); },
 		[](uint32_t t) { MarkTileDirtyByTile(TileIndex{t}); },
+		HasGrfMiscBit(GrfMiscBit::AmbientSoundCallback),
+		[](uint32_t t) { AmbientSoundEffectCallback(TileIndex{t}); },
 	};
-	rttd_tile_loop_clear(tile.base(), &env);
+	return &env;
+}
+
+/** @copydoc TileLoopProc */
+static void TileLoop_Clear(TileIndex tile)
+{
+	rttd_tile_loop_clear(tile.base(), GetClearLoopEnv());
 }
 
 /**

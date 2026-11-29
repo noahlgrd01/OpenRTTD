@@ -14,3 +14,6 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 debug = 1
+# The game calls small Rust functions in hot loops: optimise the crate as a whole.
+codegen-units = 1
+lto = "fat"

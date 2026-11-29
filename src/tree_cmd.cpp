@@ -762,6 +762,7 @@ struct RttdTreeLoopEnv {
 	uint8_t landscape; ///< LandscapeType of the game.
 	uint8_t extra_tree_placement; ///< ExtraTreePlacement setting.
 	bool ambient_sounds; ///< Ambient sounds are enabled.
+	bool ambient_sound_callback; ///< The NewGRF ambient sound callback is enabled.
 	uint64_t tick_counter; ///< TimerGameTick::counter.
 	Randomizer *random; ///< The game random generator.
 	uint8_t (*snow_line)(); ///< GetSnowLine().
@@ -775,19 +776,24 @@ struct RttdTreeLoopEnv {
 
 extern "C" void rttd_tile_loop_trees(uint32_t tile, const RttdTreeLoopEnv *env);
 
-/** @copydoc TileLoopProc */
-static void TileLoop_Trees(TileIndex tile)
+/**
+ * Get the environment of the Rust tree tile loop, up to date with the game state.
+ * @return The environment.
+ */
+const RttdTreeLoopEnv *GetTreeLoopEnv()
 {
-	RttdTreeLoopEnv env{
+	static RttdTreeLoopEnv env{};
+	env = {
 		to_underlying(_settings_game.game_creation.landscape),
 		_settings_game.construction.extra_tree_placement,
 		_settings_client.sound.ambient,
+		HasGrfMiscBit(GrfMiscBit::AmbientSoundCallback),
 		TimerGameTick::counter,
 		&_random,
 		[]() -> uint8_t { return GetSnowLine(); },
 		[](uint32_t t) { MarkTileDirtyByTile(TileIndex{t}); },
 		[](uint32_t t) { TileLoop_Water(TileIndex{t}); },
-		[](uint32_t t) { AmbientSoundEffect(TileIndex{t}); },
+		[](uint32_t t) { AmbientSoundEffectCallback(TileIndex{t}); },
 		[](uint8_t kind, uint8_t variant, uint32_t t) {
 			static const SoundFx forest_sounds[] = {
 				SND_42_RAINFOREST_1,
@@ -800,7 +806,13 @@ static void TileLoop_Trees(TileIndex tile)
 		[](uint32_t t) { ClearNeighbourNonFloodingStates(TileIndex{t}); },
 		[](uint32_t t) { MakeShore(TileIndex{t}); },
 	};
-	rttd_tile_loop_trees(tile.base(), &env);
+	return &env;
+}
+
+/** @copydoc TileLoopProc */
+static void TileLoop_Trees(TileIndex tile)
+{
+	rttd_tile_loop_trees(tile.base(), GetTreeLoopEnv());
 }
 
 /**

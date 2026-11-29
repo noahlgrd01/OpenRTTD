@@ -84,23 +84,37 @@ pub const TILE_HEIGHT: i32 = 8;
 pub const DIAGDIR_OFFSETS: [(i32, i32); 4] = [(-1, 0), (0, 1), (1, 0), (0, -1)];
 
 impl MapState {
-    /// Mutable base data of a tile.
+    /// Mutable base data of a tile (hot path of the tile loops: no slice construction).
+    #[inline]
     pub(crate) fn base_mut(&mut self, t: TileIndex) -> &mut TileBase {
-        assert!(t < self.size);
-        // SAFETY: `t` is on the map, whose array has `size` elements.
+        debug_assert!(t < self.size);
+        // SAFETY: tiles are only addressed with indices on the map, whose array has \`size\` elements; the C++
+        // code relies on the same invariant.
         unsafe { &mut *self.base_tiles.add(t as usize) }
     }
 
     /// Mutable extended data of a tile.
+    #[inline]
     pub(crate) fn ext_mut(&mut self, t: TileIndex) -> &mut TileExtended {
-        assert!(t < self.size);
+        debug_assert!(t < self.size);
         // SAFETY: as above.
         unsafe { &mut *self.extended_tiles.add(t as usize) }
     }
 
+    /// Base data of a tile.
     #[inline]
     pub fn base(&self, t: TileIndex) -> &TileBase {
-        &self.base_tiles()[t as usize]
+        debug_assert!(t < self.size);
+        // SAFETY: as above.
+        unsafe { &*self.base_tiles.add(t as usize) }
+    }
+
+    /// Extended data of a tile.
+    #[inline]
+    pub fn ext(&self, t: TileIndex) -> &TileExtended {
+        debug_assert!(t < self.size);
+        // SAFETY: as above.
+        unsafe { &*self.extended_tiles.add(t as usize) }
     }
 
     /// Tile type bits (`GetTileType`).
