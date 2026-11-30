@@ -12,5 +12,6 @@
 pub mod aircraft;
 pub mod airport;
 pub mod fta;
+pub mod motion;
 pub mod physics;
 pub mod road;

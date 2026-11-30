@@ -11,6 +11,7 @@
 #define VEHICLE_BASE_H
 
 #include "rust/rust_pool.h"
+#include "rust/rttd_motion.h"
 #include "sprite.h"
 #include "track_type.h"
 #include "command_type.h"
@@ -197,7 +198,7 @@ struct ClosestDepot {
 };
 
 /** %Vehicle data structure. */
-struct Vehicle : RustOpaquePoolItem<Vehicle, VehicleID, &_vehicle_pool>, BaseVehicle, BaseConsist {
+struct Vehicle : RustOpaquePoolItem<Vehicle, VehicleID, &_vehicle_pool>, BaseVehicle, BaseConsist, RttdVehicleMotion {
 private:
 	typedef std::list<RefitDesc> RefitList;
 
@@ -218,7 +219,6 @@ public:
 	friend class SlVehicleDisaster;
 	friend void Ptrs_VEHS();
 
-	TileIndex tile = INVALID_TILE; ///< Current tile index
 
 	/**
 	 * Heading for this tile.
@@ -258,10 +258,6 @@ public:
 	uint8_t breakdowns_since_last_service = 0; ///< Counter for the amount of breakdowns.
 	uint8_t breakdown_chance = 0; ///< Current chance of breakdowns.
 
-	int32_t x_pos = 0; ///< x coordinate.
-	int32_t y_pos = 0; ///< y coordinate.
-	int32_t z_pos = 0; ///< z coordinate.
-	Direction direction = Direction::Invalid; ///< facing
 
 	Owner owner = INVALID_OWNER; ///< Which company owns the vehicle?
 	/**
@@ -276,11 +272,8 @@ public:
 	TextEffectID fill_percent_te_id = INVALID_TE_ID; ///< a text-effect id to a loading indicator object
 	UnitID unitnumber{}; ///< unit number, for display purposes only
 
-	uint16_t cur_speed = 0; ///< current speed
-	uint8_t subspeed = 0; ///< fractional speed
 	uint8_t acceleration = 0; ///< used by train & aircraft
 	uint32_t motion_counter = 0; ///< counter to occasionally play a vehicle sound.
-	uint8_t progress = 0; ///< The percentage (if divided by 256) this vehicle already crossed the tile unit.
 
 	VehicleRandomTriggers waiting_random_triggers; ///< Triggers to be yet matched before rerandomizing the random bits.
 	uint16_t random_bits = 0; ///< Bits used for randomized variational spritegroups.

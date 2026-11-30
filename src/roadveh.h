@@ -102,15 +102,8 @@ using RoadVehPathCache = std::vector<RoadVehPathElement>;
 /**
  * Buses, trucks and trams belong to this class.
  */
-struct RoadVehicle final : public GroundVehicle<RoadVehicle, VehicleType::Road> {
+struct RoadVehicle final : public GroundVehicle<RoadVehicle, VehicleType::Road>, RttdRoadVehicleMotion {
 	RoadVehPathCache path{};  ///< Cached path.
-	uint8_t state = 0; ///< @see RoadVehicleStates
-	uint8_t frame = 0;
-	uint16_t blocked_ctr = 0;
-	uint8_t overtaking = 0; ///< Set to #RVSB_DRIVE_SIDE when overtaking, otherwise 0.
-	uint8_t overtaking_ctr = 0; ///< The length of the current overtake attempt.
-	uint16_t crashed_ctr = 0; ///< Animation counter when the vehicle has crashed. @see RoadVehIsCrashed
-	uint8_t reverse_ctr = 0;
 
 	RoadType roadtype = INVALID_ROADTYPE; ///< NOSAVE: Roadtype of this vehicle.
 	VehicleID disaster_vehicle = VehicleID::Invalid(); ///< NOSAVE: Disaster vehicle targetting this vehicle.
