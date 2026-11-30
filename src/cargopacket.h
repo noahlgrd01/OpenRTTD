@@ -294,6 +294,9 @@ private:
 public:
 	static uint16_t StageFlow(void *ctx, CargoPacket *cp, uint8_t mode, bool *restricted);
 
+	/** @return The Rust list, for the Rust code moving cargo (station loading). */
+	inline struct RttdVehicleCargoList *Raw() { return this->list; }
+
 	VehicleCargoList();
 	~VehicleCargoList();
 	VehicleCargoList(const VehicleCargoList &) = delete;
@@ -446,6 +449,9 @@ private:
 
 public:
 	StationCargoSaveMap sl_packets{}; ///< NOSAVE: packets being loaded, as references (indices) until the pointers are fixed.
+
+	/** @return The Rust list, for the Rust code moving cargo (station loading). */
+	inline struct RttdStationCargoList *Raw() { return this->list; }
 
 	StationCargoList();
 	~StationCargoList();

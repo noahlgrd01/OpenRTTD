@@ -9,6 +9,7 @@
 
 #include "stdafx.h"
 #include "rust/rttd_ffi.h"
+#include "rust/rttd_vehicle.h"
 #include <ranges>
 #include "company_base.h"
 #include "company_func.h"
@@ -1254,11 +1255,10 @@ void PrepareUnload(Vehicle *front_v)
 static uint GetLoadAmount(Vehicle *v)
 {
 	const Engine *e = v->GetEngine();
-	uint load_amount = e->info.load_amount;
+	uint callback = 0;
 
 	/* The default loadamount for mail is 1/4 of the load amount for passengers */
 	bool air_mail = v->type == VehicleType::Aircraft && !Aircraft::From(v)->IsNormalAircraft();
-	if (air_mail) load_amount = CeilDiv(load_amount, 4);
 
 	if (_settings_game.order.gradual_loading) {
 		uint16_t cb_load_amount = CALLBACK_FAILED;
@@ -1274,16 +1274,15 @@ static uint GetLoadAmount(Vehicle *v)
 			if (cb_load_amount >= 0x100) {
 				ErrorUnknownCallbackResult(e->GetGRFID(), CBID_VEHICLE_LOAD_AMOUNT, cb_load_amount);
 			} else if (cb_load_amount != 0) {
-				load_amount = cb_load_amount;
+				callback = cb_load_amount;
 			}
 		}
 	}
 
-	/* Scale load amount the same as capacity */
-	if (e->info.misc_flags.Test(EngineMiscFlag::NoDefaultCargoMultiplier) && !air_mail) load_amount = CeilDiv(load_amount * CargoSpec::Get(v->cargo_type)->multiplier, 0x100);
-
-	/* Zero load amount breaks a lot of things. */
-	return std::max(1u, load_amount);
+	/* Scale load amount the same as capacity; a zero load amount breaks a lot of things. */
+	bool no_default_multiplier = e->info.misc_flags.Test(EngineMiscFlag::NoDefaultCargoMultiplier);
+	return rttd_loading_load_amount(e->info.load_amount, air_mail, callback, no_default_multiplier,
+			no_default_multiplier && !air_mail ? CargoSpec::Get(v->cargo_type)->multiplier : 0);
 }
 
 /**
@@ -1548,18 +1547,24 @@ static void ReserveConsist(Station *st, Vehicle *u, CargoArray *consist_capleft,
  * @param st The station the vehicle is loading at.
  * @param ticks The time it would normally wait, based on cargo loaded and unloaded.
  */
-static void UpdateLoadUnloadTicks(Vehicle *front, const Station *st, int ticks)
+static RttdLoadUnloadFinishInput LoadUnloadFinishInput(const Vehicle *front, const Station *st)
 {
-	if (front->type == VehicleType::Train && _settings_game.order.station_length_loading_penalty) {
+	RttdLoadUnloadFinishInput i{};
+	i.current_order_time = front->current_order_time;
+	i.lateness_counter = front->lateness_counter;
+	i.timetabled_wait = front->current_order.GetTimetabledWait();
+	i.vehicle_type = to_underlying(front->type);
+	i.gradual = _settings_game.order.gradual_loading;
+	i.full_load = front->current_order.IsFullLoadOrder();
+	i.full_load_any = front->current_order.GetLoadType() == OrderLoadType::FullLoadAny;
+	i.aircraft_passengers_not_full = front->type == VehicleType::Aircraft && IsCargoInClass(front->cargo_type, CargoClass::Passengers) && front->cargo_cap > front->cargo.StoredCount();
+	i.length_penalty = front->type == VehicleType::Train && _settings_game.order.station_length_loading_penalty;
+	if (i.length_penalty) {
 		/* Each platform tile is worth 2 rail vehicles. */
-		int overhang = front->GetGroundVehicleCache()->cached_total_length - st->GetPlatformLength(front->GetMovingFront()->tile) * TILE_SIZE;
-		if (overhang > 0) {
-			ticks <<= 1;
-			ticks += (overhang * ticks) / 8;
-		}
+		i.cached_total_length = front->GetGroundVehicleCache()->cached_total_length;
+		i.platform_length = st->GetPlatformLength(front->GetMovingFront()->tile);
 	}
-	/* Always wait at least 1, otherwise we'll wait 'infinitively' long. */
-	front->load_unload_ticks = std::max(1, ticks);
+	return i;
 }
 
 /**
@@ -1596,17 +1601,8 @@ static void LoadUnloadVehicle(Vehicle *front)
 		return;
 	}
 
-	int new_load_unload_ticks = 0;
-	bool dirty_vehicle = false;
-	bool dirty_station = false;
-
-	bool completely_emptied = true;
-	bool anything_unloaded  = false;
-	bool anything_loaded    = false;
-	CargoTypes full_load_amount{};
-	CargoTypes cargo_not_full{};
-	CargoTypes cargo_full{};
-	CargoTypes reservation_left{};
+	RttdLoadUnloadState state{};
+	bool gradual = _settings_game.order.gradual_loading;
 
 	front->cur_speed = 0;
 
@@ -1621,65 +1617,23 @@ static void LoadUnloadVehicle(Vehicle *front)
 		GoodsEntry *ge = &st->goods[v->cargo_type];
 
 		if (v->vehicle_flags.Test(VehicleFlag::CargoUnloading) && front->current_order.GetUnloadType() != OrderUnloadType::NoUnload) {
-			uint cargo_count = v->cargo.UnloadCount();
-			uint amount_unloaded = _settings_game.order.gradual_loading ? std::min(cargo_count, GetLoadAmount(v)) : cargo_count;
-			bool remaining = false; // Are there cargo entities in this vehicle that can still be unloaded here?
-
-			if (!ge->status.Test(GoodsEntry::State::Acceptance) && v->cargo.ActionCount(VehicleCargoList::MoveToAction::Deliver) > 0) {
-				/* The station does not accept our goods anymore. */
-				if (front->current_order.GetUnloadType() == OrderUnloadType::Transfer || front->current_order.GetUnloadType() == OrderUnloadType::Unload) {
-					/* Transfer instead of delivering. */
-					v->cargo.Reassign<VehicleCargoList::MoveToAction::Deliver, VehicleCargoList::MoveToAction::Transfer>(
-							v->cargo.ActionCount(VehicleCargoList::MoveToAction::Deliver));
-				} else {
-					uint new_remaining = v->cargo.RemainingCount() + v->cargo.ActionCount(VehicleCargoList::MoveToAction::Deliver);
-					if (v->cargo_cap < new_remaining) {
-						/* Return some of the reserved cargo to not overload the vehicle. */
-						v->cargo.Return(new_remaining - v->cargo_cap, &ge->GetOrCreateData().cargo, StationID::Invalid(), v->GetCargoTile());
-					}
-
-					/* Keep instead of delivering. This may lead to no cargo being unloaded, so ...*/
-					v->cargo.Reassign<VehicleCargoList::MoveToAction::Deliver, VehicleCargoList::MoveToAction::Keep>(
-							v->cargo.ActionCount(VehicleCargoList::MoveToAction::Deliver));
-
-					/* ... say we unloaded something, otherwise we'll think we didn't unload
-					 * something and we didn't load something, so we must be finished
-					 * at this station. Setting the unloaded means that we will get a
-					 * retry for loading in the next cycle. */
-					anything_unloaded = true;
-				}
-			}
-
-			if (v->cargo.ActionCount(VehicleCargoList::MoveToAction::Transfer) > 0) {
-				/* Mark the station dirty if we transfer, but not if we only deliver. */
-				dirty_station = true;
-
-				if (!ge->HasRating()) {
-					/* Upon transferring cargo, make sure the station has a rating. Fake a pickup for the
-					 * first unload to prevent the cargo from quickly decaying after the initial drop. */
-					ge->time_since_pickup = 0;
-					ge->status.Set(GoodsEntry::State::Rating);
-				}
-			}
-
+			uint limit = gradual ? GetLoadAmount(v) : UINT_MAX;
 			assert(payment != nullptr);
-			amount_unloaded = v->cargo.Unload(amount_unloaded, &ge->GetOrCreateData().cargo, v->cargo_type, payment, v->GetCargoTile());
-			remaining = v->cargo.UnloadCount() > 0;
-			if (amount_unloaded > 0) {
-				dirty_vehicle = true;
-				anything_unloaded = true;
-				new_load_unload_ticks += amount_unloaded;
+			RttdUnloadResult res;
+			rttd_loading_unload_part(&state, v->cargo.Raw(), ge->GetOrCreateData().cargo.Raw(), v->cargo_cap, v->cargo_type,
+					ge->status.Test(GoodsEntry::State::Acceptance), to_underlying(front->current_order.GetUnloadType()),
+					gradual, limit, payment, v->GetCargoTile().base(), &res);
 
-				/* Deliver goods to the station */
-				st->time_since_unload = 0;
+			if (res.transferring && !ge->HasRating()) {
+				/* Upon transferring cargo, make sure the station has a rating. Fake a pickup for the
+				 * first unload to prevent the cargo from quickly decaying after the initial drop. */
+				ge->time_since_pickup = 0;
+				ge->status.Set(GoodsEntry::State::Rating);
 			}
-
-			if (_settings_game.order.gradual_loading && remaining) {
-				completely_emptied = false;
-			} else {
-				/* We have finished unloading (cargo count == 0) */
-				v->vehicle_flags.Reset(VehicleFlag::CargoUnloading);
-			}
+			/* Deliver goods to the station */
+			if (res.unloaded > 0) st->time_since_unload = 0;
+			/* We have finished unloading (cargo count == 0) */
+			if (!res.still_unloading) v->vehicle_flags.Reset(VehicleFlag::CargoUnloading);
 
 			continue;
 		}
@@ -1731,59 +1685,32 @@ static void LoadUnloadVehicle(Vehicle *front)
 			 * has capacity for it, load it on the vehicle. */
 			if ((v->cargo.ActionCount(VehicleCargoList::MoveToAction::Load) > 0 || ge->AvailableCount() > 0) && MayLoadUnderExclusiveRights(st, v)) {
 				if (v->cargo.StoredCount() == 0) TriggerVehicleRandomisation(v, VehicleRandomTrigger::NewCargo);
-				if (_settings_game.order.gradual_loading) cap_left = std::min(cap_left, GetLoadAmount(v));
+				if (gradual) cap_left = std::min(cap_left, GetLoadAmount(v));
 
-				uint loaded = ge->GetOrCreateData().cargo.Load(cap_left, &v->cargo, next_station, v->GetCargoTile());
-				if (v->cargo.ActionCount(VehicleCargoList::MoveToAction::Load) > 0) {
-					/* Remember if there are reservations left so that we don't stop
-					 * loading before they're loaded. */
-					reservation_left.Set(v->cargo_type);
-				}
+				RttdLoadResult res;
+				static_assert(sizeof(StationID) == sizeof(uint16_t));
+				rttd_loading_load_part(&state, v->cargo.Raw(), ge->GetOrCreateData().cargo.Raw(), cap_left, v->cargo_type,
+						reinterpret_cast<const uint16_t *>(next_station.data()), next_station.size(), v->GetCargoTile().base(), &res);
 
-				/* Store whether the maximum possible load amount was loaded or not.*/
-				if (loaded == cap_left) {
-					full_load_amount.Set(v->cargo_type);
-				} else {
-					full_load_amount.Reset(v->cargo_type);
-				}
-
-				/* TODO: Regarding this, when we do gradual loading, we
-				 * should first unload all vehicles and then start
-				 * loading them. Since this will cause
-				 * VEHICLE_TRIGGER_EMPTY to be called at the time when
-				 * the whole vehicle chain is really totally empty, the
-				 * completely_emptied assignment can then be safely
-				 * removed; that's how TTDPatch behaves too. --pasky */
-				if (loaded > 0) {
-					completely_emptied = false;
-					anything_loaded = true;
-
+				if (res.loaded > 0) {
 					st->time_since_load = 0;
 					st->last_vehicle_type = v->type;
 
-					if (ge->GetData().cargo.TotalCount() == 0) {
+					if (res.station_emptied) {
 						TriggerStationRandomisation(st, st->xy, StationRandomTrigger::CargoTaken, v->cargo_type);
 						TriggerStationAnimation(st, st->xy, StationAnimationTrigger::CargoTaken, v->cargo_type);
 						TriggerAirportAnimation(st, AirportAnimationTrigger::CargoTaken, v->cargo_type);
 						TriggerRoadStopRandomisation(st, st->xy, StationRandomTrigger::CargoTaken, v->cargo_type);
 						TriggerRoadStopAnimation(st, st->xy, StationAnimationTrigger::CargoTaken, v->cargo_type);
 					}
-
-					new_load_unload_ticks += loaded;
-
-					dirty_vehicle = dirty_station = true;
 				}
 			}
 		}
 
-		if (v->cargo.StoredCount() >= v->cargo_cap) {
-			cargo_full.Set(v->cargo_type);
-		} else {
-			cargo_not_full.Set(v->cargo_type);
-		}
+		rttd_loading_part_fill(&state, v->cargo.StoredCount(), v->cargo_cap, v->cargo_type);
 	}
 
-	if (anything_loaded || anything_unloaded) {
+	if (state.anything_loaded || state.anything_unloaded) {
 		if (front->type == VehicleType::Train) {
 			TriggerStationRandomisation(st, moving_front->tile, StationRandomTrigger::VehicleLoads);
 			TriggerStationAnimation(st, moving_front->tile, StationAnimationTrigger::VehicleLoads);
@@ -1793,53 +1720,25 @@ static void LoadUnloadVehicle(Vehicle *front)
 		}
 	}
 
-	/* Only set completely_emptied, if we just unloaded all remaining cargo */
-	completely_emptied &= anything_unloaded;
+	RttdLoadUnloadFinishInput finish_input = LoadUnloadFinishInput(front, st);
+	RttdLoadUnloadFinishOutput finish;
+	rttd_loading_finish(&state, &finish_input, &finish);
 
-	if (!anything_unloaded) delete payment;
+	if (finish.delete_payment) delete payment;
 
 	front->vehicle_flags.Reset(VehicleFlag::StopLoading);
-	if (anything_loaded || anything_unloaded) {
-		if (_settings_game.order.gradual_loading) {
-			/* The time it takes to load one 'slice' of cargo or passengers depends
-			 * on the vehicle type - the values here are those found in TTDPatch */
-			constexpr VehicleTypeIndexArray<const uint> gradual_loading_wait_time = { 40, 20, 10, 20 };
+	if (finish.stop_loading) front->vehicle_flags.Set(VehicleFlag::StopLoading);
+	front->load_unload_ticks = finish.load_unload_ticks;
+	/* Refresh next hop stats if we're full loading to make the links
+	 * known to the distribution algorithm and allow cargo to be sent
+	 * along them. Otherwise the vehicle could wait for cargo
+	 * indefinitely if it hasn't visited the other links yet, or if the
+	 * links die while it's loading. */
+	if (finish.link_refresh) LinkRefresher::Run(front, true, true);
+	if (finish.set_finished) front->vehicle_flags.Set(VehicleFlag::LoadingFinished, finish.finished_loading);
 
-			new_load_unload_ticks = gradual_loading_wait_time[front->type];
-		}
-		/* We loaded less cargo than possible for all cargo types and it's not full
-		 * load and we're not supposed to wait any longer: stop loading. */
-		if (!anything_unloaded && full_load_amount.None() && reservation_left.None() && !front->current_order.IsFullLoadOrder() &&
-				front->current_order_time >= std::max(front->current_order.GetTimetabledWait() - front->lateness_counter, 0)) {
-			front->vehicle_flags.Set(VehicleFlag::StopLoading);
-		}
-
-		UpdateLoadUnloadTicks(front, st, new_load_unload_ticks);
-	} else {
-		UpdateLoadUnloadTicks(front, st, 20); // We need the ticks for link refreshing.
-		bool finished_loading = true;
-		if (front->current_order.IsFullLoadOrder()) {
-			if (front->current_order.GetLoadType() == OrderLoadType::FullLoadAny) {
-				/* if the aircraft carries passengers and is NOT full, then
-				 * continue loading, no matter how much mail is in */
-				if ((front->type == VehicleType::Aircraft && IsCargoInClass(front->cargo_type, CargoClass::Passengers) && front->cargo_cap > front->cargo.StoredCount()) ||
-						(cargo_not_full.Any() && cargo_full.Reset(cargo_not_full).None())) { // There are still non-full cargoes
-					finished_loading = false;
-				}
-			} else if (cargo_not_full.Any()) {
-				finished_loading = false;
-			}
-
-			/* Refresh next hop stats if we're full loading to make the links
-			 * known to the distribution algorithm and allow cargo to be sent
-			 * along them. Otherwise the vehicle could wait for cargo
-			 * indefinitely if it hasn't visited the other links yet, or if the
-			 * links die while it's loading. */
-			if (!finished_loading) LinkRefresher::Run(front, true, true);
-		}
-
-		front->vehicle_flags.Set(VehicleFlag::LoadingFinished, finished_loading);
-	}
+	bool dirty_vehicle = state.dirty_vehicle;
+	bool dirty_station = state.dirty_station;
 
 	/* Calculate the loading indicator fill percent and display
 	 * In the Game Menu do not display indicators
@@ -1857,7 +1756,7 @@ static void LoadUnloadVehicle(Vehicle *front)
 		}
 	}
 
-	if (completely_emptied) {
+	if (finish.completely_emptied) {
 		/* Make sure the vehicle is marked dirty, since we need to update the NewGRF
 		 * properties such as weight, power and TE whenever the trigger runs. */
 		dirty_vehicle = true;

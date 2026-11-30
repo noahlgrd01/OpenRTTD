@@ -477,3 +477,53 @@ TEST_CASE("Rust airport movement matches C++")
 		REQUIRE(rttd_aircraft_landing_z(z, airport_z, dist) == reference::LandingZ(z, airport_z, dist));
 	}
 }
+
+namespace reference {
+
+/** Original UpdateLoadUnloadTicks arithmetic. */
+static int LoadUnloadTicks(bool train_penalty, uint16_t cached_total_length, uint platform_length, int ticks)
+{
+	if (train_penalty) {
+		int overhang = cached_total_length - platform_length * TILE_SIZE;
+		if (overhang > 0) {
+			ticks <<= 1;
+			ticks += (overhang * ticks) / 8;
+		}
+	}
+	return std::max(1, ticks);
+}
+
+/** Original GetLoadAmount arithmetic, without the NewGRF callback lookup. */
+static uint LoadAmount(uint load_amount, bool air_mail, uint callback, bool no_default_multiplier, uint multiplier)
+{
+	if (air_mail) load_amount = CeilDiv(load_amount, 4);
+	if (callback != 0) load_amount = callback;
+	if (no_default_multiplier && !air_mail) load_amount = CeilDiv(load_amount * multiplier, 0x100);
+	return std::max(1u, load_amount);
+}
+
+} // namespace reference
+
+TEST_CASE("Rust station loading arithmetic matches C++")
+{
+	Randomizer r;
+	r.SetSeed(777);
+	for (int i = 0; i < 100000; i++) {
+		RttdLoadUnloadFinishInput in{};
+		in.vehicle_type = r.Next(2) == 0 ? 0 : 1 + r.Next(3);
+		in.length_penalty = r.Next(2) == 0;
+		in.cached_total_length = r.Next(400);
+		in.platform_length = r.Next(16);
+		/* Only gradual loading off reaches UpdateLoadUnloadTicks with new_load_unload_ticks; use a round with nothing loaded. */
+		RttdLoadUnloadState state{};
+		state.anything_loaded = true;
+		state.new_load_unload_ticks = r.Next(1000);
+		RttdLoadUnloadFinishOutput out;
+		rttd_loading_finish(&state, &in, &out);
+		REQUIRE(out.load_unload_ticks == reference::LoadUnloadTicks(in.vehicle_type == 0 && in.length_penalty, in.cached_total_length, in.platform_length, state.new_load_unload_ticks));
+
+		uint base = r.Next(256), callback = r.Next(3) == 0 ? r.Next(256) : 0, multiplier = r.Next(0x400);
+		bool air_mail = r.Next(2) == 0, ndm = r.Next(2) == 0;
+		REQUIRE(rttd_loading_load_amount(base, air_mail, callback, ndm, multiplier) == reference::LoadAmount(base, air_mail, callback, ndm, multiplier));
+	}
+}

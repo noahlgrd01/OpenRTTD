@@ -82,7 +82,72 @@ struct RttdRoadVehSpeedPart {
 	int32_t bridge_speed; ///< Twice the bridge speed when on_bridge.
 };
 
+/** State of one loading round of a consist; layout identical to `LoadUnloadState` in station/loading.rs. */
+struct RttdLoadUnloadState {
+	int32_t new_load_unload_ticks = 0;
+	bool dirty_vehicle = false;
+	bool dirty_station = false;
+	bool completely_emptied = true;
+	bool anything_unloaded = false;
+	bool anything_loaded = false;
+	uint64_t full_load_amount = 0; ///< Cargo types of which the maximum possible amount was loaded.
+	uint64_t cargo_not_full = 0;
+	uint64_t cargo_full = 0;
+	uint64_t reservation_left = 0; ///< Cargo types with reservations left to load.
+};
+
+/** Result of unloading one part; layout identical to `UnloadResult`. */
+struct RttdUnloadResult {
+	uint32_t unloaded;
+	bool transferring; ///< Cargo is transferred: the goods entry needs a rating.
+	bool still_unloading; ///< Keep VehicleFlag::CargoUnloading.
+};
+
+/** Result of loading one part; layout identical to `LoadResult`. */
+struct RttdLoadResult {
+	uint32_t loaded;
+	bool station_emptied; ///< No cargo of this type left at the station.
+};
+
+/** Inputs of the end of a loading round; layout identical to `FinishInput`. */
+struct RttdLoadUnloadFinishInput {
+	int32_t current_order_time;
+	int32_t lateness_counter;
+	uint16_t timetabled_wait;
+	uint8_t vehicle_type;
+	bool gradual;
+	bool full_load;
+	bool full_load_any;
+	bool aircraft_passengers_not_full;
+	bool length_penalty;
+	uint16_t cached_total_length;
+	uint32_t platform_length;
+};
+
+/** Decisions at the end of a loading round; layout identical to `FinishOutput`. */
+struct RttdLoadUnloadFinishOutput {
+	int32_t load_unload_ticks;
+	bool delete_payment;
+	bool stop_loading;
+	bool set_finished; ///< Set VehicleFlag::LoadingFinished to finished_loading.
+	bool finished_loading;
+	bool link_refresh;
+	bool completely_emptied;
+};
+
+static_assert(sizeof(RttdLoadUnloadState) == 48);
+static_assert(sizeof(RttdUnloadResult) == 8);
+static_assert(sizeof(RttdLoadResult) == 8);
+static_assert(sizeof(RttdLoadUnloadFinishInput) == 24);
+static_assert(sizeof(RttdLoadUnloadFinishOutput) == 12);
+
 extern "C" {
+	void rttd_loading_unload_part(RttdLoadUnloadState *state, struct RttdVehicleCargoList *v, struct RttdStationCargoList *st, uint32_t cargo_cap, uint8_t cargo, bool accepts, uint8_t unload_type, bool gradual, uint32_t limit, void *payment, uint32_t tile, RttdUnloadResult *out);
+	void rttd_loading_load_part(RttdLoadUnloadState *state, struct RttdVehicleCargoList *v, struct RttdStationCargoList *st, uint32_t cap_left, uint8_t cargo, const uint16_t *next, size_t n, uint32_t tile, RttdLoadResult *out);
+	void rttd_loading_part_fill(RttdLoadUnloadState *state, uint32_t stored, uint32_t cargo_cap, uint8_t cargo);
+	void rttd_loading_finish(RttdLoadUnloadState *state, const RttdLoadUnloadFinishInput *i, RttdLoadUnloadFinishOutput *out);
+	uint32_t rttd_loading_load_amount(uint32_t base, bool air_mail, uint32_t callback, bool no_default_multiplier, uint32_t multiplier);
+
 	void rttd_airport_rotate_moving_data(const struct AirportMovingData *orig, uint8_t rotation, uint32_t num_tiles_x, uint32_t num_tiles_y, struct AirportMovingData *out);
 	uint8_t rttd_vehicle_direction_towards(int32_t x_pos, int32_t y_pos, uint8_t moving_dir, int32_t x, int32_t y);
 	uint32_t rttd_aircraft_speed_limit(uint16_t flags, bool *hard_limit);
