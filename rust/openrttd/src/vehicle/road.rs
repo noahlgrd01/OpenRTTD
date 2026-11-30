@@ -222,7 +222,54 @@ pub fn z_pos_affect_speed(cur_speed: u16, cached_max_track_speed: u16, old_z: i3
     }
 }
 
+/// `RoadVehicle::UpdateSpeed` in one call: the speed limit of the parts, the acceleration (`accel` is `None`
+/// with the original model) and the speed update of the shared motion fields; returns the distance to drive.
+#[allow(clippy::too_many_arguments)]
+pub fn update_speed(
+    m: &mut super::motion::VehicleMotion,
+    accel: Option<&super::physics::AccelerationInput>,
+    overtaking: bool,
+    brake: bool,
+    cached_max_track_speed: u16,
+    front_state: u8,
+    parts: &[SpeedPart],
+    order_max_speed: u16,
+) -> u32 {
+    let max_speed = current_max_speed(cached_max_track_speed, accel.is_some(), front_state, parts, order_max_speed);
+    let (acceleration, min_speed) = match accel {
+        None => (if overtaking { 512 } else { 256 }, 0),
+        Some(i) => (super::physics::ground_acceleration(i).wrapping_add(if overtaking { 256 } else { 0 }) as u32, if brake { 0 } else { 4 }),
+    };
+    let mut s = super::physics::SpeedState { cur_speed: m.cur_speed, subspeed: m.subspeed, progress: m.progress };
+    let advance = super::physics::ground_update_speed(&mut s, acceleration, min_speed, max_speed);
+    m.cur_speed = s.cur_speed;
+    m.subspeed = s.subspeed;
+    m.progress = s.progress;
+    advance
+}
+
 pub mod ffi {
+    /// # Safety
+    /// `m` must be valid, `accel` null or valid, `parts` must hold `count` parts.
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn rttd_roadveh_update_speed(
+        m: *mut super::super::motion::VehicleMotion,
+        accel: *const super::super::physics::AccelerationInput,
+        overtaking: bool,
+        brake: bool,
+        cached_max_track_speed: u16,
+        front_state: u8,
+        parts: *const super::SpeedPart,
+        count: usize,
+        order_max_speed: u16,
+    ) -> u32 {
+        unsafe {
+            let parts = if count == 0 { &[][..] } else { std::slice::from_raw_parts(parts, count) };
+            super::update_speed(&mut *m, accel.as_ref(), overtaking, brake, cached_max_track_speed, front_state, parts, order_max_speed)
+        }
+    }
+
     use super::*;
 
     /// Returns the index in `candidates` of the blocking vehicle, or -1.

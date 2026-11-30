@@ -204,6 +204,9 @@ struct RttdRoadHost {
 	RttdRoadParams (*params)(void *v);
 	bool (*check_train_crash)(void *v);
 	void (*finish_move)(void *v);
+	void (*step_to)(void *v, bool new_tile);
+	intptr_t motion_offset; ///< Offset of the RttdVehicleMotion base in a RoadVehicle.
+	intptr_t road_motion_offset; ///< Offset of the RttdRoadVehicleMotion base in a RoadVehicle.
 };
 
 static constexpr uint8_t RTTD_TRAM_REVERSE_BIG = 0;
@@ -244,6 +247,9 @@ struct RttdTrainHost {
 	void (*curve_speed)(void *first);
 	void (*reverse)(void *first);
 	void (*disconnected)();
+	void (*step_to)(void *v, void *first, int32_t x, int32_t y, bool new_tile, bool is_first);
+	intptr_t motion_offset; ///< Offset of the RttdVehicleMotion base in a Train.
+	intptr_t train_motion_offset; ///< Offset of the RttdTrainMotion base in a Train.
 };
 
 static constexpr int32_t RTTD_TRAIN_FRONT_STOP = -1;
@@ -318,6 +324,7 @@ extern "C" {
 	uint8_t rttd_roadveh_new_direction(int32_t x_pos, int32_t y_pos, uint8_t direction, int32_t x, int32_t y);
 	uint8_t rttd_roadveh_sliding_direction(int32_t x_pos, int32_t y_pos, uint8_t direction, int32_t x, int32_t y);
 	void rttd_roadveh_delta_xy(uint8_t direction, uint8_t cached_veh_length, struct SpriteBounds *out);
+	uint32_t rttd_roadveh_update_speed(struct RttdVehicleMotion *m, const RttdAccelerationInput *accel, bool overtaking, bool brake, uint16_t cached_max_track_speed, uint8_t front_state, const RttdRoadVehSpeedPart *parts, size_t count, uint16_t order_max_speed);
 	int32_t rttd_roadveh_current_max_speed(uint16_t cached_max_track_speed, bool realistic, uint8_t front_state, const RttdRoadVehSpeedPart *parts, size_t count, uint16_t order_max_speed);
 	uint16_t rttd_roadveh_z_pos_affect_speed(uint16_t cur_speed, uint16_t cached_max_track_speed, int32_t old_z, int32_t z_pos, bool original);
 

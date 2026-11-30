@@ -95,6 +95,22 @@ pub struct TrainHost {
     pub reverse: unsafe extern "C" fn(first: Veh),
     /// A following part lost its way.
     pub disconnected: unsafe extern "C" fn() -> !,
+    /// `UpdateDeltaXY`, move to `x`, `y`, `UpdatePosition`, `UpdateInclination(new_tile, false)` and, for the
+    /// first vehicle, `AffectSpeedByZChange`.
+    pub step_to: unsafe extern "C" fn(v: Veh, first: Veh, x: i32, y: i32, new_tile: bool, is_first: bool),
+    /// Offsets of the motion fields in a `Train`.
+    pub motion_offset: isize,
+    pub train_motion_offset: isize,
+}
+
+impl TrainHost {
+    fn motion_of(&self, v: Veh) -> *mut VehicleMotion {
+        unsafe { (v as *mut u8).offset(self.motion_offset) as *mut VehicleMotion }
+    }
+
+    fn train_motion_of(&self, v: Veh) -> *mut TrainMotion {
+        unsafe { (v as *mut u8).offset(self.train_motion_offset) as *mut TrainMotion }
+    }
 }
 
 fn map() -> &'static MapState {
@@ -126,8 +142,8 @@ pub unsafe fn controller(h: &TrainHost, v: Veh, nomove: Veh, reverse: bool) -> b
         let mut direction_changed = false;
 
         while v != nomove {
-            let m = (h.motion)(v);
-            let t = (h.train_motion)(v);
+            let m = h.motion_of(v);
+            let t = h.train_motion_of(v);
             let mut enterdir = 0u8;
             let mut update_signals_crossing = false;
 
@@ -175,8 +191,8 @@ pub unsafe fn controller(h: &TrainHost, v: Veh, nomove: Veh, reverse: bool) -> b
                         }
                     } else {
                         /* A wagon follows the part before it. */
-                        let pm = (h.motion)(prev);
-                        let pt = (h.train_motion)(prev);
+                        let pm = h.motion_of(prev);
+                        let pt = h.train_motion_of(prev);
                         let c = if (*pm).tile == new_tile {
                             /* Into a tunnel the wormhole is entered earlier: take the track into it. */
                             if (*pt).track == TRACK_WORMHOLE { bits } else { (*pt).track }
@@ -213,7 +229,7 @@ pub unsafe fn controller(h: &TrainHost, v: Veh, nomove: Veh, reverse: bool) -> b
                     }
 
                     if (h.is_moving_front)(v) {
-                        (*(h.train_motion)(first)).wait_counter = 0;
+                        (*h.train_motion_of(first)).wait_counter = 0;
                         (h.front_entered)(v, first);
                     }
 
@@ -241,16 +257,8 @@ pub unsafe fn controller(h: &TrainHost, v: Veh, nomove: Veh, reverse: bool) -> b
                 continue;
             }
 
-            (h.update_delta_xy)(v);
-            (*m).x_pos = x;
-            (*m).y_pos = y;
-            (h.update_position)(v);
-
-            let old_z = (h.update_inclination)(v, new_tile != old_tile);
-            if prev.is_null() {
-                /* The first vehicle of the train. */
-                (h.affect_speed_by_z)(first, (*m).z_pos - old_z);
-            }
+            /* Sprite bounds, position, inclination and, for the first vehicle of the train, its effect on the speed. */
+            (h.step_to)(v, first, x, y, new_tile != old_tile, prev.is_null());
 
             if update_signals_crossing {
                 (h.signals_after_move)(v, first, new_tile, old_tile, enterdir);
@@ -279,8 +287,8 @@ unsafe fn invalid_rail(h: &TrainHost, first: Veh, prev: Veh, reverse: bool) -> b
 unsafe fn reverse_train(h: &TrainHost, first: Veh, reverse: bool) -> bool {
     if reverse {
         unsafe {
-            (*(h.train_motion)(first)).wait_counter = 0;
-            let m = &mut *(h.motion)(first);
+            (*h.train_motion_of(first)).wait_counter = 0;
+            let m = &mut *h.motion_of(first);
             m.cur_speed = 0;
             m.subspeed = 0;
             (h.reverse)(first);

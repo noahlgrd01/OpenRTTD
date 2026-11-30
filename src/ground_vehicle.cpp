@@ -104,11 +104,22 @@ void GroundVehicle<T, Type>::CargoChanged()
 template <class T, VehicleType Type>
 int GroundVehicle<T, Type>::GetAcceleration() const
 {
+	RttdAccelerationInput input = this->GetAccelerationInput();
+	return rttd_ground_acceleration(&input);
+}
+
+/**
+ * The inputs of the acceleration of the vehicle under its current conditions.
+ * @return The inputs for the Rust physics.
+ */
+template <class T, VehicleType Type>
+RttdAccelerationInput GroundVehicle<T, Type>::GetAccelerationInput() const
+{
 	/* Templated class used for function calls for performance reasons. */
 	const T *v = T::From(this);
 
 	/* The physics are implemented in Rust: rust/openrttd/src/vehicle/physics.rs. */
-	RttdAccelerationInput input{
+	return RttdAccelerationInput{
 		v->GetCurrentSpeed(),
 		this->gcache.cached_weight,
 		this->gcache.cached_power,
@@ -121,7 +132,6 @@ int GroundVehicle<T, Type>::GetAcceleration() const
 		v->GetAccelerationType() == VehicleAccelerationModel::Maglev,
 		v->GetAccelerationStatus() == AS_ACCEL,
 	};
-	return rttd_ground_acceleration(&input);
 }
 
 /**

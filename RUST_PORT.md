@@ -108,6 +108,16 @@ each): reference 2.43-2.47 s, OpenRTTD 2.57-2.59 s (+5 to 6 %). The controller s
 per frame (tile entry, position and viewport updates, pathfinder, road stops); the gap should close as those
 move to Rust (map queries, vehicle position hash) and the callbacks disappear.
 
+Fewer calls (road and train controllers): the Rust side skips the callbacks that do nothing for the current
+tile (entering a plain road tile, depot release, road stop and leave station checks only on their tiles), merges
+the position, inclination and slope speed updates of a step into one callback, reaches the shared fields of a
+vehicle by a constant offset instead of a call, and the road vehicle speed limit, acceleration and speed update
+are one Rust call. Result on the same game: reference 2.45-2.46 s, OpenRTTD 2.56-2.57 s (+4 to 5 %). The gain is
+small: the number of calls across the C ABI is not the main cost. A game without vehicles runs at the same
+speed in both builds (0.64-0.67 s), so the rest of the gap is in vehicle, station and cargo handling; gprof (no
+perf available) is too coarse to pin it down. Cross-language LTO would remove the call overhead but needs a
+clang on the same LLVM as rustc (19 here, rustc uses 23).
+
 ## Building
 
 ```

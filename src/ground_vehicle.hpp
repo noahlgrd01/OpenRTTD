@@ -87,6 +87,7 @@ struct GroundVehicle : public SpecializedVehicle<T, Type> {
 	void PowerChanged();
 	void CargoChanged();
 	int GetAcceleration() const;
+	RttdAccelerationInput GetAccelerationInput() const;
 	bool IsChainInDepot() const override;
 
 	/**

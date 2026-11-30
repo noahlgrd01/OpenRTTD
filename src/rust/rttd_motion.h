@@ -55,6 +55,18 @@ struct RttdShipMotion {
 };
 
 static_assert(sizeof(RttdShipMotion) == 6);
+
+/**
+ * Offset of a base class subobject in a derived class, so the Rust controllers reach the shared fields of a
+ * vehicle without a call. The pointer is only converted, never dereferenced.
+ */
+template <class Derived, class Base>
+intptr_t BaseOffset()
+{
+	alignas(Derived) static char probe[sizeof(Derived)];
+	Derived *d = reinterpret_cast<Derived *>(probe);
+	return reinterpret_cast<char *>(static_cast<Base *>(d)) - probe;
+}
 static_assert(sizeof(RttdTrainMotion) == 4);
 static_assert(sizeof(RttdVehicleMotion) == 24);
 static_assert(offsetof(RttdVehicleMotion, tile) == 0 && offsetof(RttdVehicleMotion, x_pos) == 4 && offsetof(RttdVehicleMotion, cur_speed) == 16 && offsetof(RttdVehicleMotion, progress) == 20);

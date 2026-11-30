@@ -650,14 +650,19 @@ static void RoadVehArrivesAt(const RoadVehicle *v, Station *st)
  */
 int RoadVehicle::UpdateSpeed()
 {
-	switch (_settings_game.vehicle.roadveh_acceleration_model) {
-		default: NOT_REACHED();
-		case AccelerationModel::Original:
-			return this->DoUpdateSpeed(this->overtaking != 0 ? 512 : 256, 0, this->GetCurrentMaxSpeed());
-
-		case AccelerationModel::Realistic:
-			return this->DoUpdateSpeed(this->GetAcceleration() + (this->overtaking != 0 ? 256 : 0), this->GetAccelerationStatus() == AS_BRAKE ? 0 : 4, this->GetCurrentMaxSpeed());
+	/* Speed limit, acceleration and speed update in one Rust call (vehicle/road.rs). */
+	static std::vector<RttdRoadVehSpeedPart> parts;
+	parts.clear();
+	for (const RoadVehicle *u = this; u != nullptr; u = u->Next()) {
+		/* Vehicle is on the middle part of a bridge. */
+		bool on_bridge = u->state == RVSB_WORMHOLE && !u->vehstatus.Test(VehState::Hidden);
+		parts.push_back({to_underlying(u->direction), on_bridge, on_bridge ? GetBridgeSpec(GetBridgeType(u->tile))->speed * 2 : 0});
 	}
+	bool realistic = _settings_game.vehicle.roadveh_acceleration_model == AccelerationModel::Realistic;
+	RttdAccelerationInput input{};
+	if (realistic) input = this->GetAccelerationInput();
+	return rttd_roadveh_update_speed(this, realistic ? &input : nullptr, this->overtaking != 0, realistic && this->GetAccelerationStatus() == AS_BRAKE,
+			this->gcache.cached_max_track_speed, this->state, parts.data(), parts.size(), this->current_order.GetMaxSpeed());
 }
 
 static Direction RoadVehGetNewDirection(const RoadVehicle *v, int x, int y)
@@ -1255,12 +1260,20 @@ static void RvFinishMove(void *vp)
 	}
 }
 
+static void RvStepTo(void *vp, bool new_tile)
+{
+	RoadVehicle *v = RV(vp);
+	v->UpdatePosition();
+	RoadZPosAffectSpeed(v, v->UpdateInclination(new_tile, true));
+}
+
 static const RttdRoadHost _road_host = {
 	{reinterpret_cast<const void * const *>(_road_drive_data[RoadTramType::Road]), reinterpret_cast<const void * const *>(_road_drive_data[RoadTramType::Tram])},
 	RvFindCloseTo, RvFirstCurSpeed, RvBlockedInFront, RvEnterTile, RvUpdatePosition, RvUpdateInclination, RvUpdateViewport,
 	RvIsHidden, RvZPosAffectSpeed, RvFindPath, RvFollowPrevious, RvHasCompatibleRoad, RvTramReverse, RvOneWayRoad, RvPushPath,
 	RvRoadStopTransition, RvChangedTile, RvTramSingleBit, RvDepotReleaseNext, RvAtStop, RvLeaveStationDriveThrough, RvDisconnected,
-	RvUpdateSpeed, RvNext, RvMotion, RvRoadMotion, RvParams, RvCheckTrainCrash, RvFinishMove,
+	RvUpdateSpeed, RvNext, RvMotion, RvRoadMotion, RvParams, RvCheckTrainCrash, RvFinishMove, RvStepTo,
+	BaseOffset<RoadVehicle, RttdVehicleMotion>(), BaseOffset<RoadVehicle, RttdRoadVehicleMotion>(),
 };
 
 bool IndividualRoadVehicleController(RoadVehicle *v, const RoadVehicle *prev)

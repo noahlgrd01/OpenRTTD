@@ -145,6 +145,21 @@ pub struct RoadHost {
     pub check_train_crash: unsafe extern "C" fn(v: Veh) -> bool,
     /// After moving: `SetLastSpeed` and the viewports of the visible parts.
     pub finish_move: unsafe extern "C" fn(v: Veh),
+    /// `UpdatePosition`, then `RoadZPosAffectSpeed(v, UpdateInclination(new_tile, true))`.
+    pub step_to: unsafe extern "C" fn(v: Veh, new_tile: bool),
+    /// Offsets of the motion fields in a `RoadVehicle` (the C++ base class subobjects).
+    pub motion_offset: isize,
+    pub road_motion_offset: isize,
+}
+
+impl RoadHost {
+    fn motion_of(&self, v: Veh) -> *mut VehicleMotion {
+        unsafe { (v as *mut u8).offset(self.motion_offset) as *mut VehicleMotion }
+    }
+
+    fn road_motion_of(&self, v: Veh) -> *mut RoadVehicleMotion {
+        unsafe { (v as *mut u8).offset(self.road_motion_offset) as *mut RoadVehicleMotion }
+    }
 }
 
 /// Per call settings and vehicle properties.
@@ -191,6 +206,18 @@ fn map() -> &'static MapState {
     unsafe { crate::map::map() }
 }
 
+/// A road tile that is not a depot (`GetRoadTileType`, in bits 6..7 of m5).
+fn is_plain_road(tile: u32) -> bool {
+    let m = map();
+    m.is_tile_type(tile, TileType::Road) && m.base(tile).m5 >> 6 != 2
+}
+
+/// `IsRoadDepotTile`.
+fn is_road_depot(tile: u32) -> bool {
+    let m = map();
+    m.is_tile_type(tile, TileType::Road) && m.base(tile).m5 >> 6 == 2
+}
+
 fn tile_virt_xy(x: i32, y: i32) -> u32 {
     map().tile_xy((x as u32) >> 4, (y as u32) >> 4)
 }
@@ -225,6 +252,21 @@ impl Ctl<'_> {
                 self.m().cur_speed -= self.m().cur_speed >> 2;
             }
         }
+    }
+
+    /// Move to `x`, `y`: position, inclination and its effect on the speed in one call.
+    fn step_to(&mut self, x: i32, y: i32, new_tile: bool) {
+        self.m().x_pos = x;
+        self.m().y_pos = y;
+        unsafe { (self.h.step_to)(self.v, new_tile) }
+    }
+
+    /// `VehicleEnterTile`; entering a road tile other than a depot does nothing.
+    fn enter(&self, tile: u32, x: i32, y: i32) -> u8 {
+        if is_plain_road(tile) {
+            return 0;
+        }
+        unsafe { (self.h.enter_tile)(self.v, tile, x, y) }
     }
 
     fn set_xy(&mut self, x: i32, y: i32) {
@@ -314,7 +356,9 @@ impl Ctl<'_> {
         }
 
         /* Not entering a new tile: maybe release the next part from the depot. */
-        unsafe { (h.depot_release_next)(v) };
+        if is_road_depot(self.m().tile) {
+            unsafe { (h.depot_release_next)(v) };
+        }
 
         let x = (self.m().x_pos & !15) + (rd.x & 15) as i32;
         let y = (self.m().y_pos & !15) + (rd.y & 15) as i32;
@@ -336,26 +380,28 @@ impl Ctl<'_> {
             return true;
         }
 
-        match unsafe { (h.at_stop)(v, x, y) } {
+        let in_stop =
+            inside(self.r().state, RVSB_IN_ROAD_STOP, RVSB_IN_ROAD_STOP_END) || inside(self.r().state, RVSB_IN_DT_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END);
+        match if self.p.front && in_stop { unsafe { (h.at_stop)(v, x, y) } } else { at_stop::CONTINUE } {
             at_stop::MOVED => return true,
             at_stop::STOP => return false,
             _ => {}
         }
 
         /* Stop position in a depot, entry onto a bridge or into a tunnel. */
-        let vets = unsafe { (h.enter_tile)(v, self.m().tile, x, y) };
+        let vets = self.enter(self.m().tile, x, y);
         if vets & VETS_CANNOT_ENTER != 0 {
             return self.wait();
         }
-        unsafe { (h.leave_station_dt)(v) };
+        if map().is_tile_type(self.m().tile, TileType::Station) {
+            unsafe { (h.leave_station_dt)(v) };
+        }
 
         /* Next frame, unless at a stop position in a depot or entering a tunnel or bridge. */
         if vets & VETS_ENTERED_WORMHOLE == 0 {
             self.r().frame = self.r().frame.wrapping_add(1);
         }
-        self.set_xy(x, y);
-        let old_z = unsafe { (h.update_inclination)(v, false, true) };
-        unsafe { (h.z_pos_affect_speed)(v, old_z) };
+        self.step_to(x, y, false);
         true
     }
 
@@ -413,7 +459,7 @@ impl Ctl<'_> {
                 return false;
             }
 
-            let vets = unsafe { (h.enter_tile)(v, tile, x, y) };
+            let vets = self.enter(tile, x, y);
             if vets & VETS_CANNOT_ENTER != 0 {
                 if !m.is_tile_type(tile, TileType::TunnelBridge) {
                     return self.wait();
@@ -439,9 +485,7 @@ impl Ctl<'_> {
                 unsafe { (h.changed_tile)(v, old_tile) };
             }
             self.turn_slowdown(new_dir);
-            self.set_xy(x, y);
-            let old_z = unsafe { (h.update_inclination)(v, true, true) };
-            unsafe { (h.z_pos_affect_speed)(v, old_z) };
+            self.step_to(x, y, true);
             return true;
         }
     }
@@ -478,7 +522,7 @@ impl Ctl<'_> {
             return false;
         }
 
-        let vets = unsafe { (h.enter_tile)(v, self.m().tile, x, y) };
+        let vets = self.enter(self.m().tile, x, y);
         if vets & VETS_CANNOT_ENTER != 0 {
             return self.wait();
         }
@@ -486,9 +530,7 @@ impl Ctl<'_> {
         self.r().state = dir;
         self.r().frame = start_frame;
         self.turn_slowdown(new_dir);
-        self.set_xy(x, y);
-        let old_z = unsafe { (h.update_inclination)(v, true, true) };
-        unsafe { (h.z_pos_affect_speed)(v, old_z) };
+        self.step_to(x, y, true);
         true
     }
 }
@@ -513,7 +555,7 @@ fn advance_distance(direction: u8) -> i32 {
 /// `v` must be a valid front `RoadVehicle *` and the callbacks must be valid.
 pub unsafe fn advance(h: &RoadHost, v: Veh) {
     unsafe {
-        let m = (h.motion)(v);
+        let m = h.motion_of(v);
         let mut j = (h.update_speed)(v);
         let mut adv = advance_distance((*m).direction);
         let mut blocked = false;
@@ -522,7 +564,7 @@ pub unsafe fn advance(h: &RoadHost, v: Veh) {
             let mut prev: Veh = std::ptr::null_mut();
             let mut u = v;
             while !u.is_null() {
-                if !individual_controller(h, u, prev, (h.motion)(u), (h.road_motion)(u), (h.params)(u)) {
+                if !individual_controller(h, u, prev, h.motion_of(u), h.road_motion_of(u), (h.params)(u)) {
                     blocked = true;
                     break;
                 }

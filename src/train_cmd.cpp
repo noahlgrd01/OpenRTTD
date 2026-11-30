@@ -3602,11 +3602,25 @@ static void TcCurveSpeed(void *first) { TR(first)->tcache.cached_max_curve_speed
 static void TcReverse(void *first) { ReverseTrainDirection(TR(first)); }
 [[noreturn]] static void TcDisconnected() { FatalError("Disconnecting train"); }
 
+static void TcStepTo(void *vp, void *first, int32_t x, int32_t y, bool new_tile, bool is_first)
+{
+	Train *v = TR(vp);
+	/* update image of train, as well as delta XY */
+	v->UpdateDeltaXY();
+	v->x_pos = x;
+	v->y_pos = y;
+	v->UpdatePosition();
+	/* update the Z position of the vehicle */
+	int old_z = v->UpdateInclination(new_tile, false);
+	if (is_first) AffectSpeedByZChange(TR(first), v->z_pos - old_z);
+}
+
 static const RttdTrainHost _train_host = {
 	TcFirst, TcMovingPrev, TcMovingNext, TcIsMovingFront, TcMovingDirection, TcSetMovingDirection, TcMotion, TcTrainMotion,
 	TcLineEnds, TcEnterTile, TcEnterStation, TcNewTileTracks, TcFrontChooseTrack, TcEnterCoordinates, TcEnteredNewTile,
 	TcTurnSlowdown, TcFrontEntered, TcTunnelExit, TcOtherEnd, TcUpdatePosition, TcUpdateDeltaXY, TcUpdateInclination,
 	TcUpdateViewport, TcAffectSpeedByZ, TcSignalsAfterMove, TcPeriodicLookahead, TcCurveSpeed, TcReverse, TcDisconnected,
+	TcStepTo, BaseOffset<Train, RttdVehicleMotion>(), BaseOffset<Train, RttdTrainMotion>(),
 };
 
 /**
