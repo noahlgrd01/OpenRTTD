@@ -161,11 +161,13 @@ pub struct RoadParams {
     pub original_acceleration: bool,
 }
 
+/// The fields are shared with C++, which changes them in the callbacks: they are reached through raw pointers
+/// and only borrowed for single accesses.
 struct Ctl<'a> {
     h: &'a RoadHost,
     v: Veh,
-    m: &'a mut VehicleMotion,
-    r: &'a mut RoadVehicleMotion,
+    mp: *mut VehicleMotion,
+    rp: *mut RoadVehicleMotion,
     p: RoadParams,
 }
 
@@ -194,6 +196,16 @@ fn tile_virt_xy(x: i32, y: i32) -> u32 {
 }
 
 impl Ctl<'_> {
+    #[allow(clippy::mut_from_ref)]
+    fn m(&self) -> &mut VehicleMotion {
+        unsafe { &mut *self.mp }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    fn r(&self) -> &mut RoadVehicleMotion {
+        unsafe { &mut *self.rp }
+    }
+
     fn drive(&self, index: usize) -> *const RoadDriveEntry {
         unsafe { *self.h.drive_data[self.p.tram as usize].add(index) }
     }
@@ -203,26 +215,26 @@ impl Ctl<'_> {
     }
 
     fn sliding(&self, x: i32, y: i32) -> u8 {
-        sliding_direction(self.m.x_pos, self.m.y_pos, self.m.direction, x, y)
+        sliding_direction(self.m().x_pos, self.m().y_pos, self.m().direction, x, y)
     }
 
     fn turn_slowdown(&mut self, new_dir: u8) {
-        if new_dir != self.m.direction {
-            self.m.direction = new_dir;
+        if new_dir != self.m().direction {
+            self.m().direction = new_dir;
             if self.p.original_acceleration {
-                self.m.cur_speed -= self.m.cur_speed >> 2;
+                self.m().cur_speed -= self.m().cur_speed >> 2;
             }
         }
     }
 
     fn set_xy(&mut self, x: i32, y: i32) {
-        self.m.x_pos = x;
-        self.m.y_pos = y;
+        self.m().x_pos = x;
+        self.m().y_pos = y;
         unsafe { (self.h.update_position)(self.v) }
     }
 
     fn wait(&mut self) -> bool {
-        self.m.cur_speed = 0;
+        self.m().cur_speed = 0;
         false
     }
 
@@ -235,7 +247,7 @@ impl Ctl<'_> {
         if u.is_null() {
             return false;
         }
-        self.m.cur_speed = unsafe { (self.h.first_cur_speed)(u) };
+        self.m().cur_speed = unsafe { (self.h.first_cur_speed)(u) };
         if let Some((dir, tile)) = path {
             /* We might be blocked, prevent pathfinding rerun as we already know where we are heading to. */
             unsafe { (self.h.push_path)(self.v, dir, tile) };
@@ -247,31 +259,31 @@ impl Ctl<'_> {
         let h = self.h;
         let v = self.v;
 
-        if self.r.overtaking != 0 {
-            if map().is_tile_type(self.m.tile, TileType::Station) {
+        if self.r().overtaking != 0 {
+            if map().is_tile_type(self.m().tile, TileType::Station) {
                 /* Force us to be not overtaking! */
-                self.r.overtaking = 0;
+                self.r().overtaking = 0;
             } else {
-                self.r.overtaking_ctr = self.r.overtaking_ctr.wrapping_add(1);
+                self.r().overtaking_ctr = self.r().overtaking_ctr.wrapping_add(1);
                 /* Only abort overtaking on straight roads, a corner could leave the vehicle out of bounds. */
-                if self.r.overtaking_ctr >= RV_OVERTAKE_TIMEOUT && self.r.state < RVSB_IN_ROAD_STOP && is_straight(self.r.state) {
-                    self.r.overtaking = 0;
+                if self.r().overtaking_ctr >= RV_OVERTAKE_TIMEOUT && self.r().state < RVSB_IN_ROAD_STOP && is_straight(self.r().state) {
+                    self.r().overtaking = 0;
                 }
             }
         }
 
         /* An articulated part in a depot waits until the previous part activates it. */
-        if self.r.state == RVSB_IN_DEPOT {
+        if self.r().state == RVSB_IN_DEPOT {
             return true;
         }
 
-        if self.r.state == RVSB_WORMHOLE {
+        if self.r().state == RVSB_WORMHOLE {
             /* Entering a depot, or on a bridge or in a tunnel. */
-            let (dx, dy) = DELTA[self.m.direction as usize];
-            let (x, y) = (self.m.x_pos + dx, self.m.y_pos + dy);
+            let (dx, dy) = DELTA[self.m().direction as usize];
+            let (x, y) = (self.m().x_pos + dx, self.m().y_pos + dy);
             let new_tile = tile_virt_xy(x, y);
 
-            if self.blocked(x, y, self.m.direction, None) {
+            if self.blocked(x, y, self.m().direction, None) {
                 return false;
             }
 
@@ -290,9 +302,9 @@ impl Ctl<'_> {
         }
 
         /* Move data for the next frame; drive-through road stops use the straight road data of their entry. */
-        let state = if self.r.state & (1 << RVS_IN_DT_ROAD_STOP) != 0 { self.r.state & RVSB_ROAD_STOP_TRACKDIR_MASK } else { self.r.state };
-        let index = (state as usize + self.side()) ^ self.r.overtaking as usize;
-        let rd = unsafe { *self.drive(index).add(self.r.frame as usize + 1) };
+        let state = if self.r().state & (1 << RVS_IN_DT_ROAD_STOP) != 0 { self.r().state & RVSB_ROAD_STOP_TRACKDIR_MASK } else { self.r().state };
+        let index = (state as usize + self.side()) ^ self.r().overtaking as usize;
+        let rd = unsafe { *self.drive(index).add(self.r().frame as usize + 1) };
 
         if rd.x & RDE_NEXT_TILE != 0 {
             return self.next_tile(prev, rd);
@@ -304,11 +316,11 @@ impl Ctl<'_> {
         /* Not entering a new tile: maybe release the next part from the depot. */
         unsafe { (h.depot_release_next)(v) };
 
-        let x = (self.m.x_pos & !15) + (rd.x & 15) as i32;
-        let y = (self.m.y_pos & !15) + (rd.y & 15) as i32;
+        let x = (self.m().x_pos & !15) + (rd.x & 15) as i32;
+        let y = (self.m().y_pos & !15) + (rd.y & 15) as i32;
         let new_dir = self.sliding(x, y);
 
-        if self.p.front && !inside(self.r.state, RVSB_IN_ROAD_STOP, RVSB_IN_ROAD_STOP_END) {
+        if self.p.front && !inside(self.r().state, RVSB_IN_ROAD_STOP, RVSB_IN_ROAD_STOP_END) {
             /* Not in a road stop: check for a vehicle to overtake. */
             let u = unsafe { (h.find_close_to)(v, x, y, new_dir) };
             if !u.is_null() {
@@ -317,7 +329,7 @@ impl Ctl<'_> {
             }
         }
 
-        if new_dir != self.m.direction {
+        if new_dir != self.m().direction {
             self.turn_slowdown(new_dir);
             /* Curves take one more frame per turning direction, so a following part can keep up. */
             unsafe { (h.update_viewport)(v, true) };
@@ -331,7 +343,7 @@ impl Ctl<'_> {
         }
 
         /* Stop position in a depot, entry onto a bridge or into a tunnel. */
-        let vets = unsafe { (h.enter_tile)(v, self.m.tile, x, y) };
+        let vets = unsafe { (h.enter_tile)(v, self.m().tile, x, y) };
         if vets & VETS_CANNOT_ENTER != 0 {
             return self.wait();
         }
@@ -339,7 +351,7 @@ impl Ctl<'_> {
 
         /* Next frame, unless at a stop position in a depot or entering a tunnel or bridge. */
         if vets & VETS_ENTERED_WORMHOLE == 0 {
-            self.r.frame = self.r.frame.wrapping_add(1);
+            self.r().frame = self.r().frame.wrapping_add(1);
         }
         self.set_xy(x, y);
         let old_z = unsafe { (h.update_inclination)(v, false, true) };
@@ -351,7 +363,7 @@ impl Ctl<'_> {
         let h = self.h;
         let v = self.v;
         let diagdir = rd.x & 3;
-        let mut tile = map().tile_add_diagdir(self.m.tile, diagdir as usize);
+        let mut tile = map().tile_add_diagdir(self.m().tile, diagdir as usize);
 
         let mut dir = if self.p.front {
             /* The front engine looks for the right path. */
@@ -371,26 +383,26 @@ impl Ctl<'_> {
             let mut start_frame = RVC_DEFAULT_START_FRAME;
             if is_reversing(dir) {
                 /* When turning around we can't be overtaking. */
-                self.r.overtaking = 0;
+                self.r().overtaking = 0;
                 if self.p.tram {
                     match unsafe { (h.tram_reverse)(v, tile, dir) } {
                         tram_reverse::BIG => {}
                         tram_reverse::SMALL => {
                             /* Turn around at the end of the track on this tile. */
-                            tile = self.m.tile;
+                            tile = self.m().tile;
                             start_frame = RVC_TURN_AROUND_START_FRAME_SHORT_TRAM;
                         }
                         _ => return self.wait(),
                     }
-                } else if unsafe { (h.one_way_road)(self.m.tile) } {
+                } else if unsafe { (h.one_way_road)(self.m().tile) } {
                     return self.wait();
                 } else {
-                    tile = self.m.tile;
+                    tile = self.m().tile;
                 }
             }
 
             /* Position of the first frame on the new tile. */
-            let rdp = self.drive((dir as usize + self.side()) ^ self.r.overtaking as usize);
+            let rdp = self.drive((dir as usize + self.side()) ^ self.r().overtaking as usize);
             let first = unsafe { *rdp.add(start_frame as usize) };
             let m = map();
             let x = (m.tile_x(tile) * 16) as i32 + first.x as i32;
@@ -411,7 +423,7 @@ impl Ctl<'_> {
                 continue;
             }
 
-            if inside(self.r.state, RVSB_IN_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END) && m.is_tile_type(self.m.tile, TileType::Station) {
+            if inside(self.r().state, RVSB_IN_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END) && m.is_tile_type(self.m().tile, TileType::Station) {
                 let d = unsafe { (h.road_stop_transition)(v, tile, dir) };
                 if d < 0 {
                     return self.wait();
@@ -420,10 +432,10 @@ impl Ctl<'_> {
             }
 
             if vets & VETS_ENTERED_WORMHOLE == 0 {
-                let old_tile = self.m.tile;
-                self.m.tile = tile;
-                self.r.state = dir;
-                self.r.frame = start_frame;
+                let old_tile = self.m().tile;
+                self.m().tile = tile;
+                self.r().state = dir;
+                self.r().frame = start_frame;
                 unsafe { (h.changed_tile)(v, old_tile) };
             }
             self.turn_slowdown(new_dir);
@@ -446,9 +458,9 @@ impl Ctl<'_> {
             start_frame = RVC_START_FRAME_AFTER_LONG_TRAM;
             [14, 15, 6, 7][diagdir as usize]
         } else if self.p.front {
-            unsafe { (h.find_path)(v, self.m.tile, diagdir) }
+            unsafe { (h.find_path)(v, self.m().tile, diagdir) }
         } else {
-            unsafe { (h.follow_previous)(v, prev, self.m.tile, diagdir, true) }
+            unsafe { (h.follow_previous)(v, prev, self.m().tile, diagdir, true) }
         };
 
         if dir == TRACKDIR_INVALID {
@@ -458,21 +470,21 @@ impl Ctl<'_> {
         let rdp = self.drive(self.side() + dir as usize);
         let first = unsafe { *rdp.add(start_frame as usize) };
         let m = map();
-        let x = (m.tile_x(self.m.tile) * 16) as i32 + first.x as i32;
-        let y = (m.tile_y(self.m.tile) * 16) as i32 + first.y as i32;
+        let x = (m.tile_x(self.m().tile) * 16) as i32 + first.x as i32;
+        let y = (m.tile_y(self.m().tile) * 16) as i32 + first.y as i32;
 
         let new_dir = self.sliding(x, y);
-        if self.blocked(x, y, new_dir, Some((dir, self.m.tile))) {
+        if self.blocked(x, y, new_dir, Some((dir, self.m().tile))) {
             return false;
         }
 
-        let vets = unsafe { (h.enter_tile)(v, self.m.tile, x, y) };
+        let vets = unsafe { (h.enter_tile)(v, self.m().tile, x, y) };
         if vets & VETS_CANNOT_ENTER != 0 {
             return self.wait();
         }
 
-        self.r.state = dir;
-        self.r.frame = start_frame;
+        self.r().state = dir;
+        self.r().frame = start_frame;
         self.turn_slowdown(new_dir);
         self.set_xy(x, y);
         let old_z = unsafe { (h.update_inclination)(v, true, true) };
@@ -486,7 +498,7 @@ impl Ctl<'_> {
 /// # Safety
 /// The pointers must be valid; `m` and `r` are the motion fields of the vehicle `v`.
 pub unsafe fn individual_controller(h: &RoadHost, v: Veh, prev: Veh, m: *mut VehicleMotion, r: *mut RoadVehicleMotion, p: RoadParams) -> bool {
-    let mut c = Ctl { h, v, m: unsafe { &mut *m }, r: unsafe { &mut *r }, p };
+    let mut c = Ctl { h, v, mp: m, rp: r, p };
     c.run(prev)
 }
 

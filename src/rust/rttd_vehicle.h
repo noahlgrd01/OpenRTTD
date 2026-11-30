@@ -213,6 +213,67 @@ static constexpr int32_t RTTD_AT_STOP_CONTINUE = 0;
 static constexpr int32_t RTTD_AT_STOP_MOVED = 1;
 static constexpr int32_t RTTD_AT_STOP_STOP = 2;
 
+/** The C++ side of the Rust train controller; layout identical to `TrainHost` in vehicle/train_controller.rs. */
+struct RttdTrainHost {
+	void *(*first)(void *v);
+	void *(*moving_prev)(void *v);
+	void *(*moving_next)(void *v);
+	bool (*is_moving_front)(void *v);
+	uint8_t (*moving_direction)(void *v);
+	void (*set_moving_direction)(void *v, uint8_t dir);
+	struct RttdVehicleMotion *(*motion)(void *v);
+	struct RttdTrainMotion *(*train_motion)(void *v);
+	bool (*line_ends)(void *v, bool reverse);
+	uint8_t (*enter_tile)(void *v, uint32_t tile, int32_t x, int32_t y);
+	void (*enter_station)(void *first, uint32_t tile);
+	uint8_t (*new_tile_tracks)(void *v, void *first, bool is_first, uint32_t old_tile, uint32_t new_tile, uint8_t enterdir, uint16_t *trackdirs, uint8_t *red);
+	int32_t (*front_choose_track)(void *v, void *first, uint32_t new_tile, uint8_t enterdir, uint8_t bits, uint16_t trackdirs, uint8_t red);
+	uint8_t (*enter_coordinates)(uint8_t enterdir, uint8_t track, int32_t *x, int32_t *y);
+	void (*entered_new_tile)(void *v, void *first, uint32_t new_tile, uint32_t old_tile, uint8_t track, uint8_t dir);
+	void (*turn_slowdown)(void *v, uint8_t dir);
+	void (*front_entered)(void *v, void *first);
+	void (*tunnel_exit)(void *first, uint32_t tile);
+	uint32_t (*other_end)(uint32_t tile);
+	void (*update_position)(void *v);
+	void (*update_delta_xy)(void *v);
+	int32_t (*update_inclination)(void *v, bool new_tile);
+	void (*update_viewport)(void *v);
+	void (*affect_speed_by_z)(void *first, int32_t dz);
+	void (*signals_after_move)(void *v, void *first, uint32_t new_tile, uint32_t old_tile, uint8_t enterdir);
+	void (*periodic_lookahead)(void *v, void *first);
+	void (*curve_speed)(void *first);
+	void (*reverse)(void *first);
+	void (*disconnected)();
+};
+
+static constexpr int32_t RTTD_TRAIN_FRONT_STOP = -1;
+static constexpr int32_t RTTD_TRAIN_FRONT_REVERSE = -2;
+
+/** The C++ side of the Rust ship movement; layout identical to `ShipHost` in vehicle/ship_controller.rs. */
+struct RttdShipHost {
+	struct RttdVehicleMotion *(*motion)(void *v);
+	struct RttdShipMotion *(*ship_motion)(void *v);
+	uint8_t (*tick_counter)(void *v);
+	void (*rotated)(void *v);
+	bool (*lock_move)(void *v);
+	uint32_t (*accelerate)(void *v);
+	uint8_t (*enter_tile)(void *v, uint32_t tile, int32_t x, int32_t y);
+	int32_t (*same_tile)(void *v, uint32_t tile, int32_t x, int32_t y);
+	void (*reverse)(void *v);
+	void (*dead_end)(void *v);
+	uint8_t (*avail_tracks)(uint32_t tile, uint8_t diagdir);
+	uint8_t (*choose_track)(void *v, uint32_t tile, uint8_t tracks);
+	uint8_t (*enter_coordinates)(uint8_t enterdir, uint8_t track, int32_t *x, int32_t *y);
+	void (*changed_tile)(void *v, uint32_t old_tile);
+	void (*pop_path)(void *v);
+	void (*update_position)(void *v);
+	void (*update_viewport)(void *v, bool full);
+};
+
+static constexpr int32_t RTTD_SHIP_SAME_TILE_CONTINUE = 0;
+static constexpr int32_t RTTD_SHIP_SAME_TILE_STOP = 1;
+static constexpr int32_t RTTD_SHIP_SAME_TILE_REVERSE = 2;
+
 /** One movement choice of an airport position; layout identical to `FtaEntry` in vehicle/fta.rs. */
 struct RttdAirportFtaEntry {
 	uint64_t blocks;
@@ -226,6 +287,8 @@ static_assert(sizeof(RttdAirportFtaEntry) == 16);
 enum class RttdAirportMoveResult : uint8_t { AtHeading, Moved, Blocked, Stuck };
 
 extern "C" {
+	void rttd_ship_move(const RttdShipHost *h, void *v);
+	bool rttd_train_controller(const RttdTrainHost *h, void *v, void *nomove, bool reverse);
 	void rttd_roadveh_advance(const RttdRoadHost *h, void *v);
 	bool rttd_roadveh_individual_controller(const RttdRoadHost *h, void *v, void *prev, struct RttdVehicleMotion *m, struct RttdRoadVehicleMotion *r, RttdRoadParams p);
 

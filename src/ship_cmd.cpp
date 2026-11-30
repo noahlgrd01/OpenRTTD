@@ -8,6 +8,7 @@
 /** @file ship_cmd.cpp Handling of ships. */
 
 #include "stdafx.h"
+#include "rust/rttd_vehicle.h"
 #include "ship.h"
 #include "landscape.h"
 #include "timetable.h"
@@ -636,6 +637,126 @@ static void ReverseShip(Ship *v)
 	v->UpdateViewport(true, true);
 }
 
+/* Callbacks of the Rust ship movement (vehicle/ship_controller.rs). */
+
+static Ship *SH(void *v) { return static_cast<Ship *>(v); }
+
+static RttdVehicleMotion *ScMotion(void *v) { return SH(v); }
+static RttdShipMotion *ScShipMotion(void *v) { return SH(v); }
+static uint8_t ScTickCounter(void *v) { return SH(v)->tick_counter; }
+
+static void ScRotated(void *vp)
+{
+	Ship *v = SH(vp);
+	/* Invalidate the sprite cache direction to force recalculation of viewport */
+	v->sprite_cache.last_direction = Direction::Invalid;
+	v->UpdateViewport(true, true);
+}
+
+static bool ScLockMove(void *v) { return ShipMoveUpDownOnLock(SH(v)); }
+static uint32_t ScAccelerate(void *v) { return ShipAccelerate(SH(v)); }
+static uint8_t ScEnterTile(void *v, uint32_t tile, int32_t x, int32_t y) { return VehicleEnterTile(SH(v), TileIndex{tile}, x, y).base(); }
+
+static int32_t ScSameTile(void *vp, uint32_t t, int32_t x, int32_t y)
+{
+	Ship *v = SH(vp);
+	TileIndex new_tile{t};
+	/* A leave station order only needs one tick to get processed, so we can always skip ahead. */
+	if (v->current_order.IsType(OT_LEAVESTATION)) {
+		v->current_order.Free();
+		SetWindowWidgetDirty(WindowClass::VehicleView, v->index, WID_VV_START_STOP);
+		/* Test if continuing forward would lead to a dead-end, moving into the dock. */
+		const DiagDirection exitdir = VehicleExitDir(v->direction, v->state);
+		const TileIndex tile = TileAddByDiagDir(v->tile, exitdir);
+		if (TrackdirBitsToTrackBits(GetTileTrackStatus(tile, TransportType::Water, RoadTramType::Invalid, exitdir).trackdirs).None()) return RTTD_SHIP_SAME_TILE_REVERSE;
+	} else if (v->dest_tile != INVALID_TILE) {
+		/* We have a target, let's see if we reached it... */
+		if (v->current_order.IsType(OT_GOTO_WAYPOINT) &&
+				DistanceManhattan(v->dest_tile, new_tile) <= 3) {
+			/* We got within 3 tiles of our target buoy, so let's skip to our next order */
+			UpdateVehicleTimetable(v, true);
+			v->IncrementRealOrderIndex();
+			v->current_order.MakeDummy();
+		} else if (v->current_order.IsType(OT_GOTO_DEPOT) &&
+			v->dest_tile == new_tile) {
+			/* Depot orders really need to reach the tile */
+			if ((x & 0xF) == 8 && (y & 0xF) == 8) {
+				VehicleEnterDepot(v);
+				return RTTD_SHIP_SAME_TILE_STOP;
+			}
+		} else if (v->current_order.IsType(OT_GOTO_STATION) && IsDockingTile(new_tile)) {
+			/* Process station in the orderlist. */
+			Station *st = Station::Get(v->current_order.GetDestination().ToStationID());
+			if (st->docking_station.Contains(new_tile) && IsShipDestinationTile(new_tile, st->index)) {
+				v->last_station_visited = st->index;
+				if (st->facilities.Test(StationFacility::Dock)) { // ugly, ugly workaround for problem with ships able to drop off cargo at wrong stations
+					ShipArrivesAt(v, st);
+					v->BeginLoading();
+				} else { // leave stations without docks right away
+					v->current_order.MakeLeaveStation();
+					v->IncrementRealOrderIndex();
+				}
+			}
+		}
+	}
+	return RTTD_SHIP_SAME_TILE_CONTINUE;
+}
+
+static void ScReverse(void *v) { ReverseShip(SH(v)); }
+
+static void ScDeadEnd(void *vp)
+{
+	Ship *v = SH(vp);
+	Trackdir trackdir = Trackdir::Invalid;
+	CheckReverseShip(v, &trackdir);
+	if (trackdir == Trackdir::Invalid) return ReverseShip(v);
+	ReverseShipIntoTrackdir(v, trackdir);
+}
+
+static uint8_t ScAvailTracks(uint32_t tile, uint8_t diagdir) { return GetAvailShipTracks(TileIndex{tile}, static_cast<DiagDirection>(diagdir)).base(); }
+static uint8_t ScChooseTrack(void *v, uint32_t tile, uint8_t tracks) { return to_underlying(ChooseShipTrack(SH(v), TileIndex{tile}, TrackBits{tracks})); }
+
+static uint8_t ScEnterCoordinates(uint8_t enterdir, uint8_t track, int32_t *x, int32_t *y)
+{
+	GetNewVehiclePosResult gp{};
+	gp.x = *x;
+	gp.y = *y;
+	Direction dir = VehicleEnterTileCoordinates(gp, static_cast<DiagDirection>(enterdir), static_cast<Track>(track));
+	*x = gp.x;
+	*y = gp.y;
+	return to_underlying(dir);
+}
+
+static void ScChangedTile(void *vp, uint32_t old_tile)
+{
+	Ship *v = SH(vp);
+	/* Update ship cache when the water class changes. Aqueducts are always canals. */
+	if (GetEffectiveWaterClass(TileIndex{old_tile}) != GetEffectiveWaterClass(v->tile)) v->UpdateCache();
+}
+
+static void ScPopPath(void *vp)
+{
+	Ship *v = SH(vp);
+	if (!v->path.empty()) v->path.pop_back();
+}
+
+static void ScUpdatePosition(void *v) { SH(v)->UpdatePosition(); }
+
+static void ScUpdateViewport(void *vp, bool full)
+{
+	Ship *v = SH(vp);
+	if (full) {
+		v->UpdateViewport(true, true);
+	} else if (!v->vehstatus.Test(VehState::Hidden)) {
+		v->Vehicle::UpdateViewport(true);
+	}
+}
+
+static const RttdShipHost _ship_host = {
+	ScMotion, ScShipMotion, ScTickCounter, ScRotated, ScLockMove, ScAccelerate, ScEnterTile, ScSameTile, ScReverse,
+	ScDeadEnd, ScAvailTracks, ScChooseTrack, ScEnterCoordinates, ScChangedTile, ScPopPath, ScUpdatePosition, ScUpdateViewport,
+};
+
 static void ShipController(Ship *v)
 {
 	v->tick_counter++;
@@ -655,153 +776,8 @@ static void ShipController(Ship *v)
 
 	v->ShowVisualEffect();
 
-	/* Rotating on spot */
-	if (v->direction != v->rotation) {
-		if ((v->tick_counter & 7) == 0) {
-			DirDiff diff = DirDifference(v->direction, v->rotation);
-			v->rotation = ChangeDir(v->rotation, LimitDirDiff(diff));
-			/* Invalidate the sprite cache direction to force recalculation of viewport */
-			v->sprite_cache.last_direction = Direction::Invalid;
-			v->UpdateViewport(true, true);
-		}
-		return;
-	}
-
-	if (ShipMoveUpDownOnLock(v)) return;
-
-	const uint number_of_steps = ShipAccelerate(v);
-	for (uint i = 0; i < number_of_steps; ++i) {
-		if (ShipMoveUpDownOnLock(v)) return;
-
-		GetNewVehiclePosResult gp = GetNewVehiclePos(v);
-		if (v->state != Track::Wormhole) {
-			/* Not on a bridge */
-			if (gp.old_tile == gp.new_tile) {
-				/* Staying in tile */
-				if (v->IsInDepot()) {
-					gp.x = v->x_pos;
-					gp.y = v->y_pos;
-				} else {
-					/* Not inside depot */
-					auto vets = VehicleEnterTile(v, gp.new_tile, gp.x, gp.y);
-					if (vets.Test(VehicleEnterTileState::CannotEnter)) return ReverseShip(v);
-
-					/* A leave station order only needs one tick to get processed, so we can
-					 * always skip ahead. */
-					if (v->current_order.IsType(OT_LEAVESTATION)) {
-						v->current_order.Free();
-						SetWindowWidgetDirty(WindowClass::VehicleView, v->index, WID_VV_START_STOP);
-						/* Test if continuing forward would lead to a dead-end, moving into the dock. */
-						const DiagDirection exitdir = VehicleExitDir(v->direction, v->state);
-						const TileIndex tile = TileAddByDiagDir(v->tile, exitdir);
-						if (TrackdirBitsToTrackBits(GetTileTrackStatus(tile, TransportType::Water, RoadTramType::Invalid, exitdir).trackdirs).None()) return ReverseShip(v);
-					} else if (v->dest_tile != INVALID_TILE) {
-						/* We have a target, let's see if we reached it... */
-						if (v->current_order.IsType(OT_GOTO_WAYPOINT) &&
-								DistanceManhattan(v->dest_tile, gp.new_tile) <= 3) {
-							/* We got within 3 tiles of our target buoy, so let's skip to our
-							 * next order */
-							UpdateVehicleTimetable(v, true);
-							v->IncrementRealOrderIndex();
-							v->current_order.MakeDummy();
-						} else if (v->current_order.IsType(OT_GOTO_DEPOT) &&
-							v->dest_tile == gp.new_tile) {
-							/* Depot orders really need to reach the tile */
-							if ((gp.x & 0xF) == 8 && (gp.y & 0xF) == 8) {
-								VehicleEnterDepot(v);
-								return;
-							}
-						} else if (v->current_order.IsType(OT_GOTO_STATION) && IsDockingTile(gp.new_tile)) {
-							/* Process station in the orderlist. */
-							Station *st = Station::Get(v->current_order.GetDestination().ToStationID());
-							if (st->docking_station.Contains(gp.new_tile) && IsShipDestinationTile(gp.new_tile, st->index)) {
-								v->last_station_visited = st->index;
-								if (st->facilities.Test(StationFacility::Dock)) { // ugly, ugly workaround for problem with ships able to drop off cargo at wrong stations
-									ShipArrivesAt(v, st);
-									v->BeginLoading();
-								} else { // leave stations without docks right away
-									v->current_order.MakeLeaveStation();
-									v->IncrementRealOrderIndex();
-								}
-							}
-						}
-					}
-				}
-			} else {
-				/* New tile */
-				if (!IsValidTile(gp.new_tile)) return ReverseShip(v);
-
-				const DiagDirection diagdir = DiagdirBetweenTiles(gp.old_tile, gp.new_tile);
-				assert(diagdir != DiagDirection::Invalid);
-				const TrackBits tracks = GetAvailShipTracks(gp.new_tile, diagdir);
-				if (tracks.None()) {
-					Trackdir trackdir = Trackdir::Invalid;
-					CheckReverseShip(v, &trackdir);
-					if (trackdir == Trackdir::Invalid) return ReverseShip(v);
-					return ReverseShipIntoTrackdir(v, trackdir);
-				}
-
-				/* Choose a direction, and continue if we find one */
-				const Track track = ChooseShipTrack(v, gp.new_tile, tracks);
-				if (!IsValidTrack(track)) return ReverseShip(v);
-
-				/* Update XY to reflect the entrance to the new tile, and select the direction to use */
-				Direction chosen_dir = VehicleEnterTileCoordinates(gp, diagdir, track);
-
-				/* Call the landscape function and tell it that the vehicle entered the tile */
-				auto vets = VehicleEnterTile(v, gp.new_tile, gp.x, gp.y);
-				if (vets.Test(VehicleEnterTileState::CannotEnter)) return ReverseShip(v);
-
-				if (!vets.Test(VehicleEnterTileState::EnteredWormhole)) {
-					v->tile = gp.new_tile;
-					v->state = track;
-
-					/* Update ship cache when the water class changes. Aqueducts are always canals. */
-					if (GetEffectiveWaterClass(gp.old_tile) != GetEffectiveWaterClass(gp.new_tile)) v->UpdateCache();
-				}
-
-				const Direction new_direction = chosen_dir;
-				const DirDiff diff = DirDifference(new_direction, v->direction);
-				switch (diff) {
-					case DirDiff::Same:
-					case DirDiff::Right45:
-					case DirDiff::Left45:
-						/* Continue at speed */
-						v->rotation = v->direction = new_direction;
-						break;
-
-					default:
-						/* Stop for rotation */
-						v->cur_speed = 0;
-						v->direction = new_direction;
-						/* Remember our current location to avoid movement glitch */
-						v->rotation_x_pos = v->x_pos;
-						v->rotation_y_pos = v->y_pos;
-						break;
-				}
-			}
-		} else {
-			/* On a bridge */
-			if (!IsTileType(gp.new_tile, TileType::TunnelBridge) || !VehicleEnterTile(v, gp.new_tile, gp.x, gp.y).Test(VehicleEnterTileState::EnteredWormhole)) {
-				v->x_pos = gp.x;
-				v->y_pos = gp.y;
-				v->UpdatePosition();
-				if (!v->vehstatus.Test(VehState::Hidden)) v->Vehicle::UpdateViewport(true);
-				continue;
-			}
-
-			/* Ship is back on the bridge head, we need to consume its path
-			 * cache entry here as we didn't have to choose a ship track. */
-			if (!v->path.empty()) v->path.pop_back();
-		}
-
-		/* update image of ship, as well as delta XY */
-		v->x_pos = gp.x;
-		v->y_pos = gp.y;
-
-		v->UpdatePosition();
-		v->UpdateViewport(true, true);
-	}
+	/* Turn, pass locks and move (vehicle/ship_controller.rs). */
+	rttd_ship_move(&_ship_host, v);
 }
 
 bool Ship::Tick()

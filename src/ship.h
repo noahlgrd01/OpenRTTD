@@ -36,13 +36,9 @@ using VehicleShipFlags = EnumBitSet<VehicleShipFlag, uint8_t>;
 /**
  * All ships have this type.
  */
-struct Ship final : public SpecializedVehicle<Ship, VehicleType::Ship> {
+struct Ship final : public SpecializedVehicle<Ship, VehicleType::Ship>, RttdShipMotion {
 	ShipPathCache path{}; ///< Cached path.
-	TrackBits state{}; ///< The "track" the ship is following.
-	Direction rotation = Direction::Invalid; ///< Visible direction.
 	VehicleShipFlags flags; ///< Ship-specific flags. @see VehicleShipFlags.
-	int16_t rotation_x_pos = 0; ///< NOSAVE: X Position before rotation.
-	int16_t rotation_y_pos = 0; ///< NOSAVE: Y Position before rotation.
 
 	Ship(VehicleID index) : SpecializedVehicleBase(index) {}
 	/** We want to 'destruct' the right class. */

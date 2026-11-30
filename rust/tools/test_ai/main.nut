@@ -203,6 +203,65 @@ function TestAI::AirRoute(t1, t2, type)
 function TestAI::Min(a, b) { return a < b ? a : b; }
 function TestAI::Max(a, b) { return a > b ? a : b; }
 
+/** A dock on the coast near a town, or null. */
+function TestAI::BuildDock(town)
+{
+	foreach (t, _ in TilesAround(town, 20)) {
+		if (!AITile.IsCoastTile(t)) continue;
+		if (AIMarine.BuildDock(t, AIStation.STATION_NEW)) return t;
+	}
+	return null;
+}
+
+/** A ship depot on open water near a tile, or null. */
+function TestAI::BuildShipDepot(near)
+{
+	local dirs = [AIMap.GetTileIndex(1, 0), AIMap.GetTileIndex(0, 1)];
+	local tiles = AITileList();
+	tiles.AddRectangle(near - AIMap.GetTileIndex(8, 8), near + AIMap.GetTileIndex(8, 8));
+	tiles.Valuate(AIMap.DistanceManhattan, near); tiles.Sort(AIList.SORT_BY_VALUE, true);
+	foreach (t, _ in tiles) {
+		if (!AITile.IsWaterTile(t)) continue;
+		foreach (d in dirs) {
+			if (AITile.IsWaterTile(t + d) && AIMarine.BuildWaterDepot(t, t + d)) return t;
+		}
+	}
+	return null;
+}
+
+/** Whether a town has a coast tile nearby. */
+function TestAI::HasCoast(town)
+{
+	foreach (t, _ in TilesAround(town, 20)) if (AITile.IsCoastTile(t)) return true;
+	return false;
+}
+
+/** A passenger ship line between the docks of the two closest coastal towns (15 to 80 tiles apart). */
+function TestAI::ShipRoute(towns)
+{
+	local coastal = [];
+	foreach (t, _ in towns) if (HasCoast(t)) coastal.append(t);
+	local best = null, best_dist = 0;
+	foreach (a in coastal) foreach (b in coastal) {
+		if (a >= b) continue;
+		local d = AIMap.DistanceManhattan(AITown.GetLocation(a), AITown.GetLocation(b));
+		if (d < 15 || d > 80) continue;
+		if (best == null || d < best_dist) { best = [a, b]; best_dist = d; }
+	}
+	if (best == null) { Log("no ship route"); return; }
+	local d1 = BuildDock(best[0]);
+	local d2 = d1 == null ? null : BuildDock(best[1]);
+	if (d2 == null) { Log("no docks in " + AITown.GetName(best[0]) + " and " + AITown.GetName(best[1])); return; }
+	local depot = BuildShipDepot(d1);
+	if (depot == null) { Log("no ship depot"); return; }
+	local engine = PickEngine(AIVehicle.VT_WATER, Passengers(), false);
+	if (engine == null) { Log("no ship"); return; }
+	local line = NewLine("ship", depot, d1, d2, AIOrder.OF_NONE, AIOrder.OF_NONE, engine);
+	line.max = 3;
+	Log("ship route " + AITown.GetName(best[0]) + " - " + AITown.GetName(best[1]) + ": " + d1 + " " + d2 + " depot " + depot);
+	AddVehicle(line); AddVehicle(line);
+}
+
 /** A flat tile that can be built on. */
 function TestAI::IsFree(t)
 {
@@ -367,6 +426,7 @@ function TestAI::Start()
 	for (local k = 0; k < 30 && rail_lines == 0; k++) RailLine();
 	if (second != null) AirRoute(first, second, AIAirport.AT_SMALL);
 	if (fourth != null) AirRoute(third, fourth, BiggestAirport());
+	ShipRoute(towns);
 
 	/* Grow the lines over time, report the state regularly. */
 	local round = 0;
@@ -379,14 +439,18 @@ function TestAI::Start()
 			if (line.vehicles.len() < line.max && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);
 		}
 		local profit = 0;
-		local by_kind = {bus = 0, feeder = 0, air = 0, rail = 0};
+		local by_kind = {bus = 0, feeder = 0, air = 0, rail = 0, ship = 0};
 		foreach (line in lines) foreach (v in line.vehicles) {
 			if (!AIVehicle.IsValidVehicle(v)) continue;
 			local p = AIVehicle.GetProfitThisYear(v);
 			profit += p;
 			by_kind[line.fb == (AIOrder.OF_TRANSFER | AIOrder.OF_NO_LOAD) ? "feeder" : line.kind] += p;
 		}
+		foreach (line in lines) if (line.kind == "ship" && line.vehicles.len() > 0) {
+			local v = line.vehicles[0];
+			Log("ship " + v + " at " + AIVehicle.GetLocation(v) + " state " + AIVehicle.GetState(v) + " speed " + AIVehicle.GetCurrentSpeed(v));
+		}
 		Log("round " + round + " balance " + AICompany.GetBankBalance(AICompany.COMPANY_SELF) + " profit " + profit +
-				" (bus " + by_kind.bus + ", feeder " + by_kind.feeder + ", air " + by_kind.air + ", rail " + by_kind.rail + ")");
+				" (bus " + by_kind.bus + ", feeder " + by_kind.feeder + ", air " + by_kind.air + ", rail " + by_kind.rail + ", ship " + by_kind.ship + ")");
 	}
 }

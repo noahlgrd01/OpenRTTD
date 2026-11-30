@@ -16,3 +16,5 @@ pub mod motion;
 pub mod physics;
 pub mod road;
 pub mod road_controller;
+pub mod ship_controller;
+pub mod train_controller;

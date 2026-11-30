@@ -8,6 +8,7 @@
 /** @file train_cmd.cpp Handling of trains. */
 
 #include "stdafx.h"
+#include "rust/rttd_vehicle.h"
 #include "error.h"
 #include "articulated_vehicles.h"
 #include "command_func.h"
@@ -3362,8 +3363,254 @@ static bool CheckTrainCollision(Train *moving_front)
 	return true;
 }
 
+/* Callbacks of the Rust train controller (vehicle/train_controller.rs). */
+
+static Train *TR(void *v) { return static_cast<Train *>(v); }
+
+static void *TcFirst(void *v) { return TR(v)->First(); }
+static void *TcMovingPrev(void *v) { return TR(v)->GetMovingPrev(); }
+static void *TcMovingNext(void *v) { return TR(v)->GetMovingNext(); }
+static bool TcIsMovingFront(void *v) { return TR(v)->IsMovingFront(); }
+static uint8_t TcMovingDirection(void *v) { return to_underlying(TR(v)->GetMovingDirection()); }
+static void TcSetMovingDirection(void *v, uint8_t dir) { TR(v)->SetMovingDirection(static_cast<Direction>(dir)); }
+static RttdVehicleMotion *TcMotion(void *v) { return TR(v); }
+static RttdTrainMotion *TcTrainMotion(void *v) { return TR(v); }
+static bool TcLineEnds(void *v, bool reverse) { return TrainCheckIfLineEnds(TR(v), reverse); }
+static uint8_t TcEnterTile(void *v, uint32_t tile, int32_t x, int32_t y) { return VehicleEnterTile(TR(v), TileIndex{tile}, x, y).base(); }
+static void TcEnterStation(void *first, uint32_t tile) { TrainEnterStation(TR(first), GetStationIndex(TileIndex{tile})); }
+
+static uint8_t TcNewTileTracks(void *vp, void *first, bool is_first, uint32_t old_t, uint32_t new_t, uint8_t enter, uint16_t *trackdirs, uint8_t *red)
+{
+	Train *v = TR(vp);
+	TileIndex old_tile{old_t}, new_tile{new_t};
+	DiagDirection enterdir = static_cast<DiagDirection>(enter);
+
+	/* Get the status of the tracks in the new tile and mask away the bits that aren't reachable. */
+	TrackStatus ts = GetTileTrackStatus(new_tile, TransportType::Rail, RoadTramType::Invalid, ReverseDiagDir(enterdir));
+	TrackdirBits reachable_trackdirs = DiagdirReachesTrackdirs(enterdir);
+
+	TrackdirBits trackdirbits = ts.trackdirs & reachable_trackdirs;
+	TrackBits red_signals = TrackdirBitsToTrackBits(ts.signals & reachable_trackdirs);
+
+	TrackBits bits = TrackdirBitsToTrackBits(trackdirbits);
+	if (Rail90DegTurnDisallowed(GetTileRailType(old_tile), GetTileRailType(new_tile)) && is_first) {
+		/* We allow wagons to make 90 deg turns, because forbid_90_deg can be switched on halfway a turn */
+		bits.Reset(TrackCrossesTracks(FindFirstTrack(v->track)));
+	}
+
+	if (bits.None()) return 0;
+
+	/* Check if the new tile constrains tracks that are compatible with the current train, if not, bail out. */
+	if (!CheckCompatibleRail(TR(first), new_tile, v->IsMovingFront())) return 0;
+
+	*trackdirs = trackdirbits.base();
+	*red = red_signals.base();
+	return bits.base();
+}
+
+static int32_t TcFrontChooseTrack(void *vp, void *fp, uint32_t new_t, uint8_t enter, uint8_t bits_base, uint16_t trackdirs_base, uint8_t red_base)
+{
+	Train *v = TR(vp);
+	Train *first = TR(fp);
+	TileIndex new_tile{new_t};
+	DiagDirection enterdir = static_cast<DiagDirection>(enter);
+	TrackBits bits{bits_base};
+	TrackdirBits trackdirbits{trackdirs_base};
+	TrackBits red_signals{red_base};
+
+	/* Currently the locomotive is active. Determine which one of the available tracks to choose */
+	TrackBits chosen_track = ChooseTrainTrack(first, new_tile, enterdir, bits, false, nullptr, true);
+	assert(chosen_track.Any(bits | GetReservedTrackbits(new_tile)));
+
+	if (first->force_proceed != TFP_NONE && IsPlainRailTile(new_tile) && HasSignals(new_tile)) {
+		/* For each signal we find decrease the counter by one.
+		 * We start at two, so the first signal we pass decreases
+		 * this to one, then if we reach the next signal it is
+		 * decreased to zero and we won't pass that new signal. */
+		Trackdir dir = FindFirstTrackdir(trackdirbits);
+		if (HasSignalOnTrackdir(new_tile, dir) ||
+				(HasSignalOnTrackdir(new_tile, ReverseTrackdir(dir)) &&
+				GetSignalType(new_tile, TrackdirToTrack(dir)) != SignalType::Path)) {
+			/* However, we do not want to be stopped by PBS signals entered via the back. */
+			first->force_proceed = (first->force_proceed == TFP_SIGNAL) ? TFP_STUCK : TFP_NONE;
+			InvalidateWindowData(WindowClass::VehicleView, first->index);
+		}
+	}
+
+	/* Check if it's a red signal and that force proceed is not clicked. */
+	if (red_signals.Any(chosen_track) && first->force_proceed == TFP_NONE) {
+		/* In front of a red signal */
+		Trackdir i = FindFirstTrackdir(trackdirbits);
+
+		/* Don't handle stuck trains here. */
+		if (first->flags.Test(VehicleRailFlag::Stuck)) return RTTD_TRAIN_FRONT_STOP;
+
+		if (!HasSignalOnTrackdir(new_tile, ReverseTrackdir(i))) {
+			first->cur_speed = 0;
+			first->subspeed = 0;
+			first->progress = 255; // make sure that every bit of acceleration will hit the signal again, so speed stays 0.
+			if (!_settings_game.pf.reverse_at_signals || ++first->wait_counter < _settings_game.pf.wait_oneway_signal * Ticks::DAY_TICKS * 2) return RTTD_TRAIN_FRONT_STOP;
+		} else if (HasSignalOnTrackdir(new_tile, i)) {
+			first->cur_speed = 0;
+			first->subspeed = 0;
+			first->progress = 255; // make sure that every bit of acceleration will hit the signal again, so speed stays 0.
+			if (!_settings_game.pf.reverse_at_signals || ++first->wait_counter < _settings_game.pf.wait_twoway_signal * Ticks::DAY_TICKS * 2) {
+				DiagDirection exitdir = TrackdirToExitdir(i);
+				TileIndex o_tile = TileAddByDiagDir(new_tile, exitdir);
+
+				exitdir = ReverseDiagDir(exitdir);
+
+				/* check if a train is waiting on the other side */
+				if (!HasVehicleOnTile(o_tile, [&exitdir](const Vehicle *u) {
+						if (u->type != VehicleType::Train || u->vehstatus.Test(VehState::Crashed)) return false;
+						const Train *t = Train::From(u);
+
+						/* not front engine of a train, inside wormhole or depot, crashed */
+						if (!t->IsFrontEngine() || t->track.Any({Track::Wormhole, Track::Depot})) return false;
+
+						if (t->cur_speed > 5 || VehicleExitDir(t->direction, t->track) != exitdir) return false;
+
+						return true;
+					})) return RTTD_TRAIN_FRONT_STOP;
+			}
+		}
+
+		/* If we would reverse but are currently in a PBS block and
+		 * reversing of stuck trains is disabled, don't reverse.
+		 * This does not apply if the reason for reversing is a one-way
+		 * signal blocking us, because a train would then be stuck forever. */
+		if (!_settings_game.pf.reverse_at_signals && !HasOnewaySignalBlockingTrackdir(new_tile, i) &&
+				UpdateSignalsOnSegment(v->tile, enterdir, v->owner) == SigSegState::Path) {
+			first->wait_counter = 0;
+			return RTTD_TRAIN_FRONT_STOP;
+		}
+		return RTTD_TRAIN_FRONT_REVERSE;
+	}
+	TryReserveRailTrack(new_tile, TrackBitsToTrack(chosen_track), false);
+	return chosen_track.base();
+}
+
+static uint8_t TcEnterCoordinates(uint8_t enterdir, uint8_t track, int32_t *x, int32_t *y)
+{
+	GetNewVehiclePosResult gp{};
+	gp.x = *x;
+	gp.y = *y;
+	Direction dir = VehicleEnterTileCoordinates(gp, static_cast<DiagDirection>(enterdir), static_cast<Track>(track));
+	*x = gp.x;
+	*y = gp.y;
+	return to_underlying(dir);
+}
+
+static void TcEnteredNewTile(void *vp, void *fp, uint32_t new_t, uint32_t old_t, uint8_t chosen, uint8_t dir)
+{
+	Train *v = TR(vp);
+	TileIndex new_tile{new_t};
+	TrackBits chosen_track{chosen};
+	Track track = FindFirstTrack(chosen_track);
+	Trackdir tdir = TrackDirectionToTrackdir(track, static_cast<Direction>(dir));
+	if (v->IsMovingFront() && HasPbsSignalOnTrackdir(new_tile, tdir)) {
+		SetSignalStateByTrackdir(new_tile, tdir, SignalState::Red);
+		MarkTileDirtyByTile(new_tile);
+	}
+
+	/* Clear any track reservation when the last vehicle leaves the tile */
+	if (v->GetMovingNext() == nullptr) ClearPathReservation(v, v->tile, v->GetVehicleTrackdir());
+
+	v->tile = new_tile;
+
+	if (GetTileRailType(new_tile) != GetTileRailType(TileIndex{old_t})) {
+		TR(fp)->ConsistChanged(CCF_TRACK);
+	}
+
+	v->track = chosen_track;
+	assert(v->track.Any());
+}
+
+static void TcTurnSlowdown(void *vp, uint8_t dir)
+{
+	Train *v = TR(vp);
+	if (_settings_game.vehicle.train_acceleration_model == AccelerationModel::Original) {
+		const AccelerationSlowdownParams *asp = &_accel_slowdown[static_cast<int>(v->GetAccelerationType())];
+		DirDiff diff = DirDifference(v->direction, static_cast<Direction>(dir));
+		v->cur_speed -= (diff == DirDiff::Right45 || diff == DirDiff::Left45 ? asp->small_turn : asp->large_turn) * v->cur_speed >> 8;
+	}
+}
+
+static void TcFrontEntered(void *v, void *first)
+{
+	/* If we are approaching a crossing that is reserved, play the sound now. */
+	TileIndex crossing = TrainApproachingCrossingTile(TR(v)); // We know we are the moving front, so we can check v.
+	if (crossing != INVALID_TILE && HasCrossingReservation(crossing) && _settings_client.sound.ambient) SndPlayTileFx(SND_0E_LEVEL_CROSSING, crossing);
+
+	/* Always try to extend the reservation when entering a tile. */
+	CheckNextTrainTile(TR(first));
+}
+
+static void TcTunnelExit(void *first, uint32_t t)
+{
+	TileIndex tile{t};
+	TryReserveRailTrack(tile, DiagDirToDiagTrack(GetTunnelBridgeDirection(tile)));
+	CheckNextTrainTile(TR(first));
+}
+
+static uint32_t TcOtherEnd(uint32_t tile) { return GetOtherTunnelBridgeEnd(TileIndex{tile}).base(); }
+static void TcUpdatePosition(void *v) { TR(v)->UpdatePosition(); }
+static void TcUpdateDeltaXY(void *v) { TR(v)->UpdateDeltaXY(); }
+static int32_t TcUpdateInclination(void *v, bool new_tile) { return TR(v)->UpdateInclination(new_tile, false); }
+
+static void TcUpdateViewport(void *v)
+{
+	if (!TR(v)->vehstatus.Test(VehState::Hidden)) TR(v)->Vehicle::UpdateViewport(true);
+}
+
+static void TcAffectSpeedByZ(void *first, int32_t dz) { AffectSpeedByZChange(TR(first), dz); }
+
+static void TcSignalsAfterMove(void *vp, void *fp, uint32_t new_t, uint32_t old_t, uint8_t enter)
+{
+	Train *v = TR(vp);
+	Train *first = TR(fp);
+	TileIndex new_tile{new_t}, old_tile{old_t};
+	DiagDirection enterdir = static_cast<DiagDirection>(enter);
+	if (v->IsMovingFront()) {
+		if (TrainMovedChangeSignals(new_tile, enterdir)) {
+			/* We are entering a block with PBS signals right now, but not through a PBS signal. This means we
+			 * don't have a reservation right now. As a conventional signal will only ever be green if no other
+			 * train is in the block, getting a path should always be possible. If the player built such a
+			 * strange network that it is not possible, the train will be marked as stuck. */
+			if ((!HasReservedTracks(new_tile, v->track) &&
+					!TryReserveRailTrack(new_tile, FindFirstTrack(v->track))) ||
+					!TryPathReserve(first)) {
+				MarkTrainAsStuck(first);
+			}
+		}
+	}
+
+	/* Signals can only change when the first (above) or the last vehicle moves. */
+	if (v->GetMovingNext() == nullptr) {
+		TrainMovedChangeSignals(old_tile, ReverseDiagDir(enterdir));
+		if (IsLevelCrossingTile(old_tile)) UpdateLevelCrossing(old_tile);
+	}
+}
+
+static void TcPeriodicLookahead(void *v, void *first)
+{
+	/* Do not check on every tick to save some computing time. */
+	if (TR(v)->IsMovingFront() && TR(first)->tick_counter % _settings_game.pf.path_backoff_interval == 0) CheckNextTrainTile(TR(first));
+}
+
+static void TcCurveSpeed(void *first) { TR(first)->tcache.cached_max_curve_speed = TR(first)->GetCurveSpeedLimit(); }
+static void TcReverse(void *first) { ReverseTrainDirection(TR(first)); }
+[[noreturn]] static void TcDisconnected() { FatalError("Disconnecting train"); }
+
+static const RttdTrainHost _train_host = {
+	TcFirst, TcMovingPrev, TcMovingNext, TcIsMovingFront, TcMovingDirection, TcSetMovingDirection, TcMotion, TcTrainMotion,
+	TcLineEnds, TcEnterTile, TcEnterStation, TcNewTileTracks, TcFrontChooseTrack, TcEnterCoordinates, TcEnteredNewTile,
+	TcTurnSlowdown, TcFrontEntered, TcTunnelExit, TcOtherEnd, TcUpdatePosition, TcUpdateDeltaXY, TcUpdateInclination,
+	TcUpdateViewport, TcAffectSpeedByZ, TcSignalsAfterMove, TcPeriodicLookahead, TcCurveSpeed, TcReverse, TcDisconnected,
+};
+
 /**
- * Move a vehicle chain one movement stop forwards.
+ * Move a vehicle chain one movement stop forwards (vehicle/train_controller.rs).
  * @param v First vehicle to move.
  * @param nomove Stop moving this and all following vehicles.
  * @param reverse Set to false to not execute the vehicle reversing. This does not change any other logic.
@@ -3371,318 +3618,7 @@ static bool CheckTrainCollision(Train *moving_front)
  */
 bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 {
-	Train *first = v->First();
-	Train *prev;
-	bool direction_changed = false; // has direction of any part changed?
-
-	/* For every vehicle after and including the given vehicle */
-	for (prev = v->GetMovingPrev(); v != nomove; prev = v, v = v->GetMovingNext()) {
-		DiagDirection enterdir = DiagDirection::Begin;
-		bool update_signals_crossing = false; // will we update signals or crossing state?
-
-		GetNewVehiclePosResult gp = GetNewVehiclePos(v);
-		if (v->track != Track::Wormhole) {
-			/* Not inside tunnel */
-			if (gp.old_tile == gp.new_tile) {
-				/* Staying in the old tile */
-				if (v->track == Track::Depot) {
-					/* Inside depot */
-					gp.x = v->x_pos;
-					gp.y = v->y_pos;
-				} else {
-					/* Not inside depot */
-
-					/* Reverse when we are at the end of the track already, do not move to the new position */
-					if (v->IsMovingFront() && !TrainCheckIfLineEnds(v, reverse)) return false;
-
-					auto vets = VehicleEnterTile(v, gp.new_tile, gp.x, gp.y);
-					if (vets.Test(VehicleEnterTileState::CannotEnter)) {
-						goto invalid_rail;
-					}
-					if (vets.Test(VehicleEnterTileState::EnteredStation)) {
-						/* The new position is the end of the platform */
-						TrainEnterStation(first, GetStationIndex(gp.new_tile));
-					}
-				}
-			} else {
-				/* A new tile is about to be entered. */
-
-				/* Determine what direction we're entering the new tile from */
-				enterdir = DiagdirBetweenTiles(gp.old_tile, gp.new_tile);
-				assert(IsValidDiagDirection(enterdir));
-
-				/* Get the status of the tracks in the new tile and mask
-				 * away the bits that aren't reachable. */
-				TrackStatus ts = GetTileTrackStatus(gp.new_tile, TransportType::Rail, RoadTramType::Invalid, ReverseDiagDir(enterdir));
-				TrackdirBits reachable_trackdirs = DiagdirReachesTrackdirs(enterdir);
-
-				TrackdirBits trackdirbits = ts.trackdirs & reachable_trackdirs;
-				TrackBits red_signals = TrackdirBitsToTrackBits(ts.signals & reachable_trackdirs);
-
-				TrackBits bits = TrackdirBitsToTrackBits(trackdirbits);
-				if (Rail90DegTurnDisallowed(GetTileRailType(gp.old_tile), GetTileRailType(gp.new_tile)) && prev == nullptr) {
-					/* We allow wagons to make 90 deg turns, because forbid_90_deg
-					 * can be switched on halfway a turn */
-					bits.Reset(TrackCrossesTracks(FindFirstTrack(v->track)));
-				}
-
-				if (bits.None()) goto invalid_rail;
-
-				/* Check if the new tile constrains tracks that are compatible
-				 * with the current train, if not, bail out. */
-				if (!CheckCompatibleRail(v->First(), gp.new_tile, v->IsMovingFront())) goto invalid_rail;
-
-				TrackBits chosen_track;
-				if (v->IsMovingFront()) {
-					/* Currently the locomotive is active. Determine which one of the
-					 * available tracks to choose */
-					chosen_track = ChooseTrainTrack(first, gp.new_tile, enterdir, bits, false, nullptr, true);
-					assert(chosen_track.Any(bits | GetReservedTrackbits(gp.new_tile)));
-
-					if (first->force_proceed != TFP_NONE && IsPlainRailTile(gp.new_tile) && HasSignals(gp.new_tile)) {
-						/* For each signal we find decrease the counter by one.
-						 * We start at two, so the first signal we pass decreases
-						 * this to one, then if we reach the next signal it is
-						 * decreased to zero and we won't pass that new signal. */
-						Trackdir dir = FindFirstTrackdir(trackdirbits);
-						if (HasSignalOnTrackdir(gp.new_tile, dir) ||
-								(HasSignalOnTrackdir(gp.new_tile, ReverseTrackdir(dir)) &&
-								GetSignalType(gp.new_tile, TrackdirToTrack(dir)) != SignalType::Path)) {
-							/* However, we do not want to be stopped by PBS signals
-							 * entered via the back. */
-							first->force_proceed = (first->force_proceed == TFP_SIGNAL) ? TFP_STUCK : TFP_NONE;
-							InvalidateWindowData(WindowClass::VehicleView, first->index);
-						}
-					}
-
-					/* Check if it's a red signal and that force proceed is not clicked. */
-					if (red_signals.Any(chosen_track) && first->force_proceed == TFP_NONE) {
-						/* In front of a red signal */
-						Trackdir i = FindFirstTrackdir(trackdirbits);
-
-						/* Don't handle stuck trains here. */
-						if (first->flags.Test(VehicleRailFlag::Stuck)) return false;
-
-						if (!HasSignalOnTrackdir(gp.new_tile, ReverseTrackdir(i))) {
-							first->cur_speed = 0;
-							first->subspeed = 0;
-							first->progress = 255; // make sure that every bit of acceleration will hit the signal again, so speed stays 0.
-							if (!_settings_game.pf.reverse_at_signals || ++first->wait_counter < _settings_game.pf.wait_oneway_signal * Ticks::DAY_TICKS * 2) return false;
-						} else if (HasSignalOnTrackdir(gp.new_tile, i)) {
-							first->cur_speed = 0;
-							first->subspeed = 0;
-							first->progress = 255; // make sure that every bit of acceleration will hit the signal again, so speed stays 0.
-							if (!_settings_game.pf.reverse_at_signals || ++first->wait_counter < _settings_game.pf.wait_twoway_signal * Ticks::DAY_TICKS * 2) {
-								DiagDirection exitdir = TrackdirToExitdir(i);
-								TileIndex o_tile = TileAddByDiagDir(gp.new_tile, exitdir);
-
-								exitdir = ReverseDiagDir(exitdir);
-
-								/* check if a train is waiting on the other side */
-								if (!HasVehicleOnTile(o_tile, [&exitdir](const Vehicle *u) {
-										if (u->type != VehicleType::Train || u->vehstatus.Test(VehState::Crashed)) return false;
-										const Train *t = Train::From(u);
-
-										/* not front engine of a train, inside wormhole or depot, crashed */
-										if (!t->IsFrontEngine() || t->track.Any({Track::Wormhole, Track::Depot})) return false;
-
-										if (t->cur_speed > 5 || VehicleExitDir(t->direction, t->track) != exitdir) return false;
-
-										return true;
-									})) return false;
-							}
-						}
-
-						/* If we would reverse but are currently in a PBS block and
-						 * reversing of stuck trains is disabled, don't reverse.
-						 * This does not apply if the reason for reversing is a one-way
-						 * signal blocking us, because a train would then be stuck forever. */
-						if (!_settings_game.pf.reverse_at_signals && !HasOnewaySignalBlockingTrackdir(gp.new_tile, i) &&
-								UpdateSignalsOnSegment(v->tile, enterdir, v->owner) == SigSegState::Path) {
-							first->wait_counter = 0;
-							return false;
-						}
-						goto reverse_train_direction;
-					} else {
-						TryReserveRailTrack(gp.new_tile, TrackBitsToTrack(chosen_track), false);
-					}
-				} else {
-					/* The wagon is active, simply follow the prev vehicle. */
-					if (prev->tile == gp.new_tile) {
-						/* Choose the same track as prev */
-						if (prev->track == Track::Wormhole) {
-							/* Vehicles entering tunnels enter the wormhole earlier than for bridges.
-							 * However, just choose the track into the wormhole. */
-							assert(IsTunnel(prev->tile));
-							chosen_track = bits;
-						} else {
-							chosen_track = prev->track;
-						}
-					} else {
-						/* Choose the track that leads to the tile where prev is.
-						 * This case is active if 'prev' is already on the second next tile, when 'v' just enters the next tile.
-						 * I.e. when the tile between them has only space for a single vehicle like
-						 *  1) horizontal/vertical track tiles and
-						 *  2) some orientations of tunnel entries, where the vehicle is already inside the wormhole at 8/16 from the tile edge.
-						 *     Is also the train just reversing, the wagon inside the tunnel is 'on' the tile of the opposite tunnel entry.
-						 */
-						static const DiagDirectionIndexArray<DiagDirectionIndexArray<TrackBits>> _connecting_track{{{
-							{{{Track::X,     Track::Lower, {},           Track::Left }}},
-							{{{Track::Upper, Track::Y,     Track::Left,  {}          }}},
-							{{{{},           Track::Right, Track::X,     Track::Upper}}},
-							{{{Track::Right, {},           Track::Lower, Track::Y    }}}
-						}}};
-						DiagDirection exitdir = DiagdirBetweenTiles(gp.new_tile, prev->tile);
-						assert(IsValidDiagDirection(exitdir));
-						chosen_track = _connecting_track[enterdir][exitdir];
-					}
-					chosen_track &= bits;
-				}
-
-				/* Update XY to reflect the entrance to the new tile, and select the direction to use */
-				Direction chosen_dir = VehicleEnterTileCoordinates(gp, enterdir, TrackBitsToTrack(chosen_track));
-
-				/* Call the landscape function and tell it that the vehicle entered the tile */
-				auto vets = VehicleEnterTile(v, gp.new_tile, gp.x, gp.y);
-				if (vets.Test(VehicleEnterTileState::CannotEnter)) {
-					goto invalid_rail;
-				}
-
-				if (!vets.Test(VehicleEnterTileState::EnteredWormhole)) {
-					Track track = FindFirstTrack(chosen_track);
-					Trackdir tdir = TrackDirectionToTrackdir(track, chosen_dir);
-					if (v->IsMovingFront() && HasPbsSignalOnTrackdir(gp.new_tile, tdir)) {
-						SetSignalStateByTrackdir(gp.new_tile, tdir, SignalState::Red);
-						MarkTileDirtyByTile(gp.new_tile);
-					}
-
-					/* Clear any track reservation when the last vehicle leaves the tile */
-					if (v->GetMovingNext() == nullptr) ClearPathReservation(v, v->tile, v->GetVehicleTrackdir());
-
-					v->tile = gp.new_tile;
-
-					if (GetTileRailType(gp.new_tile) != GetTileRailType(gp.old_tile)) {
-						first->ConsistChanged(CCF_TRACK);
-					}
-
-					v->track = chosen_track;
-					assert(v->track.Any());
-				}
-
-				/* We need to update signal status, but after the vehicle position hash
-				 * has been updated by UpdateInclination() */
-				update_signals_crossing = true;
-
-				if (chosen_dir != v->GetMovingDirection()) {
-					if (prev == nullptr && _settings_game.vehicle.train_acceleration_model == AccelerationModel::Original) {
-						const AccelerationSlowdownParams *asp = &_accel_slowdown[static_cast<int>(v->GetAccelerationType())];
-						DirDiff diff = DirDifference(v->direction, chosen_dir);
-						v->cur_speed -= (diff == DirDiff::Right45 || diff == DirDiff::Left45 ? asp->small_turn : asp->large_turn) * v->cur_speed >> 8;
-					}
-					direction_changed = true;
-					v->SetMovingDirection(chosen_dir);
-				}
-
-				if (v->IsMovingFront()) {
-					first->wait_counter = 0;
-
-					/* If we are approaching a crossing that is reserved, play the sound now. */
-					TileIndex crossing = TrainApproachingCrossingTile(v); // We know we are the moving front, so we can check v.
-					if (crossing != INVALID_TILE && HasCrossingReservation(crossing) && _settings_client.sound.ambient) SndPlayTileFx(SND_0E_LEVEL_CROSSING, crossing);
-
-					/* Always try to extend the reservation when entering a tile. */
-					CheckNextTrainTile(first);
-				}
-
-				if (vets.Test(VehicleEnterTileState::EnteredStation)) {
-					/* The new position is the location where we want to stop */
-					TrainEnterStation(first, GetStationIndex(gp.new_tile));
-				}
-			}
-		} else {
-			if (IsTileType(gp.new_tile, TileType::TunnelBridge) && VehicleEnterTile(v, gp.new_tile, gp.x, gp.y).Test(VehicleEnterTileState::EnteredWormhole)) {
-				/* Perform look-ahead on tunnel exit. */
-				if (v->IsMovingFront()) {
-					TryReserveRailTrack(gp.new_tile, DiagDirToDiagTrack(GetTunnelBridgeDirection(gp.new_tile)));
-					CheckNextTrainTile(first);
-				}
-				/* Prevent v->UpdateInclination() being called with wrong parameters.
-				 * This could happen if the train was reversed inside the tunnel/bridge. */
-				if (gp.old_tile == gp.new_tile) {
-					gp.old_tile = GetOtherTunnelBridgeEnd(gp.old_tile);
-				}
-			} else {
-				v->x_pos = gp.x;
-				v->y_pos = gp.y;
-				v->UpdatePosition();
-				if (!v->vehstatus.Test(VehState::Hidden)) v->Vehicle::UpdateViewport(true);
-				continue;
-			}
-		}
-
-		/* update image of train, as well as delta XY */
-		v->UpdateDeltaXY();
-
-		v->x_pos = gp.x;
-		v->y_pos = gp.y;
-		v->UpdatePosition();
-
-		/* update the Z position of the vehicle */
-		int old_z = v->UpdateInclination(gp.new_tile != gp.old_tile, false);
-
-		if (prev == nullptr) {
-			/* This is the first vehicle in the train */
-			AffectSpeedByZChange(first, v->z_pos - old_z);
-		}
-
-		if (update_signals_crossing) {
-			if (v->IsMovingFront()) {
-				if (TrainMovedChangeSignals(gp.new_tile, enterdir)) {
-					/* We are entering a block with PBS signals right now, but
-					 * not through a PBS signal. This means we don't have a
-					 * reservation right now. As a conventional signal will only
-					 * ever be green if no other train is in the block, getting
-					 * a path should always be possible. If the player built
-					 * such a strange network that it is not possible, the train
-					 * will be marked as stuck and the player has to deal with
-					 * the problem. */
-					if ((!HasReservedTracks(gp.new_tile, v->track) &&
-							!TryReserveRailTrack(gp.new_tile, FindFirstTrack(v->track))) ||
-							!TryPathReserve(first)) {
-						MarkTrainAsStuck(first);
-					}
-				}
-			}
-
-			/* Signals can only change when the first
-			 * (above) or the last vehicle moves. */
-			if (v->GetMovingNext() == nullptr) {
-				TrainMovedChangeSignals(gp.old_tile, ReverseDiagDir(enterdir));
-				if (IsLevelCrossingTile(gp.old_tile)) UpdateLevelCrossing(gp.old_tile);
-			}
-		}
-
-		/* Do not check on every tick to save some computing time. */
-		if (v->IsMovingFront() && first->tick_counter % _settings_game.pf.path_backoff_interval == 0) CheckNextTrainTile(first);
-	}
-
-	if (direction_changed) first->tcache.cached_max_curve_speed = first->GetCurveSpeedLimit();
-
-	return true;
-
-invalid_rail:
-	/* We've reached end of line?? */
-	if (prev != nullptr) FatalError("Disconnecting train");
-
-reverse_train_direction:
-	if (reverse) {
-		first->wait_counter = 0;
-		first->cur_speed = 0;
-		first->subspeed = 0;
-		ReverseTrainDirection(first);
-	}
-
-	return false;
+	return rttd_train_controller(&_train_host, v, nomove, reverse);
 }
 
 static bool IsRailStationPlatformOccupied(TileIndex tile)

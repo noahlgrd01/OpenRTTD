@@ -2,7 +2,7 @@
 # This file is part of OpenRTTD; GPL-2.0-only, see COPYING.md.
 #
 # Play games with the test AI (bus lines with a feeder transferring cargo, special unload and full load orders,
-# an air route and freight train lines) in both builds; the AI log and the savegames
+# an air route, freight train lines and a ship line) in both builds; the AI log and the savegames
 # must be identical. This exercises companies, stations, vehicles, orders, pathfinding and cargo.
 #
 # Usage: ai_game.sh <reference-openttd> <openrttd-openttd> [ticks] [workdir] [seed...]

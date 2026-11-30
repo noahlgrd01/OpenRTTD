@@ -94,10 +94,9 @@ struct TrainCache {
 /**
  * 'Train' is either a loco or a wagon.
  */
-struct Train final : public GroundVehicle<Train, VehicleType::Train> {
+struct Train final : public GroundVehicle<Train, VehicleType::Train>, RttdTrainMotion {
 	VehicleRailFlags flags{}; ///< Which flags has this train currently set. @see VehicleRailFlag for more details.
 	uint16_t crash_anim_pos = 0; ///< Crash animation counter.
-	uint16_t wait_counter = 0; ///< Ticks waiting in front of a signal, ticks being stuck or a counter for forced proceeding through signals.
 
 	TrainCache tcache{}; ///< Set of cached variables, recalculated on load and each time a vehicle is added to/removed from the consist.
 
@@ -107,7 +106,6 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	RailTypes compatible_railtypes{}; ///< With which rail types the train is compatible.
 	RailTypes railtypes{}; ///< On which rail types the train can run.
 
-	TrackBits track{}; ///< On which track the train currently is.
 	TrainForceProceeding force_proceed{}; ///< How the train should behave when it encounters next obstacle.
 
 	/** Create new Train object. @copydoc GroundVehicle::GroundVehicle */

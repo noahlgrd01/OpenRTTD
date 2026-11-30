@@ -12,6 +12,7 @@
 
 #include "../tile_type.h"
 #include "../direction_type.h"
+#include "../track_type.h"
 
 /**
  * Where a vehicle is and how fast it moves. Vehicle inherits from it, so C++ uses the fields by their usual
@@ -39,6 +40,22 @@ struct RttdRoadVehicleMotion {
 	uint8_t reverse_ctr = 0;
 };
 
+/** The movement state of a train; Train inherits from it. Layout identical to `TrainMotion`. */
+struct RttdTrainMotion {
+	uint16_t wait_counter = 0; ///< Ticks waiting in front of a signal, ticks being stuck or a counter for forced proceeding through signals.
+	TrackBits track{}; ///< On which track the train currently is.
+};
+
+/** The movement state of a ship; Ship inherits from it. Layout identical to `ShipMotion`. */
+struct RttdShipMotion {
+	int16_t rotation_x_pos = 0; ///< NOSAVE: X Position before rotation.
+	int16_t rotation_y_pos = 0; ///< NOSAVE: Y Position before rotation.
+	TrackBits state{}; ///< The "track" the ship is following.
+	Direction rotation = Direction::Invalid; ///< Visible direction.
+};
+
+static_assert(sizeof(RttdShipMotion) == 6);
+static_assert(sizeof(RttdTrainMotion) == 4);
 static_assert(sizeof(RttdVehicleMotion) == 24);
 static_assert(offsetof(RttdVehicleMotion, tile) == 0 && offsetof(RttdVehicleMotion, x_pos) == 4 && offsetof(RttdVehicleMotion, cur_speed) == 16 && offsetof(RttdVehicleMotion, progress) == 20);
 static_assert(offsetof(RttdRoadVehicleMotion, state) == 4 && offsetof(RttdRoadVehicleMotion, reverse_ctr) == 8);

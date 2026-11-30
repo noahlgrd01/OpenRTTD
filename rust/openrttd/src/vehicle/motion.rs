@@ -37,6 +37,29 @@ pub struct RoadVehicleMotion {
     pub reverse_ctr: u8,
 }
 
+/// The movement state of a train; layout identical to `RttdTrainMotion`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrainMotion {
+    pub wait_counter: u16,
+    /// `TrackBits`.
+    pub track: u8,
+}
+
+/// The movement state of a ship; layout identical to `RttdShipMotion`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShipMotion {
+    pub rotation_x_pos: i16,
+    pub rotation_y_pos: i16,
+    /// `TrackBits`.
+    pub state: u8,
+    /// Visible direction.
+    pub rotation: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<ShipMotion>() == 6);
+const _: () = assert!(std::mem::size_of::<TrainMotion>() == 4);
 const _: () = assert!(std::mem::size_of::<VehicleMotion>() == 24);
 const _: () = assert!(std::mem::size_of::<RoadVehicleMotion>() == 10);
 const _: () = assert!(std::mem::offset_of!(VehicleMotion, cur_speed) == 16 && std::mem::offset_of!(VehicleMotion, progress) == 20);
