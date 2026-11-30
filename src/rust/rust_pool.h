@@ -48,6 +48,8 @@ template <class Titem, typename Tindex, const RttdPoolOps &Tops>
 struct RustPoolItem {
 	const Tindex index; ///< Index of this pool item.
 
+	using Pool = RttdPoolOps; ///< The pool type, like Pool::PoolItem::Pool (required by the savegame code for references).
+
 	RustPoolItem(Tindex index) : index(index) {}
 
 	/** Use Create or CreateAtIndex instead. */

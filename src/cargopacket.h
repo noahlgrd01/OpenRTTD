@@ -11,6 +11,7 @@
 #define CARGOPACKET_H
 
 #include "core/pool_type.hpp"
+#include "rust/rust_pool.h"
 #include "economy_type.h"
 #include "station_type.h"
 #include "order_type.h"
@@ -23,10 +24,13 @@
 using CargoPacketID = PoolID<uint32_t, struct CargoPacketIDTag, 0xFFF000, 0xFFFFFF>;
 struct CargoPacket;
 
-/** Type of the pool for cargo packets for a little over 16 million packets. */
-using CargoPacketPool = Pool<CargoPacket, CargoPacketID, 1024, PoolType::Normal, true>;
-/** The actual pool with cargo packets. */
-extern CargoPacketPool _cargopacket_pool;
+extern "C" {
+	uint32_t rttd_cargopacket_distance(const struct CargoPacket *cp, uint32_t current_tile);
+	bool rttd_cargopacket_mergeable(const struct CargoPacket *cp1, const struct CargoPacket *cp2);
+}
+
+/** The pool of cargo packets for a little over 16 million packets; its storage is owned by Rust (rust/openrttd/src/objects/cargopacket.rs). */
+extern const RttdPoolOps _cargopacket_pool;
 
 struct GoodsEntry; // forward-declare for Stage() and RerouteStalePackets()
 
@@ -37,7 +41,8 @@ extern SaveLoadTable GetCargoPacketDesc();
 /**
  * Container for cargo from the same location and time.
  */
-struct CargoPacket : CargoPacketPool::PoolItem<&_cargopacket_pool> {
+/** A packet of cargo. The layout must match objects::cargopacket::CargoPacket in Rust. */
+struct CargoPacket : RustPoolItem<CargoPacket, CargoPacketID, _cargopacket_pool> {
 private:
 	uint16_t count = 0; ///< The amount of cargo in this packet.
 	uint16_t periods_in_transit = 0; ///< Amount of cargo aging periods this packet has been in transit.
@@ -49,9 +54,7 @@ private:
 
 	Source source{Source::Invalid, SourceType::Industry}; ///< Source of the cargo
 
-#ifdef WITH_ASSERT
-	bool in_vehicle = false; ///< NOSAVE: Whether this cargo is in a vehicle or not.
-#endif /* WITH_ASSERT */
+	bool in_vehicle = false; ///< NOSAVE: Whether this cargo is in a vehicle or not; always present to match the Rust layout.
 
 	StationID first_station = StationID::Invalid(); ///< The station where the cargo came from first.
 	StationID next_hop = StationID::Invalid(); ///< Station where the cargo wants to go next.
@@ -62,6 +65,8 @@ private:
 	friend class StationCargoList;
 	/** We want this to be saved, right? */
 	friend SaveLoadTable GetCargoPacketDesc();
+	/** Checks the layout against the Rust definition. */
+	friend struct CargoPacketLayout;
 public:
 	/** Maximum number of items in a single cargo packet. */
 	static const uint16_t MAX_COUNT = UINT16_MAX;
@@ -214,32 +219,9 @@ public:
 		assert(this->in_vehicle);
 #endif /* WITH_ASSERT */
 
-		/* Distance is always requested when the cargo is still inside the
-		 * vehicle. So first finish the calculation for travelled to
-		 * become a vector. */
-		auto local_travelled = travelled;
-		local_travelled.x -= TileX(current_tile);
-		local_travelled.y -= TileY(current_tile);
-
-		/* Cargo-movement is a vector that indicates how much the cargo has
-		 * actually traveled in a vehicle. This is the distance you get paid
-		 * for. However, one could construct a route where this vector would
-		 * be really long. To not overpay the player, cap out at the distance
-		 * between source and destination.
-		 *
-		 * This way of calculating is to counter people moving cargo for free
-		 * and instantly in stations, where you deliver it in one part of the
-		 * station and pick it up in another. By using the actual distance
-		 * traveled in a vehicle, using this trick doesn't give you more money.
-		 *
-		 * However, especially in large networks with large transfer station,
-		 * etc, one could actually make the route a lot longer. In that case,
-		 * use the actual distance between source and destination.
-		 */
-
-		uint distance_travelled = abs(local_travelled.x) + abs(local_travelled.y);
-		uint distance_source_dest = DistanceManhattan(this->source_xy, current_tile);
-		return std::min(distance_travelled, distance_source_dest);
+		/* The travelled vector, capped by the distance between source and destination, is computed by
+		 * Rust: rust/openrttd/src/objects/cargopacket.rs. */
+		return rttd_cargopacket_distance(this, current_tile.base());
 	}
 
 	/**
@@ -259,10 +241,7 @@ public:
 	 */
 	static bool AreMergable(const CargoPacket *cp1, const CargoPacket *cp2)
 	{
-		return cp1->source_xy == cp2->source_xy &&
-				cp1->periods_in_transit == cp2->periods_in_transit &&
-				cp1->first_station == cp2->first_station &&
-				cp1->source == cp2->source;
+		return rttd_cargopacket_mergeable(cp1, cp2);
 	}
 
 	static void InvalidateAllFrom(Source src);

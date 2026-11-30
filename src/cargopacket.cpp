@@ -17,15 +17,48 @@
 
 #include "safeguards.h"
 
-/* Initialize the cargopacket-pool */
-CargoPacketPool _cargopacket_pool("CargoPacket");
-INSTANTIATE_POOL_METHODS(CargoPacket)
+extern "C" {
+	void *rttd_cargopacket_get(size_t index);
+	size_t rttd_cargopacket_pool_size();
+	size_t rttd_cargopacket_num_items();
+	bool rttd_cargopacket_can_allocate(size_t n);
+	void *rttd_cargopacket_insert(size_t *index);
+	void *rttd_cargopacket_insert_at(size_t index);
+	void rttd_cargopacket_remove(size_t index);
+	void rttd_cargopacket_clean();
+	void rttd_cargopacket_reduce(CargoPacket *cp, uint32_t count);
+	CargoPacket *rttd_cargopacket_split(CargoPacket *cp, uint32_t new_size);
+	void rttd_cargopacket_merge(CargoPacket *cp, CargoPacket *other);
+	void rttd_cargopacket_invalidate_source(Source src);
+	void rttd_cargopacket_invalidate_station(uint16_t sid);
+}
+
+/** Pool for the cargo packets, owned by Rust. */
+extern const RttdPoolOps _cargopacket_pool{"CargoPacket", CargoPacketID::End().base(), rttd_cargopacket_get, rttd_cargopacket_pool_size, rttd_cargopacket_num_items,
+		rttd_cargopacket_can_allocate, rttd_cargopacket_insert, rttd_cargopacket_insert_at, rttd_cargopacket_remove, rttd_cargopacket_clean};
+static RustPoolCleaner _cargopacket_pool_cleaner(_cargopacket_pool); ///< Cleans the cargo packets with the other pools.
+
+static_assert(std::is_trivially_destructible_v<CargoPacket> && sizeof(CargoPacket) == 40);
+#if defined(__GNUC__) || defined(__clang__)
+#	pragma GCC diagnostic push
+#	pragma GCC diagnostic ignored "-Winvalid-offsetof"
+#endif
+/** Checks the layout of CargoPacket against objects::cargopacket::CargoPacket in Rust. */
+struct CargoPacketLayout {
+	static_assert(offsetof(CargoPacket, index) == 0 && offsetof(CargoPacket, count) == 4 && offsetof(CargoPacket, periods_in_transit) == 6);
+	static_assert(offsetof(CargoPacket, feeder_share) == 8 && offsetof(CargoPacket, source_xy) == 16 && offsetof(CargoPacket, travelled) == 20);
+	static_assert(offsetof(CargoPacket, source) == 24 && offsetof(CargoPacket, in_vehicle) == 28 && offsetof(CargoPacket, first_station) == 30);
+	static_assert(offsetof(CargoPacket, next_hop) == 32, "Layout must match objects::cargopacket::CargoPacket in Rust");
+};
+#if defined(__GNUC__) || defined(__clang__)
+#	pragma GCC diagnostic pop
+#endif
 
 /**
  * Create a new packet for savegame loading.
  * @param index Index into the cargo packet pool.
  */
-CargoPacket::CargoPacket(CargoPacketID index) : CargoPacketPool::PoolItem<&_cargopacket_pool>(index)
+CargoPacket::CargoPacket(CargoPacketID index) : RustPoolItem<CargoPacket, CargoPacketID, _cargopacket_pool>(index)
 {
 }
 
@@ -39,7 +72,7 @@ CargoPacket::CargoPacket(CargoPacketID index) : CargoPacketPool::PoolItem<&_carg
  * @pre count != 0
  */
 CargoPacket::CargoPacket(CargoPacketID index, StationID first_station,uint16_t count, Source source) :
-		CargoPacketPool::PoolItem<&_cargopacket_pool>(index),
+		RustPoolItem<CargoPacket, CargoPacketID, _cargopacket_pool>(index),
 		count(count),
 		source(source),
 		first_station(first_station)
@@ -58,7 +91,7 @@ CargoPacket::CargoPacket(CargoPacketID index, StationID first_station,uint16_t c
  * @param feeder_share       Feeder share the packet has already accumulated.
  */
 CargoPacket::CargoPacket(CargoPacketID index, uint16_t count, uint16_t periods_in_transit, StationID first_station, TileIndex source_xy, Money feeder_share) :
-		CargoPacketPool::PoolItem<&_cargopacket_pool>(index),
+		RustPoolItem<CargoPacket, CargoPacketID, _cargopacket_pool>(index),
 		count(count),
 		periods_in_transit(periods_in_transit),
 		feeder_share(feeder_share),
@@ -77,16 +110,14 @@ CargoPacket::CargoPacket(CargoPacketID index, uint16_t count, uint16_t periods_i
  * @param original      The original packet we are splitting.
  */
 CargoPacket::CargoPacket(CargoPacketID index, uint16_t count, Money feeder_share, CargoPacket &original) :
-		CargoPacketPool::PoolItem<&_cargopacket_pool>(index),
+		RustPoolItem<CargoPacket, CargoPacketID, _cargopacket_pool>(index),
 		count(count),
 		periods_in_transit(original.periods_in_transit),
 		feeder_share(feeder_share),
 		source_xy(original.source_xy),
 		travelled(original.travelled),
 		source(original.source),
-#ifdef WITH_ASSERT
 		in_vehicle(original.in_vehicle),
-#endif /* WITH_ASSERT */
 		first_station(original.first_station),
 		next_hop(original.next_hop)
 {
@@ -100,13 +131,7 @@ CargoPacket::CargoPacket(CargoPacketID index, uint16_t count, Money feeder_share
  */
 CargoPacket *CargoPacket::Split(uint new_size)
 {
-	if (!CargoPacket::CanAllocateItem()) return nullptr;
-
-	Money fs = this->GetFeederShare(new_size);
-	CargoPacket *cp_new = CargoPacket::Create(new_size, fs, *this);
-	this->feeder_share -= fs;
-	this->count -= new_size;
-	return cp_new;
+	return rttd_cargopacket_split(this, new_size);
 }
 
 /**
@@ -115,9 +140,7 @@ CargoPacket *CargoPacket::Split(uint new_size)
  */
 void CargoPacket::Merge(CargoPacket *cp)
 {
-	this->count += cp->count;
-	this->feeder_share += cp->feeder_share;
-	delete cp;
+	rttd_cargopacket_merge(this, cp);
 }
 
 /**
@@ -127,8 +150,7 @@ void CargoPacket::Merge(CargoPacket *cp)
 void CargoPacket::Reduce(uint count)
 {
 	assert(count < this->count);
-	this->feeder_share -= this->GetFeederShare(count);
-	this->count -= count;
+	rttd_cargopacket_reduce(this, count);
 }
 
 /**
@@ -137,9 +159,7 @@ void CargoPacket::Reduce(uint count)
  */
 /* static */ void CargoPacket::InvalidateAllFrom(Source src)
 {
-	for (CargoPacket *cp : CargoPacket::Iterate()) {
-		if (cp->source == src) cp->source.MakeInvalid();
-	}
+	rttd_cargopacket_invalidate_source(src);
 }
 
 /**
@@ -148,9 +168,7 @@ void CargoPacket::Reduce(uint count)
  */
 /* static */ void CargoPacket::InvalidateAllFrom(StationID sid)
 {
-	for (CargoPacket *cp : CargoPacket::Iterate()) {
-		if (cp->first_station == sid) cp->first_station = StationID::Invalid();
-	}
+	rttd_cargopacket_invalidate_station(sid.base());
 }
 
 /*
