@@ -75,7 +75,7 @@ function TestAI::BuildDepot(town)
 /** A line served by vehicles of `engine` between the stations at tiles a and b, with order flags fa and fb. */
 function TestAI::NewLine(kind, depot, a, b, fa, fb, engine)
 {
-	local line = {kind = kind, depot = depot, a = a, b = b, fa = fa, fb = fb, vehicles = [], engine = engine, wagon = null, cargo = Passengers(), max = 6};
+	local line = {kind = kind, depot = depot, a = a, b = b, fa = fa, fb = fb, vehicles = [], engine = engine, wagon = null, cargo = Passengers(), max = 6, refit_a = null, refit_b = null};
 	lines.append(line);
 	return line;
 }
@@ -103,6 +103,8 @@ function TestAI::AddVehicle(line)
 	if (line.vehicles.len() == 0) {
 		if (!AIOrder.AppendOrder(v, line.a, line.fa)) Log("order failed: " + AIError.GetLastErrorString());
 		if (!AIOrder.AppendOrder(v, line.b, line.fb)) Log("order failed: " + AIError.GetLastErrorString());
+		if (line.refit_a != null && !AIOrder.SetOrderRefit(v, 0, line.refit_a)) Log("refit order failed: " + AIError.GetLastErrorString());
+		if (line.refit_b != null && !AIOrder.SetOrderRefit(v, 1, line.refit_b)) Log("refit order failed: " + AIError.GetLastErrorString());
 	} else {
 		AIOrder.ShareOrders(v, line.vehicles[0]);
 	}
@@ -162,6 +164,8 @@ function TestAI::AirRoute(t1, t2)
 	local engine = PickEngine(AIVehicle.VT_AIR, Passengers(), true);
 	if (engine == null) { Log("no plane"); return; }
 	local line = NewLine("air", AIAirport.GetHangarOfAirport(a), a, b, AIOrder.OF_NONE, AIOrder.OF_NONE, engine);
+	/* A refit order at the second airport (the default planes cannot refit there, but the station refit runs). */
+	foreach (c, _ in AICargoList()) if (AICargo.HasCargoClass(c, AICargo.CC_MAIL)) line.refit_b = c;
 	Log("air route " + AITown.GetName(t1) + " - " + AITown.GetName(t2) + ": " + a + " " + b);
 	AddVehicle(line); AddVehicle(line);
 }
@@ -307,6 +311,7 @@ function TestAI::BuildRailLine(i, j, cargo)
 	line.wagon = trains[1];
 	line.cargo = cargo;
 	line.max = 1;
+	line.refit_a = AICargo.CT_AUTO_REFIT;
 	rail_lines++;
 	Log("rail line " + AIIndustry.GetName(i) + " - " + AIIndustry.GetName(j) + " cargo " + AICargo.GetCargoLabel(cargo) + ": " + src + " " + dst + " depot " + depot + " length " + path.len());
 	AddVehicle(line);

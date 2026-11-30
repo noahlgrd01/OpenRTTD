@@ -1286,138 +1286,74 @@ static uint GetLoadAmount(Vehicle *v)
 }
 
 /**
- * Iterate the articulated parts of a vehicle, also considering the special cases of "normal"
- * aircraft and double headed trains. Apply an action to each vehicle and immediately return false
- * if that action does so. Otherwise return true.
- * @tparam Taction Class of action to be applied. Must implement bool operator()([const] Vehicle *).
- * @param v First articulated part.
- * @param action Instance of Taction.
- * @return false if any of the action invocations returned false, true otherwise.
+ * Snapshot of a consist for the Rust loading code.
+ * @param front First vehicle of the consist.
+ * @param find Vehicle whose index is stored in \p index.
+ * @param[out] index Index of \p find.
+ * @return The parts, valid until the next call.
  */
-template <class Taction>
-bool IterateVehicleParts(Vehicle *v, Taction action)
+static std::span<const RttdConsistPart> ConsistParts(const Vehicle *front, const Vehicle *find = nullptr, size_t *index = nullptr)
 {
-	for (Vehicle *w = v; w != nullptr;
-			w = w->HasArticulatedPart() ? w->GetNextArticulatedPart() : nullptr) {
-		if (!action(w)) return false;
-		if (w->type == VehicleType::Train) {
-			Train *train = Train::From(w);
-			if (train->IsMultiheaded() && !action(train->other_multiheaded_part)) return false;
+	static std::vector<RttdConsistPart> parts;
+	static std::vector<const Vehicle *> vehicles;
+	parts.clear();
+	vehicles.clear();
+	for (const Vehicle *v = front; v != nullptr; v = v->Next()) {
+		if (v == find) *index = parts.size();
+		RttdConsistPart &p = parts.emplace_back();
+		vehicles.push_back(v);
+		p.cargo = const_cast<Vehicle *>(v)->cargo.Raw();
+		p.tile = v->GetCargoTile().base();
+		p.other_multihead = -1;
+		p.refit_mask = EngInfo(v->engine_type)->refit_mask.base();
+		p.cargo_cap = v->cargo_cap;
+		p.cargo_type = v->cargo_type;
+		p.flags = 0;
+		if (v->IsArticulatedPart()) p.flags |= RTTD_PART_ARTICULATED;
+		if (v->HasArticulatedPart()) p.flags |= RTTD_PART_HAS_ARTICULATED;
+		if (v->type == VehicleType::Train) {
+			p.flags |= RTTD_PART_TRAIN;
+			if (Train::From(v)->IsRearDualheaded()) p.flags |= RTTD_PART_REAR_DUALHEADED;
+		}
+		if (v->type == VehicleType::Aircraft) {
+			p.flags |= RTTD_PART_AIRCRAFT;
+			if (Aircraft::From(v)->IsNormalAircraft()) p.flags |= RTTD_PART_NORMAL_AIRCRAFT;
 		}
 	}
-	if (v->type == VehicleType::Aircraft && Aircraft::From(v)->IsNormalAircraft()) return action(v->Next());
-	return true;
+	/* Link the heads of multiheaded engines. */
+	for (size_t i = 0; i < vehicles.size(); i++) {
+		if (vehicles[i]->type != VehicleType::Train || !Train::From(vehicles[i])->IsMultiheaded()) continue;
+		const Vehicle *other = Train::From(vehicles[i])->other_multiheaded_part;
+		for (size_t j = 0; j < vehicles.size(); j++) {
+			if (vehicles[j] == other) parts[i].other_multihead = static_cast<int32_t>(j);
+		}
+	}
+	return parts;
+}
+
+/** The cargo list of a station for a cargo type, created when missing; for the Rust loading code. */
+static RttdStationCargoList *StationGoodsList(void *ctx, uint8_t cargo)
+{
+	return static_cast<Station *>(ctx)->goods[cargo].GetOrCreateData().cargo.Raw();
 }
 
 /**
- * Action to check if a vehicle has no stored cargo.
+ * Run a step of the station refit on the parts of the (articulated) vehicle \p v.
+ * @return For RttdRefitStep::IsEmpty, whether all parts are empty.
  */
-struct IsEmptyAction
+static bool RefitStep(RttdRefitStep step, Vehicle *v, Station *st, std::span<const StationID> next_station, CargoArray *consist_capleft, CargoTypes *refit_mask, StationID next_hop = StationID::Invalid())
 {
-	/**
-	 * Checks if the vehicle has stored cargo.
-	 * @param v Vehicle to be checked.
-	 * @return true if v is either empty or has only reserved cargo, false otherwise.
-	 */
-	bool operator()(const Vehicle *v)
-	{
-		return v->cargo.StoredCount() == 0;
-	}
-};
-
-/**
- * Refit preparation action.
- */
-struct PrepareRefitAction
-{
-	CargoArray &consist_capleft; ///< Capacities left in the consist.
-	CargoTypes &refit_mask;          ///< Bitmask of possible refit cargoes.
-
-	/**
-	 * Create a refit preparation action.
-	 * @param consist_capleft Capacities left in consist, to be updated here.
-	 * @param refit_mask Refit mask to be constructed from refit information of vehicles.
-	 */
-	PrepareRefitAction(CargoArray &consist_capleft, CargoTypes &refit_mask) :
-		consist_capleft(consist_capleft), refit_mask(refit_mask) {}
-
-	/**
-	 * Prepares for refitting of a vehicle, subtracting its free capacity from consist_capleft and
-	 * adding the cargoes it can refit to to the refit mask.
-	 * @param v The vehicle to be refitted.
-	 * @return true.
-	 */
-	bool operator()(const Vehicle *v)
-	{
-		this->consist_capleft[v->cargo_type] -= v->cargo_cap - v->cargo.ReservedCount();
-		this->refit_mask.Set(EngInfo(v->engine_type)->refit_mask);
-		return true;
-	}
-};
-
-/**
- * Action for returning reserved cargo.
- */
-struct ReturnCargoAction
-{
-	Station *st;        ///< Station to give the returned cargo to.
-	StationID next_hop; ///< Next hop the cargo should be assigned to.
-
-	/**
-	 * Construct a cargo return action.
-	 * @param st Station to give the returned cargo to.
-	 * @param next_one Next hop the cargo should be assigned to.
-	 */
-	ReturnCargoAction(Station *st, StationID next_one) : st(st), next_hop(next_one) {}
-
-	/**
-	 * Return all reserved cargo from a vehicle.
-	 * @param v Vehicle to return cargo from.
-	 * @return true.
-	 */
-	bool operator()(Vehicle *v)
-	{
-		v->cargo.Return(UINT_MAX, &this->st->goods[v->cargo_type].GetOrCreateData().cargo, this->next_hop, v->GetCargoTile());
-		return true;
-	}
-};
-
-/**
- * Action for finalizing a refit.
- */
-struct FinalizeRefitAction
-{
-	CargoArray &consist_capleft;  ///< Capacities left in the consist.
-	Station *st;                  ///< Station to reserve cargo from.
-	std::span<const StationID> next_station; ///< Next hops to reserve cargo for.
-	bool do_reserve;              ///< If the vehicle should reserve.
-
-	/**
-	 * Create a finalizing action.
-	 * @param consist_capleft Capacities left in the consist.
-	 * @param st Station to reserve cargo from.
-	 * @param next_station Next hops to reserve cargo for.
-	 * @param do_reserve If we should reserve cargo or just add up the capacities.
-	 */
-	FinalizeRefitAction(CargoArray &consist_capleft, Station *st, std::span<const StationID> next_station, bool do_reserve) :
-		consist_capleft(consist_capleft), st(st), next_station(next_station), do_reserve(do_reserve) {}
-
-	/**
-	 * Reserve cargo from the station and update the remaining consist capacities with the
-	 * vehicle's remaining free capacity.
-	 * @param v Vehicle to be finalized.
-	 * @return true.
-	 */
-	bool operator()(Vehicle *v)
-	{
-		if (this->do_reserve) {
-			this->st->goods[v->cargo_type].GetOrCreateData().cargo.Reserve(v->cargo_cap - v->cargo.RemainingCount(),
-					&v->cargo, this->next_station, v->GetCargoTile());
-		}
-		this->consist_capleft[v->cargo_type] += v->cargo_cap - v->cargo.RemainingCount();
-		return true;
-	}
-};
+	size_t start = 0;
+	std::span<const RttdConsistPart> parts = ConsistParts(v->First(), v, &start);
+	static_assert(sizeof(StationID) == sizeof(uint16_t));
+	static_assert(sizeof(CargoArray) == NUM_CARGO * sizeof(uint32_t));
+	uint64_t mask = refit_mask == nullptr ? 0 : refit_mask->base();
+	bool res = rttd_loading_refit_step(step, parts.data(), parts.size(), start, st, StationGoodsList,
+			reinterpret_cast<const uint16_t *>(next_station.data()), next_station.size(), next_hop.base(),
+			consist_capleft == nullptr ? nullptr : consist_capleft->data(), &mask);
+	if (refit_mask != nullptr) *refit_mask = CargoTypes{mask};
+	return res;
+}
 
 /**
  * Refit a vehicle in a station.
@@ -1430,14 +1366,14 @@ struct FinalizeRefitAction
 static void HandleStationRefit(Vehicle *v, CargoArray &consist_capleft, Station *st, std::span<const StationID> next_station, CargoType new_cargo_type)
 {
 	Vehicle *v_start = v->GetFirstEnginePart();
-	if (!IterateVehicleParts(v_start, IsEmptyAction())) return;
+	if (!RefitStep(RttdRefitStep::IsEmpty, v_start, st, next_station, nullptr, nullptr)) return;
 
 	AutoRestoreBackup cur_company(_current_company, v->owner);
 
 	CargoTypes refit_mask = v->GetEngine()->info.refit_mask;
 
 	/* Remove old capacity from consist capacity and collect refit mask. */
-	IterateVehicleParts(v_start, PrepareRefitAction(consist_capleft, refit_mask));
+	RefitStep(RttdRefitStep::Prepare, v_start, st, next_station, &consist_capleft, &refit_mask);
 
 	bool is_auto_refit = new_cargo_type == CARGO_AUTO_REFIT;
 	if (is_auto_refit) {
@@ -1469,14 +1405,14 @@ static void HandleStationRefit(Vehicle *v, CargoArray &consist_capleft, Station 
 		 * cases the next hop of the vehicle doesn't really tell us anything if the cargo had been
 		 * "via any station" before reserving. We rather produce some more "any station" cargo than
 		 * misrouting it. */
-		IterateVehicleParts(v_start, ReturnCargoAction(st, StationID::Invalid()));
+		RefitStep(RttdRefitStep::Return, v_start, st, next_station, nullptr, nullptr, StationID::Invalid());
 		CommandCost cost = ExtractCommandCost(Command<Commands::RefitVehicle>::Do(DoCommandFlag::Execute, v_start->index, new_cargo_type, 0xFF, true, false, 1)); // Auto-refit and only this vehicle including artic parts.
 		if (cost.Succeeded()) v->First()->profit_this_year -= cost.GetCost() << 8;
 	}
 
 	/* Add new capacity to consist capacity and reserve cargo */
-	IterateVehicleParts(v_start, FinalizeRefitAction(consist_capleft, st, next_station,
-			is_auto_refit || v->First()->current_order.IsFullLoadOrder()));
+	RefitStep(is_auto_refit || v->First()->current_order.IsFullLoadOrder() ? RttdRefitStep::FinalizeReserve : RttdRefitStep::Finalize,
+			v_start, st, next_station, &consist_capleft, nullptr);
 }
 
 /**
@@ -1489,25 +1425,6 @@ static bool MayLoadUnderExclusiveRights(const Station *st, const Vehicle *v)
 {
 	return st->owner != OWNER_NONE || st->town->exclusive_counter == 0 || st->town->exclusivity == v->owner;
 }
-
-struct ReserveCargoAction {
-	Station *st;
-	std::span<const StationID> next_station;
-
-	ReserveCargoAction(Station *st, std::span<const StationID> next_station) :
-		st(st), next_station(next_station) {}
-
-	bool operator()(Vehicle *v)
-	{
-		if (v->cargo_cap > v->cargo.RemainingCount() && MayLoadUnderExclusiveRights(st, v)) {
-			st->goods[v->cargo_type].GetOrCreateData().cargo.Reserve(v->cargo_cap - v->cargo.RemainingCount(),
-					&v->cargo, next_station, v->GetCargoTile());
-		}
-
-		return true;
-	}
-
-};
 
 /**
  * Reserves cargo if the full load order and improved_load is set or if the
@@ -1523,21 +1440,11 @@ static void ReserveConsist(Station *st, Vehicle *u, CargoArray *consist_capleft,
 	 * In that case, only reserve if it's a fixed refit and the equivalent of "articulated chain"
 	 * a vehicle belongs to already has the right cargo. */
 	bool must_reserve = !u->current_order.IsRefit() || u->cargo_payment == nullptr;
-	for (Vehicle *v = u; v != nullptr; v = v->Next()) {
-		assert(v->cargo_cap >= v->cargo.RemainingCount());
-
-		/* Exclude various ways in which the vehicle might not be the head of an equivalent of
-		 * "articulated chain". Also don't do the reservation if the vehicle is going to refit
-		 * to a different cargo and hasn't tried to do so, yet. */
-		if (!v->IsArticulatedPart() &&
-				(v->type != VehicleType::Train || !Train::From(v)->IsRearDualheaded()) &&
-				(v->type != VehicleType::Aircraft || Aircraft::From(v)->IsNormalAircraft()) &&
-				(must_reserve || u->current_order.GetRefitCargo() == v->cargo_type)) {
-			IterateVehicleParts(v, ReserveCargoAction(st, next_station));
-		}
-		if (consist_capleft == nullptr || v->cargo_cap == 0) continue;
-		(*consist_capleft)[v->cargo_type] += v->cargo_cap - v->cargo.RemainingCount();
-	}
+	std::span<const RttdConsistPart> parts = ConsistParts(u);
+	rttd_loading_reserve_consist(parts.data(), parts.size(), st, StationGoodsList,
+			reinterpret_cast<const uint16_t *>(next_station.data()), next_station.size(),
+			must_reserve, u->current_order.GetRefitCargo(), MayLoadUnderExclusiveRights(st, u),
+			consist_capleft == nullptr ? nullptr : consist_capleft->data());
 }
 
 /**

@@ -135,6 +135,29 @@ struct RttdLoadUnloadFinishOutput {
 	bool completely_emptied;
 };
 
+/** One vehicle of a consist as seen by the loading code; layout identical to `ConsistPart` in station/loading.rs. */
+struct RttdConsistPart {
+	struct RttdVehicleCargoList *cargo;
+	uint32_t tile; ///< GetCargoTile().
+	int32_t other_multihead; ///< Index of the other head of a multiheaded engine, or -1.
+	uint64_t refit_mask;
+	uint16_t cargo_cap;
+	uint8_t cargo_type;
+	uint8_t flags; ///< RTTD_PART_* flags.
+};
+static constexpr uint8_t RTTD_PART_ARTICULATED = 1 << 0;
+static constexpr uint8_t RTTD_PART_HAS_ARTICULATED = 1 << 1;
+static constexpr uint8_t RTTD_PART_REAR_DUALHEADED = 1 << 2;
+static constexpr uint8_t RTTD_PART_NORMAL_AIRCRAFT = 1 << 3;
+static constexpr uint8_t RTTD_PART_AIRCRAFT = 1 << 4;
+static constexpr uint8_t RTTD_PART_TRAIN = 1 << 5;
+static_assert(sizeof(RttdConsistPart) == 32);
+
+/** Steps of HandleStationRefit done by rttd_loading_refit_step. */
+enum class RttdRefitStep : uint8_t { IsEmpty, Prepare, Return, Finalize, FinalizeReserve };
+
+typedef struct RttdStationCargoList *(*RttdStationListFn)(void *ctx, uint8_t cargo);
+
 static_assert(sizeof(RttdLoadUnloadState) == 48);
 static_assert(sizeof(RttdUnloadResult) == 8);
 static_assert(sizeof(RttdLoadResult) == 8);
@@ -146,6 +169,8 @@ extern "C" {
 	void rttd_loading_load_part(RttdLoadUnloadState *state, struct RttdVehicleCargoList *v, struct RttdStationCargoList *st, uint32_t cap_left, uint8_t cargo, const uint16_t *next, size_t n, uint32_t tile, RttdLoadResult *out);
 	void rttd_loading_part_fill(RttdLoadUnloadState *state, uint32_t stored, uint32_t cargo_cap, uint8_t cargo);
 	void rttd_loading_finish(RttdLoadUnloadState *state, const RttdLoadUnloadFinishInput *i, RttdLoadUnloadFinishOutput *out);
+	void rttd_loading_reserve_consist(const RttdConsistPart *parts, size_t n, void *ctx, RttdStationListFn list, const uint16_t *next, size_t n_next, bool must_reserve, uint8_t refit_cargo, bool may_load, uint32_t *capleft);
+	bool rttd_loading_refit_step(RttdRefitStep step, const RttdConsistPart *parts, size_t n, size_t start, void *ctx, RttdStationListFn list, const uint16_t *next, size_t n_next, uint16_t next_hop, uint32_t *capleft, uint64_t *refit_mask);
 	uint32_t rttd_loading_load_amount(uint32_t base, bool air_mail, uint32_t callback, bool no_default_multiplier, uint32_t multiplier);
 
 	void rttd_airport_rotate_moving_data(const struct AirportMovingData *orig, uint8_t rotation, uint32_t num_tiles_x, uint32_t num_tiles_y, struct AirportMovingData *out);

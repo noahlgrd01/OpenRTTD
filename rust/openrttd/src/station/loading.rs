@@ -290,6 +290,155 @@ pub fn load_amount(base: u32, air_mail: bool, callback: u32, no_default_multipli
     amount.max(1)
 }
 
+/// One vehicle of a consist as seen by the loading code; layout identical to `RttdConsistPart`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ConsistPart {
+    pub cargo: *mut VehicleCargoList,
+    /// `GetCargoTile()`.
+    pub tile: u32,
+    /// Index of the other head of a multiheaded train engine, or -1.
+    pub other_multihead: i32,
+    /// Refit mask of the engine.
+    pub refit_mask: u64,
+    pub cargo_cap: u16,
+    pub cargo_type: u8,
+    /// `PART_*` flags.
+    pub flags: u8,
+}
+
+/// `IsArticulatedPart()`.
+pub const PART_ARTICULATED: u8 = 1 << 0;
+/// `HasArticulatedPart()`.
+pub const PART_HAS_ARTICULATED: u8 = 1 << 1;
+/// A train that `IsRearDualheaded()`.
+pub const PART_REAR_DUALHEADED: u8 = 1 << 2;
+/// An aircraft that `IsNormalAircraft()`.
+pub const PART_NORMAL_AIRCRAFT: u8 = 1 << 3;
+pub const PART_AIRCRAFT: u8 = 1 << 4;
+pub const PART_TRAIN: u8 = 1 << 5;
+
+/// The station cargo list of a cargo type, created when missing (`GoodsEntry::GetOrCreateData`).
+pub type StationListFn = unsafe extern "C" fn(ctx: *mut c_void, cargo: u8) -> *mut StationCargoList;
+
+/// The station a consist loads at, as far as the reservation code needs it.
+pub struct LoadingStation<'a> {
+    pub ctx: *mut c_void,
+    pub list: StationListFn,
+    pub next_station: &'a [u16],
+}
+
+impl LoadingStation<'_> {
+    #[allow(clippy::mut_from_ref)] // The list lives in C++, not in self.
+    fn goods(&self, cargo: u8) -> &mut StationCargoList {
+        unsafe { &mut *(self.list)(self.ctx, cargo) }
+    }
+}
+
+#[allow(clippy::mut_from_ref)] // The list lives in C++, not in the part.
+fn vcl(p: &ConsistPart) -> &mut VehicleCargoList {
+    unsafe { &mut *p.cargo }
+}
+
+fn remaining(p: &ConsistPart) -> u32 {
+    let l = vcl(p);
+    l.action_counts[KEEP].wrapping_add(l.action_counts[LOAD])
+}
+
+/// `IterateVehicleParts`: the articulated parts from `start`, the other heads of multiheaded engines and the
+/// shadow of a normal aircraft; stops at the first part for which `action` returns false.
+pub fn iterate_vehicle_parts(parts: &[ConsistPart], start: usize, mut action: impl FnMut(&ConsistPart) -> bool) -> bool {
+    let mut w = start;
+    loop {
+        if !action(&parts[w]) {
+            return false;
+        }
+        if parts[w].flags & PART_TRAIN != 0 && parts[w].other_multihead >= 0 && !action(&parts[parts[w].other_multihead as usize]) {
+            return false;
+        }
+        if parts[w].flags & PART_HAS_ARTICULATED == 0 {
+            break;
+        }
+        w += 1;
+    }
+    if parts[start].flags & (PART_AIRCRAFT | PART_NORMAL_AIRCRAFT) == PART_AIRCRAFT | PART_NORMAL_AIRCRAFT {
+        return action(&parts[start + 1]);
+    }
+    true
+}
+
+fn reserve_part(st: &LoadingStation, p: &ConsistPart, amount: u32) {
+    st.goods(p.cargo_type).reserve(amount, vcl(p), st.next_station, p.tile);
+}
+
+/// `ReserveConsist`: reserve cargo for the free capacity of the consist, and add up the capacity left.
+/// `refit_cargo` is the refit cargo of the order (only used when `must_reserve` is false).
+pub fn reserve_consist(parts: &[ConsistPart], st: &LoadingStation, must_reserve: bool, refit_cargo: u8, may_load: bool, mut capleft: Option<&mut [u32]>) {
+    for (k, v) in parts.iter().enumerate() {
+        assert!(v.cargo_cap as u32 >= remaining(v));
+        if v.flags & PART_ARTICULATED == 0
+            && v.flags & (PART_TRAIN | PART_REAR_DUALHEADED) != PART_TRAIN | PART_REAR_DUALHEADED
+            && (v.flags & PART_AIRCRAFT == 0 || v.flags & PART_NORMAL_AIRCRAFT != 0)
+            && (must_reserve || refit_cargo == v.cargo_type)
+        {
+            iterate_vehicle_parts(parts, k, |w| {
+                let rem = remaining(w);
+                if w.cargo_cap as u32 > rem && may_load {
+                    reserve_part(st, w, w.cargo_cap as u32 - rem);
+                }
+                true
+            });
+        }
+        let Some(capleft) = capleft.as_deref_mut() else { continue };
+        if v.cargo_cap == 0 {
+            continue;
+        }
+        let c = &mut capleft[v.cargo_type as usize];
+        *c = c.wrapping_add((v.cargo_cap as u32).wrapping_sub(remaining(v)));
+    }
+}
+
+/// `IsEmptyAction` over the parts from `start`.
+pub fn parts_empty(parts: &[ConsistPart], start: usize) -> bool {
+    iterate_vehicle_parts(parts, start, |w| {
+        let l = vcl(w);
+        l.count.wrapping_sub(l.action_counts[LOAD]) == 0
+    })
+}
+
+/// `PrepareRefitAction`: remove the free capacity from `capleft` and collect the refit masks.
+pub fn prepare_refit(parts: &[ConsistPart], start: usize, capleft: &mut [u32], refit_mask: &mut u64) {
+    iterate_vehicle_parts(parts, start, |w| {
+        let c = &mut capleft[w.cargo_type as usize];
+        *c = c.wrapping_sub((w.cargo_cap as u32).wrapping_sub(vcl(w).action_counts[LOAD]));
+        *refit_mask |= w.refit_mask;
+        true
+    });
+}
+
+/// `ReturnCargoAction`: return all reserved cargo of the parts to the station, headed for `next_hop`.
+pub fn return_reserved(parts: &[ConsistPart], start: usize, st: &LoadingStation, next_hop: u16) {
+    iterate_vehicle_parts(parts, start, |w| {
+        vcl(w).return_cargo(u32::MAX, st.goods(w.cargo_type), next_hop, w.tile);
+        true
+    });
+}
+
+/// `FinalizeRefitAction`: reserve cargo (when `do_reserve`) and add the free capacity to `capleft`.
+pub fn finalize_refit(parts: &[ConsistPart], start: usize, st: &LoadingStation, do_reserve: bool, capleft: &mut [u32]) {
+    iterate_vehicle_parts(parts, start, |w| {
+        if do_reserve {
+            reserve_part(st, w, (w.cargo_cap as u32).wrapping_sub(remaining(w)));
+        }
+        let c = &mut capleft[w.cargo_type as usize];
+        *c = c.wrapping_add((w.cargo_cap as u32).wrapping_sub(remaining(w)));
+        true
+    });
+}
+
+/// Number of cargo types (`NUM_CARGO`), the length of a `CargoArray`.
+pub const NUM_CARGO: usize = 64;
+
 pub mod ffi {
     use super::*;
 
@@ -335,6 +484,68 @@ pub mod ffi {
             let next = if n == 0 { &[][..] } else { std::slice::from_raw_parts(next, n) };
             *out = load_part(&mut *state, &mut *v, &mut *st, cap_left, cargo, next, tile);
         }
+    }
+
+    /// # Safety
+    /// `parts` must hold `n` parts with valid lists, `next` `n_next` stations, `capleft` null or `NUM_CARGO` values.
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn rttd_loading_reserve_consist(
+        parts: *const ConsistPart,
+        n: usize,
+        ctx: *mut c_void,
+        list: StationListFn,
+        next: *const u16,
+        n_next: usize,
+        must_reserve: bool,
+        refit_cargo: u8,
+        may_load: bool,
+        capleft: *mut u32,
+    ) {
+        unsafe {
+            let st = LoadingStation { ctx, list, next_station: slice(next, n_next) };
+            let capleft = if capleft.is_null() { None } else { Some(std::slice::from_raw_parts_mut(capleft, NUM_CARGO)) };
+            reserve_consist(slice(parts, n), &st, must_reserve, refit_cargo, may_load, capleft);
+        }
+    }
+
+    /// Steps of `HandleStationRefit` on the parts from `start`: 0 = is empty, 1 = prepare (subtract capacity and
+    /// collect `refit_mask`), 2 = return reserved cargo to `next_hop`, 3 = finalize without and 4 = with reserving.
+    ///
+    /// # Safety
+    /// As [`rttd_loading_reserve_consist`]; `capleft` must hold `NUM_CARGO` values for steps 1, 3 and 4.
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn rttd_loading_refit_step(
+        step: u8,
+        parts: *const ConsistPart,
+        n: usize,
+        start: usize,
+        ctx: *mut c_void,
+        list: StationListFn,
+        next: *const u16,
+        n_next: usize,
+        next_hop: u16,
+        capleft: *mut u32,
+        refit_mask: *mut u64,
+    ) -> bool {
+        unsafe {
+            let parts = slice(parts, n);
+            let st = LoadingStation { ctx, list, next_station: slice(next, n_next) };
+            let capleft = || std::slice::from_raw_parts_mut(capleft, NUM_CARGO);
+            match step {
+                0 => return parts_empty(parts, start),
+                1 => prepare_refit(parts, start, capleft(), &mut *refit_mask),
+                2 => return_reserved(parts, start, &st, next_hop),
+                3 | 4 => finalize_refit(parts, start, &st, step == 4, capleft()),
+                _ => unreachable!(),
+            }
+            true
+        }
+    }
+
+    unsafe fn slice<'a, T>(p: *const T, n: usize) -> &'a [T] {
+        if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(p, n) } }
     }
 
     /// # Safety
