@@ -97,6 +97,11 @@ Rust (clear and tree tiles without crossing the C ABI); before that, calling Rus
 tile from the C++ loop made the game 17 % slower. Lesson: hot loops must move to Rust as a whole, not tile by
 tile. The Rust crate is built with `codegen-units = 1` and fat LTO.
 
+Test AI game with cargodist (seed 3, 100 000 ticks, about 80 vehicles): reference 2.49-2.55 s, OpenRTTD
+2.61 s (+3 to 5 %). About 1 % comes from the cargo lists (calls across the C ABI, one allocation per cargo
+packet instead of the pool cache of the C++ pool); the rest was already there before them (vehicle helpers
+crossing the C ABI per call). Candidates when the vehicle controllers move to Rust as a whole.
+
 ## Building
 
 ```
@@ -128,6 +133,7 @@ cd build && ctest            # C++ unit tests and regression (AI / GS) tests
 | 2026-11-29 | `src/roadveh_cmd.cpp` (`RoadVehFindCloseTo` selection, new/sliding direction, `UpdateDeltaXY`, `GetCurrentMaxSpeed`, `RoadZPosAffectSpeed`) | `vehicle::road` | Road vehicle movement helpers in Rust; C++ collects the nearby vehicles and the parts of the consist |
 | 2026-11-29 | `src/airport.cpp` (`RotateAirportMovingData`), `src/vehicle.cpp` (`GetDirectionTowards`), `src/aircraft_cmd.cpp` (speed limits, glide slope, braking and nudge steps of `AircraftController`) | `vehicle::airport` | Aircraft movement on airports in Rust; the state machine stays C++ |
 | 2026-11-30 | `src/cargopacket.cpp`, `src/cargopacket.h` (pool and `CargoPacket` logic) | `objects::cargopacket` | Cargo packets stored in Rust (typed pool); split, merge, reduce, feeder share, distance, mergeability and invalidation in Rust. The cargo lists stay C++ for now |
+| 2026-11-30 | `src/cargopacket.cpp`, `src/cargopacket.h` (`VehicleCargoList`, `StationCargoList`), `src/cargoaction.cpp` (removed) | `objects::cargolist` | Cargo lists of vehicles and stations and the cargo actions (load, reserve, unload, transfer, deliver, return, shift, truncate, reroute, stage) in Rust; payments, link graph flows and random numbers through C++ callbacks. Saveload goes through temporary C++ lists until the pointers are fixed. Checked with manual distribution and cargodist AI games |
 | 2026-11-29 | `src/aircraft_cmd.cpp` (`GetTileHeightBelowAircraft`, `GetAircraftFlightLevelBounds`, `GetAircraftHoldMaxAltitude`, `GetAircraftFlightLevel`) | `vehicle::aircraft` | Flight levels of aircraft and flying disaster vehicles in Rust |
 | 2026-11-29 | `src/ground_vehicle.cpp` (`GetAcceleration`), `src/ground_vehicle.hpp` (`DoUpdateSpeed`), `src/aircraft_cmd.cpp` (`UpdateAircraftSpeed`) | `vehicle::physics` | Speed and acceleration of road vehicles, trains and aircraft in Rust; checked with AI games (5 seeds x 60 000 ticks) and 200 000 random inputs for all branches (trains, maglev) |
 | 2026-11-29 | `src/economy.cpp` (`GetTransportedGoodsIncome` formula) | `economy::income` | Income of deliveries in Rust (saturating like `Money`); the NewGRF profit callback stays C++. Checked on 241 920 combinations and in the AI games |

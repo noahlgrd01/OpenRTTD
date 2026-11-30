@@ -181,11 +181,9 @@ void ScriptStationList_CargoWaiting::Add(StationID station_id, CargoType cargo, 
 	if (collector.GE() == nullptr) return;
 	if (!collector.GE()->HasData()) return;
 
-	StationCargoList::ConstIterator iter = collector.GE()->GetData().cargo.Packets()->begin();
-	StationCargoList::ConstIterator end = collector.GE()->GetData().cargo.Packets()->end();
-	for (; iter != end; ++iter) {
-		collector.Update<Tselector>((*iter)->GetFirstStation(), iter.GetKey(), (*iter)->Count());
-	}
+	collector.GE()->GetData().cargo.ForEachPacket([&](StationID next, const CargoPacket *cp) {
+		collector.Update<Tselector>(cp->GetFirstStation(), next, cp->Count());
+	});
 }
 
 
@@ -222,11 +220,9 @@ ScriptStationList_CargoWaitingViaByFrom::ScriptStationList_CargoWaitingViaByFrom
 	if (collector.GE() == nullptr) return;
 	if (!collector.GE()->HasData()) return;
 
-	std::pair<StationCargoList::ConstIterator, StationCargoList::ConstIterator> range =
-			collector.GE()->GetData().cargo.Packets()->equal_range(via);
-	for (StationCargoList::ConstIterator iter = range.first; iter != range.second; ++iter) {
-		collector.Update<CS_VIA_BY_FROM>((*iter)->GetFirstStation(), iter.GetKey(), (*iter)->Count());
-	}
+	collector.GE()->GetData().cargo.ForEachPacketFor(via, [&](StationID next, const CargoPacket *cp) {
+		collector.Update<CS_VIA_BY_FROM>(cp->GetFirstStation(), next, cp->Count());
+	});
 }
 
 

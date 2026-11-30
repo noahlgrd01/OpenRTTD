@@ -4030,7 +4030,7 @@ static void UpdateStationRating(Station *st)
 		/* num_dests is at least 1 if there is any cargo as
 		 * StationID::Invalid() is also a destination.
 		 */
-		uint num_dests = ge->HasData() ? static_cast<uint>(ge->GetData().cargo.Packets()->MapSize()) : 0;
+		uint num_dests = ge->HasData() ? static_cast<uint>(ge->GetData().cargo.MapSize()) : 0;
 
 		/* Average amount of cargo per next hop, but prefer solitary stations
 		 * with only one or two next hops. They are allowed to have more

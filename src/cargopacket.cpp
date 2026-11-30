@@ -12,7 +12,6 @@
 #include "core/pool_func.hpp"
 #include "core/random_func.hpp"
 #include "economy_base.h"
-#include "cargoaction.h"
 #include "order_type.h"
 
 #include "safeguards.h"
@@ -173,93 +172,172 @@ void CargoPacket::Reduce(uint count)
 
 /*
  *
- * Cargo list implementation
+ * Cargo lists: owned by Rust (rust/openrttd/src/objects/cargolist.rs).
  *
  */
 
-/**
- * Destroy the cargolist ("frees" all cargo packets).
- */
-template <class Tinst, class Tcont>
-CargoList<Tinst, Tcont>::~CargoList()
+extern "C" {
+	/** C++ parts used by the Rust cargo lists (objects::cargolist::Callbacks). */
+	struct RttdCargoCallbacks {
+		int64_t (*pay_transfer)(void *payment, uint8_t cargo, CargoPacket *cp, uint32_t count, uint32_t tile);
+		void (*pay_final_delivery)(void *payment, uint8_t cargo, CargoPacket *cp, uint32_t count, uint32_t tile);
+		uint16_t (*stage_flow)(void *ctx, CargoPacket *cp, uint8_t mode, bool *restricted);
+		uint16_t (*reroute_via)(const void *ge, uint16_t source, uint16_t avoid, uint16_t avoid2);
+		uint32_t (*random_range)(uint32_t limit);
+	};
+
+	void rttd_cargo_set_callbacks(const RttdCargoCallbacks *cb);
+
+	RttdVehicleCargoList *rttd_vcl_new();
+	void rttd_vcl_delete(RttdVehicleCargoList *l);
+	void rttd_vcl_clear(RttdVehicleCargoList *l);
+	void rttd_vcl_append(RttdVehicleCargoList *l, CargoPacket *cp, uint8_t action);
+	void rttd_vcl_age_cargo(RttdVehicleCargoList *l);
+	void rttd_vcl_invalidate_cache(RttdVehicleCargoList *l);
+	void rttd_vcl_keep_all(RttdVehicleCargoList *l);
+	bool rttd_vcl_stage(RttdVehicleCargoList *l, bool accepted, uint16_t current_station, const uint16_t *next, size_t n, uint8_t unload_type, void *flow_ctx, uint8_t cargo, void *payment, uint32_t current_tile);
+	uint32_t rttd_vcl_reassign(RttdVehicleCargoList *l, uint8_t from, uint8_t to, uint32_t max_move);
+	uint32_t rttd_vcl_return(RttdVehicleCargoList *l, uint32_t max_move, RttdStationCargoList *dest, uint16_t next, uint32_t tile);
+	uint32_t rttd_vcl_shift(RttdVehicleCargoList *l, uint32_t max_move, RttdVehicleCargoList *dest);
+	uint32_t rttd_vcl_unload(RttdVehicleCargoList *l, uint32_t max_move, RttdStationCargoList *dest, uint8_t cargo, void *payment, uint32_t tile);
+	uint32_t rttd_vcl_truncate(RttdVehicleCargoList *l, uint32_t max_move);
+	uint32_t rttd_vcl_reroute(RttdVehicleCargoList *l, uint32_t max_move, RttdVehicleCargoList *dest, uint16_t avoid, uint16_t avoid2, const void *ge);
+	size_t rttd_vcl_len(const RttdVehicleCargoList *l);
+	CargoPacket *rttd_vcl_at(const RttdVehicleCargoList *l, size_t i);
+	void rttd_vcl_push_loaded(RttdVehicleCargoList *l, CargoPacket *cp);
+
+	RttdStationCargoList *rttd_scl_new();
+	void rttd_scl_delete(RttdStationCargoList *l);
+	void rttd_scl_clear(RttdStationCargoList *l);
+	void rttd_scl_append(RttdStationCargoList *l, CargoPacket *cp, uint16_t next);
+	void rttd_scl_invalidate_cache(RttdStationCargoList *l);
+	uint32_t rttd_scl_truncate(RttdStationCargoList *l, uint32_t max_move, void (*per_source)(void *ctx, uint16_t station, uint32_t amount), void *ctx);
+	uint32_t rttd_scl_reserve(RttdStationCargoList *l, uint32_t max_move, RttdVehicleCargoList *dest, const uint16_t *next, size_t n, uint32_t tile);
+	uint32_t rttd_scl_load(RttdStationCargoList *l, uint32_t max_move, RttdVehicleCargoList *dest, const uint16_t *next, size_t n, uint32_t tile);
+	uint32_t rttd_scl_reroute(RttdStationCargoList *l, uint32_t max_move, RttdStationCargoList *dest, uint16_t avoid, uint16_t avoid2, const void *ge);
+	bool rttd_scl_has_cargo_for(const RttdStationCargoList *l, const uint16_t *next, size_t n);
+	uint16_t rttd_scl_first_station(const RttdStationCargoList *l);
+	size_t rttd_scl_map_size(const RttdStationCargoList *l);
+	void rttd_scl_for_each_list(const RttdStationCargoList *l, int32_t only, void (*f)(void *ctx, uint16_t next, CargoPacket *const *packets, size_t n), void *ctx);
+	void rttd_scl_push_loaded(RttdStationCargoList *l, uint16_t next, CargoPacket *const *packets, size_t n);
+}
+
+static_assert(sizeof(StationID) == sizeof(uint16_t) && alignof(StationID) == alignof(uint16_t));
+static_assert(sizeof(RttdVehicleCargoHeader) == 40 && offsetof(RttdVehicleCargoHeader, cargo_periods_in_transit) == 24 && offsetof(RttdVehicleCargoHeader, feeder_share) == 32);
+static_assert(sizeof(RttdStationCargoHeader) == 16 && offsetof(RttdStationCargoHeader, cargo_periods_in_transit) == 8);
+
+/** The stations of a span as the uint16_t array the Rust code expects. */
+static const uint16_t *StationSpan(std::span<const StationID> next)
 {
-	for (Iterator it(this->packets.begin()); it != this->packets.end(); ++it) {
-		delete *it;
+	return reinterpret_cast<const uint16_t *>(next.data());
+}
+
+/** Context of the flow lookups of VehicleCargoList::Stage. */
+struct StageFlowContext {
+	const FlowStatMap *flows; ///< Flows of the goods entry.
+	StationID current_station; ///< Station the vehicle is at.
+	std::span<const StationID> next_station; ///< Next stations of the vehicle.
+};
+
+/**
+ * Flow lookup of VehicleCargoList::Stage (objects::cargolist::stage_flow).
+ * @param ctx The StageFlowContext.
+ * @param cp The packet.
+ * @param mode 0: forced transfer, 1: normal, 2: unrestricted.
+ * @param[out] restricted Whether the flow is restricted (mode 1).
+ * @return The next hop of the packet.
+ */
+/* static */ uint16_t VehicleCargoList::StageFlow(void *ctx, CargoPacket *cp, uint8_t mode, bool *restricted)
+{
+	const StageFlowContext &c = *static_cast<const StageFlowContext *>(ctx);
+	const FlowStatMap &flows = *c.flows;
+	switch (mode) {
+		case 0: {
+			/* We cannot send the cargo to any of the possible next hops and
+			 * also not to the current station. */
+			FlowStatMap::const_iterator flow_it(flows.find(cp->GetFirstStation()));
+			if (flow_it == flows.end()) return StationID::Invalid().base();
+			FlowStat new_shares = flow_it->second;
+			new_shares.ChangeShare(c.current_station, INT_MIN);
+			for (auto station_it = c.next_station.rbegin(); station_it != c.next_station.rend(); ++station_it) {
+				if (new_shares.GetShares()->empty()) break;
+				new_shares.ChangeShare(*station_it, INT_MIN);
+			}
+			if (new_shares.GetShares()->empty()) return StationID::Invalid().base();
+			return new_shares.GetVia().base();
+		}
+
+		case 1: {
+			/* Rewrite an invalid source station to some random other one to
+			 * avoid keeping the cargo in the vehicle forever. */
+			if (cp->GetFirstStation() == StationID::Invalid() && !flows.empty()) {
+				cp->first_station = flows.begin()->first;
+			}
+			*restricted = false;
+			FlowStatMap::const_iterator flow_it(flows.find(cp->GetFirstStation()));
+			if (flow_it == flows.end()) return StationID::Invalid().base();
+			return flow_it->second.GetViaWithRestricted(*restricted).base();
+		}
+
+		default: {
+			/* If the flow is restricted we can't transfer to it. Choose an unrestricted one instead. */
+			FlowStatMap::const_iterator flow_it(flows.find(cp->GetFirstStation()));
+			assert(flow_it != flows.end());
+			return flow_it->second.GetVia().base();
+		}
 	}
 }
 
-/**
- * Empty the cargo list, but don't free the cargo packets;
- * the cargo packets are cleaned by CargoPacket's CleanPool.
- */
-template <class Tinst, class Tcont>
-void CargoList<Tinst, Tcont>::OnCleanPool()
-{
-	this->packets.clear();
-}
-
-/**
- * Update the cached values to reflect the removal of this packet or part of it.
- * Decreases count and periods_in_transit.
- * @param cp Packet to be removed from cache.
- * @param count Amount of cargo from the given packet to be removed.
- */
-template <class Tinst, class Tcont>
-void CargoList<Tinst, Tcont>::RemoveFromCache(const CargoPacket *cp, uint count)
-{
-	assert(count <= cp->count);
-	this->count -= count;
-	this->cargo_periods_in_transit -= static_cast<uint64_t>(cp->periods_in_transit) * count;
-}
-
-/**
- * Update the cache to reflect adding of this packet.
- * Increases count and periods_in_transit.
- * @param cp New packet to be inserted.
- */
-template <class Tinst, class Tcont>
-void CargoList<Tinst, Tcont>::AddToCache(const CargoPacket *cp)
-{
-	this->count += cp->count;
-	this->cargo_periods_in_transit += static_cast<uint64_t>(cp->periods_in_transit) * cp->count;
-}
-
-/** Invalidates the cached data and rebuilds it. */
-template <class Tinst, class Tcont>
-void CargoList<Tinst, Tcont>::InvalidateCache()
-{
-	this->count = 0;
-	this->cargo_periods_in_transit = 0;
-
-	for (ConstIterator it(this->packets.begin()); it != this->packets.end(); it++) {
-		static_cast<Tinst *>(this)->AddToCache(*it);
+/** Registers the C++ callbacks of the Rust cargo lists at start-up. */
+static const struct CargoCallbacksRegistration {
+	CargoCallbacksRegistration()
+	{
+		static const RttdCargoCallbacks cb{
+			[](void *payment, uint8_t cargo, CargoPacket *cp, uint32_t count, uint32_t tile) -> int64_t {
+				return static_cast<CargoPayment *>(payment)->PayTransfer(static_cast<CargoType>(cargo), cp, count, TileIndex{tile}).base();
+			},
+			[](void *payment, uint8_t cargo, CargoPacket *cp, uint32_t count, uint32_t tile) {
+				static_cast<CargoPayment *>(payment)->PayFinalDelivery(static_cast<CargoType>(cargo), cp, count, TileIndex{tile});
+			},
+			VehicleCargoList::StageFlow,
+			[](const void *ge, uint16_t source, uint16_t avoid, uint16_t avoid2) -> uint16_t {
+				return static_cast<const GoodsEntry *>(ge)->GetVia(StationID{source}, StationID{avoid}, StationID{avoid2}).base();
+			},
+			[](uint32_t limit) -> uint32_t { return RandomRange(limit); },
+		};
+		rttd_cargo_set_callbacks(&cb);
 	}
+} _cargo_callbacks_registration;
+
+VehicleCargoList::VehicleCargoList() : list(rttd_vcl_new()) {}
+
+/** Destroy the list and the packets in it. */
+VehicleCargoList::~VehicleCargoList()
+{
+	rttd_vcl_delete(this->list);
+}
+
+/** Empty the list without deleting the packets: the pools are being cleaned. */
+void VehicleCargoList::OnCleanPool()
+{
+	rttd_vcl_clear(this->list);
+}
+
+/** @return The number of packets in the list. */
+size_t VehicleCargoList::Length() const
+{
+	return rttd_vcl_len(this->list);
 }
 
 /**
- * Tries to merge the second packet into the first and return if that was
- * successful.
- * @param icp Packet to be merged into.
- * @param cp Packet to be eliminated.
- * @return If the packets could be merged.
+ * Get a packet.
+ * @param i Position of the packet, below Length().
+ * @return The packet.
  */
-template <class Tinst, class Tcont>
-/* static */ bool CargoList<Tinst, Tcont>::TryMerge(CargoPacket *icp, CargoPacket *cp)
+CargoPacket *VehicleCargoList::PacketAt(size_t i) const
 {
-	if (CargoPacket::AreMergable(icp, cp) &&
-			icp->count + cp->count <= CargoPacket::MAX_COUNT) {
-		icp->Merge(cp);
-		return true;
-	} else {
-		return false;
-	}
+	return rttd_vcl_at(this->list, i);
 }
-
-/*
- *
- * Vehicle cargo list implementation.
- *
- */
 
 /**
  * Appends the given cargo packet. Tries to merge it with another one in the
@@ -274,185 +352,37 @@ template <class Tinst, class Tcont>
  * @param action Either MoveToAction::Keep if you want to add the packet directly or MoveToAction::Load
  * if you want to reserve it first.
  * @pre cp != nullptr
- * @pre action == MoveToAction::Load || (action == MoveToAction::Keep && this->designation_counts[MoveToAction::Load] == 0)
+ * @pre action == MoveToAction::Load ||
+ *      (action == MoveToAction::Keep && this->designation_counts[MoveToAction::Load] == 0)
  */
 void VehicleCargoList::Append(CargoPacket *cp, MoveToAction action)
 {
 	assert(cp != nullptr);
 	assert(action == MoveToAction::Load ||
-			(action == MoveToAction::Keep && this->action_counts[MoveToAction::Load] == 0));
-	this->AddToMeta(cp, action);
-
-	if (this->count == cp->count) {
-		this->packets.push_back(cp);
-		return;
-	}
-
-	uint sum = cp->count;
-	for (ReverseIterator it(this->packets.rbegin()); it != this->packets.rend(); it++) {
-		CargoPacket *icp = *it;
-		if (VehicleCargoList::TryMerge(icp, cp)) return;
-		sum += icp->count;
-		if (sum >= this->action_counts[action]) {
-			this->packets.push_back(cp);
-			return;
-		}
-	}
-
-	NOT_REACHED();
+			(action == MoveToAction::Keep && this->ActionCount(MoveToAction::Load) == 0));
+	rttd_vcl_append(this->list, cp, to_underlying(action));
 }
 
-/**
- * Shifts cargo from the front of the packet list and applies some action to it.
- * @tparam Taction Action class or function to be used. It should define
- *                 "bool operator()(CargoPacket *)". If true is returned the
- *                 cargo packet will be removed from the list. Otherwise it
- *                 will be kept and the loop will be aborted.
- * @param action Action instance to be applied.
- */
-template <class Taction>
-void VehicleCargoList::ShiftCargo(Taction action)
-{
-	Iterator it(this->packets.begin());
-	while (it != this->packets.end() && action.MaxMove() > 0) {
-		CargoPacket *cp = *it;
-		if (action(cp)) {
-			it = this->packets.erase(it);
-		} else {
-			break;
-		}
-	}
-}
-
-/**
- * Pops cargo from the back of the packet list and applies some action to it.
- * @tparam Taction Action class or function to be used. It should define
- *                 "bool operator()(CargoPacket *)". If true is returned the
- *                 cargo packet will be removed from the list. Otherwise it
- *                 will be kept and the loop will be aborted.
- * @param action Action instance to be applied.
- */
-template <class Taction>
-void VehicleCargoList::PopCargo(Taction action)
-{
-	if (this->packets.empty()) return;
-	Iterator it(--(this->packets.end()));
-	Iterator begin(this->packets.begin());
-	while (action.MaxMove() > 0) {
-		CargoPacket *cp = *it;
-		if (action(cp)) {
-			if (it != begin) {
-				this->packets.erase(it--);
-			} else {
-				this->packets.erase(it);
-				break;
-			}
-		} else {
-			break;
-		}
-	}
-}
-
-/**
- * Update the cached values to reflect the removal of this packet or part of it.
- * Decreases count, feeder share and periods_in_transit.
- * @param cp Packet to be removed from cache.
- * @param count Amount of cargo from the given packet to be removed.
- */
-void VehicleCargoList::RemoveFromCache(const CargoPacket *cp, uint count)
-{
-	this->feeder_share -= cp->GetFeederShare(count);
-	this->Parent::RemoveFromCache(cp, count);
-}
-
-/**
- * Update the cache to reflect adding of this packet.
- * Increases count, feeder share and periods_in_transit.
- * @param cp New packet to be inserted.
- */
-void VehicleCargoList::AddToCache(const CargoPacket *cp)
-{
-	this->feeder_share += cp->feeder_share;
-	this->Parent::AddToCache(cp);
-}
-
-/**
- * Removes a packet or part of it from the metadata.
- * @param cp Packet to be removed.
- * @param action MoveToAction of the packet (for updating the counts).
- * @param count Amount of cargo to be removed.
- */
-void VehicleCargoList::RemoveFromMeta(const CargoPacket *cp, MoveToAction action, uint count)
-{
-	assert(count <= this->action_counts[action]);
-	this->AssertCountConsistency();
-	this->RemoveFromCache(cp, count);
-	this->action_counts[action] -= count;
-	this->AssertCountConsistency();
-}
-
-/**
- * Try to remove a packet or part of it from the metadata.
- * @param cp Packet to be removed.
- * @param action MoveToAction of the packet (for updating the counts).
- * @param count Amount of cargo to be removed.
- * @return Amount of cargo removed.
- */
-uint VehicleCargoList::TryRemoveFromMeta(const CargoPacket *cp, MoveToAction action, uint count)
-{
-	uint remove = std::min(this->action_counts[action], count);
-	if (remove > 0) this->RemoveFromMeta(cp, action, remove);
-	return remove;
-}
-
-/**
- * Adds a packet to the metadata.
- * @param cp Packet to be added.
- * @param action MoveToAction of the packet.
- */
-void VehicleCargoList::AddToMeta(const CargoPacket *cp, MoveToAction action)
-{
-	this->AssertCountConsistency();
-	this->AddToCache(cp);
-	this->action_counts[action] += cp->count;
-	this->AssertCountConsistency();
-}
-
-/**
- * Ages the all cargo in this list.
- */
+/** Ages the all cargo in this list. */
 void VehicleCargoList::AgeCargo()
 {
-	for (const auto &cp : this->packets) {
-		/* If we're at the maximum, then we can't increase no more. */
-		if (cp->periods_in_transit == UINT16_MAX) continue;
+	rttd_vcl_age_cargo(this->list);
+}
 
-		cp->periods_in_transit++;
-		this->cargo_periods_in_transit += cp->count;
-	}
+/** Invalidates the cached data and rebuild it. */
+void VehicleCargoList::InvalidateCache()
+{
+	rttd_vcl_invalidate_cache(this->list);
 }
 
 /**
- * Choose action to be performed with the given cargo packet.
- * @param cp The packet.
- * @param cargo_next Next hop the cargo wants to pass.
- * @param current_station Current station of the vehicle carrying the cargo.
- * @param accepted If the cargo is accepted at the current station.
- * @param next_station Next station(s) the vehicle may stop at.
- * @return MoveToAction to be performed.
+ * Marks all cargo in the vehicle as to be kept. This is mostly useful for
+ * loading old savegames. When loading is aborted the reserved cargo has
+ * to be returned first.
  */
-/* static */ VehicleCargoList::MoveToAction VehicleCargoList::ChooseAction(const CargoPacket *cp, StationID cargo_next,
-		StationID current_station, bool accepted, std::span<const StationID> next_station)
+void VehicleCargoList::KeepAll()
 {
-	if (cargo_next == StationID::Invalid()) {
-		return (accepted && cp->first_station != current_station) ? MoveToAction::Deliver : MoveToAction::Keep;
-	} else if (cargo_next == current_station) {
-		return MoveToAction::Deliver;
-	} else if (std::ranges::find(next_station, cargo_next) != std::end(next_station)) {
-		return MoveToAction::Keep;
-	} else {
-		return MoveToAction::Transfer;
-	}
+	rttd_vcl_keep_all(this->list);
 }
 
 /**
@@ -463,164 +393,34 @@ void VehicleCargoList::AgeCargo()
  * @param accepted If the cargo will be accepted at the station.
  * @param current_station ID of the station.
  * @param next_station ID of the station the vehicle will go to next.
- * @param unload_type OrderUnloadType that will apply to the unload operation.
+ * @param unload_type Unload type for this order.
  * @param ge GoodsEntry for getting the flows.
  * @param cargo The cargo type of the cargo.
  * @param payment Payment object for registering transfers.
  * @param current_tile Current tile the cargo handling is happening on.
- * @return \c true iff any cargo will be unloaded.
+ * @return If any cargo will be unloaded.
  */
 bool VehicleCargoList::Stage(bool accepted, StationID current_station, std::span<const StationID> next_station, OrderUnloadType unload_type, const GoodsEntry *ge, CargoType cargo, CargoPayment *payment, TileIndex current_tile)
 {
-	this->AssertCountConsistency();
-	assert(this->action_counts[MoveToAction::Load] == 0);
-	this->action_counts[MoveToAction::Transfer] = this->action_counts[MoveToAction::Deliver] = this->action_counts[MoveToAction::Keep] = 0;
-	Iterator deliver = this->packets.end();
-	Iterator it = this->packets.begin();
-	uint sum = 0;
-
+	assert(this->ActionCount(MoveToAction::Load) == 0);
 	static const FlowStatMap EMPTY_FLOW_STAT_MAP = {};
-	const FlowStatMap &flows = ge->HasData() ? ge->GetData().flows : EMPTY_FLOW_STAT_MAP;
-
-	bool force_keep = unload_type == OrderUnloadType::NoUnload;
-	bool force_unload = unload_type == OrderUnloadType::Unload;
-	bool force_transfer = unload_type == OrderUnloadType::Transfer || unload_type == OrderUnloadType::Unload;
-	assert(this->count > 0 || it == this->packets.end());
-	while (sum < this->count) {
-		CargoPacket *cp = *it;
-
-		this->packets.erase(it++);
-		StationID cargo_next = StationID::Invalid();
-		MoveToAction action = MoveToAction::Load;
-		if (force_keep) {
-			action = MoveToAction::Keep;
-		} else if (force_unload && accepted && cp->first_station != current_station) {
-			action = MoveToAction::Deliver;
-		} else if (force_transfer) {
-			action = MoveToAction::Transfer;
-			/* We cannot send the cargo to any of the possible next hops and
-			 * also not to the current station. */
-			FlowStatMap::const_iterator flow_it(flows.find(cp->first_station));
-			if (flow_it == flows.end()) {
-				cargo_next = StationID::Invalid();
-			} else {
-				FlowStat new_shares = flow_it->second;
-				new_shares.ChangeShare(current_station, INT_MIN);
-				for (auto station_it = next_station.rbegin(); station_it != next_station.rend(); ++station_it) {
-					if (new_shares.GetShares()->empty()) break;
-					new_shares.ChangeShare(*station_it, INT_MIN);
-				}
-				if (new_shares.GetShares()->empty()) {
-					cargo_next = StationID::Invalid();
-				} else {
-					cargo_next = new_shares.GetVia();
-				}
-			}
-		} else {
-			/* Rewrite an invalid source station to some random other one to
-			 * avoid keeping the cargo in the vehicle forever. */
-			if (cp->first_station == StationID::Invalid() && !flows.empty()) {
-				cp->first_station = flows.begin()->first;
-			}
-			bool restricted = false;
-			FlowStatMap::const_iterator flow_it(flows.find(cp->first_station));
-			if (flow_it == flows.end()) {
-				cargo_next = StationID::Invalid();
-			} else {
-				cargo_next = flow_it->second.GetViaWithRestricted(restricted);
-			}
-			action = VehicleCargoList::ChooseAction(cp, cargo_next, current_station, accepted, next_station);
-			if (restricted && action == MoveToAction::Transfer) {
-				/* If the flow is restricted we can't transfer to it. Choose an
-				 * unrestricted one instead. */
-				cargo_next = flow_it->second.GetVia();
-				action = VehicleCargoList::ChooseAction(cp, cargo_next, current_station, accepted, next_station);
-			}
-		}
-		Money share;
-		switch (action) {
-			case MoveToAction::Keep:
-				this->packets.push_back(cp);
-				if (deliver == this->packets.end()) --deliver;
-				break;
-			case MoveToAction::Deliver:
-				this->packets.insert(deliver, cp);
-				break;
-			case MoveToAction::Transfer:
-				this->packets.push_front(cp);
-				/* Add feeder share here to allow reusing field for next station. */
-				share = payment->PayTransfer(cargo, cp, cp->count, current_tile);
-				cp->AddFeederShare(share);
-				this->feeder_share += share;
-				cp->next_hop = cargo_next;
-				break;
-			default:
-				NOT_REACHED();
-		}
-		this->action_counts[action] += cp->count;
-		sum += cp->count;
-	}
-	this->AssertCountConsistency();
-	return this->action_counts[MoveToAction::Deliver] > 0 || this->action_counts[MoveToAction::Transfer] > 0;
-}
-
-/** Invalidates the cached data and rebuild it. */
-void VehicleCargoList::InvalidateCache()
-{
-	this->feeder_share = 0;
-	this->Parent::InvalidateCache();
+	StageFlowContext ctx{ge->HasData() ? &ge->GetData().flows : &EMPTY_FLOW_STAT_MAP, current_station, next_station};
+	return rttd_vcl_stage(this->list, accepted, current_station.base(), StationSpan(next_station), next_station.size(), to_underlying(unload_type), &ctx, cargo, payment, current_tile.base());
 }
 
 /**
  * Moves some cargo from one designation to another. You can only move
  * between adjacent designations. E.g. you can keep cargo that was previously
  * reserved (MoveToAction::Load), but you can't reserve cargo that's marked as to be
- * delivered. Furthermore, as this method doesn't change the actual packets,
- * you cannot move cargo from or to MoveToAction::Transfer. You need a specialized
- * template method for that.
- * @tparam from Previous designation of cargo.
- * @tparam to New designation of cargo.
+ * delivered. Furthermore, moving from Deliver to Transfer clears the next hops.
+ * @param from Previous designation of cargo.
+ * @param to New designation of cargo.
  * @param max_move Maximum amount of cargo to reassign.
  * @return Amount of cargo actually reassigned.
  */
-template <VehicleCargoList::MoveToAction Tfrom, VehicleCargoList::MoveToAction Tto>
-uint VehicleCargoList::Reassign(uint max_move)
+uint VehicleCargoList::Reassign(MoveToAction from, MoveToAction to, uint max_move)
 {
-	static_assert(Tfrom != MoveToAction::Transfer && Tto != MoveToAction::Transfer);
-	static_assert(to_underlying(Tfrom) - to_underlying(Tto) == 1 || to_underlying(Tto) - to_underlying(Tfrom) == 1);
-	max_move = std::min(this->action_counts[Tfrom], max_move);
-	this->action_counts[Tfrom] -= max_move;
-	this->action_counts[Tto] += max_move;
-	return max_move;
-}
-
-/**
- * Reassign cargo from MoveToAction::Deliver to MoveToAction::Transfer and take care of the next
- * station the cargo wants to visit.
- * @param max_move Maximum amount of cargo to reassign.
- * @return Amount of cargo actually reassigned.
- */
-template <>
-uint VehicleCargoList::Reassign<VehicleCargoList::MoveToAction::Deliver, VehicleCargoList::MoveToAction::Transfer>(uint max_move)
-{
-	max_move = std::min(this->action_counts[MoveToAction::Deliver], max_move);
-
-	uint sum = 0;
-	for (Iterator it(this->packets.begin()); sum < this->action_counts[MoveToAction::Transfer] + max_move;) {
-		CargoPacket *cp = *it++;
-		sum += cp->Count();
-		if (sum <= this->action_counts[MoveToAction::Transfer]) continue;
-		if (sum > this->action_counts[MoveToAction::Transfer] + max_move) {
-			CargoPacket *cp_split = cp->Split(sum - this->action_counts[MoveToAction::Transfer] + max_move);
-			sum -= cp_split->Count();
-			this->packets.insert(it, cp_split);
-		}
-		cp->next_hop = StationID::Invalid();
-	}
-
-	this->action_counts[MoveToAction::Deliver] -= max_move;
-	this->action_counts[MoveToAction::Transfer] += max_move;
-	return max_move;
+	return rttd_vcl_reassign(this->list, to_underlying(from), to_underlying(to), max_move);
 }
 
 /**
@@ -633,9 +433,7 @@ uint VehicleCargoList::Reassign<VehicleCargoList::MoveToAction::Deliver, Vehicle
  */
 uint VehicleCargoList::Return(uint max_move, StationCargoList *dest, StationID next, TileIndex current_tile)
 {
-	max_move = std::min(this->action_counts[MoveToAction::Load], max_move);
-	this->PopCargo(CargoReturn(this, dest, max_move, next, current_tile));
-	return max_move;
+	return rttd_vcl_return(this->list, max_move, dest->list, next.base(), current_tile.base());
 }
 
 /**
@@ -646,9 +444,7 @@ uint VehicleCargoList::Return(uint max_move, StationCargoList *dest, StationID n
  */
 uint VehicleCargoList::Shift(uint max_move, VehicleCargoList *dest)
 {
-	max_move = std::min(this->count, max_move);
-	this->PopCargo(CargoShift(this, dest, max_move));
-	return max_move;
+	return rttd_vcl_shift(this->list, max_move, dest->list);
 }
 
 /**
@@ -663,18 +459,7 @@ uint VehicleCargoList::Shift(uint max_move, VehicleCargoList *dest)
  */
 uint VehicleCargoList::Unload(uint max_move, StationCargoList *dest, CargoType cargo, CargoPayment *payment, TileIndex current_tile)
 {
-	uint moved = 0;
-	if (this->action_counts[MoveToAction::Transfer] > 0) {
-		uint move = std::min(this->action_counts[MoveToAction::Transfer], max_move);
-		this->ShiftCargo(CargoTransfer(this, dest, move, current_tile));
-		moved += move;
-	}
-	if (this->action_counts[MoveToAction::Transfer] == 0 && this->action_counts[MoveToAction::Deliver] > 0 && moved < max_move) {
-		uint move = std::min(this->action_counts[MoveToAction::Deliver], max_move - moved);
-		this->ShiftCargo(CargoDelivery(this, move, cargo, payment, current_tile));
-		moved += move;
-	}
-	return moved;
+	return rttd_vcl_unload(this->list, max_move, dest->list, cargo, payment, current_tile.base());
 }
 
 /**
@@ -685,9 +470,7 @@ uint VehicleCargoList::Unload(uint max_move, StationCargoList *dest, CargoType c
  */
 uint VehicleCargoList::Truncate(uint max_move)
 {
-	max_move = std::min(this->count, max_move);
-	this->PopCargo(CargoRemoval<VehicleCargoList>(this, max_move));
-	return max_move;
+	return rttd_vcl_truncate(this->list, max_move);
 }
 
 /**
@@ -697,20 +480,79 @@ uint VehicleCargoList::Truncate(uint max_move)
  * @param avoid Station to exclude from routing and current next hop of packets to reroute.
  * @param avoid2 Additional station to exclude from routing.
  * @param ge GoodsEntry to get the routing info from.
- * @return The number of elements that got rerouted.
+ * @return Amount of cargo actually rerouted.
  */
 uint VehicleCargoList::Reroute(uint max_move, VehicleCargoList *dest, StationID avoid, StationID avoid2, const GoodsEntry *ge)
 {
-	max_move = std::min(this->action_counts[MoveToAction::Transfer], max_move);
-	this->ShiftCargo(VehicleCargoReroute(this, dest, max_move, avoid, avoid2, ge));
-	return max_move;
+	return rttd_vcl_reroute(this->list, max_move, dest->list, avoid.base(), avoid2.base(), ge);
 }
 
-/*
- *
- * Station cargo list implementation.
- *
+/** Copy the packets and designation counts to the temporary storage for saving. */
+void VehicleCargoList::PrepareSave()
+{
+	this->sl_packets.clear();
+	this->ForEachPacket([this](CargoPacket *cp) { this->sl_packets.push_back(cp); });
+	for (uint i = 0; i < to_underlying(MoveToAction::End); i++) this->sl_action_counts[i] = this->Header().action_counts[i];
+}
+
+/** Clear the temporary storage for saving and loading. */
+void VehicleCargoList::FinishSaveLoad()
+{
+	this->sl_packets.clear();
+	this->sl_action_counts = {};
+}
+
+/**
+ * Move the loaded packets, whose pointers have been fixed, to the list; the caches are rebuilt later by CargoPacket::AfterLoad.
+ * @param set_action_counts Whether the designation counts were loaded.
  */
+void VehicleCargoList::FinishLoad(bool set_action_counts)
+{
+	for (CargoPacket *cp : this->sl_packets) rttd_vcl_push_loaded(this->list, cp);
+	if (set_action_counts) {
+		RttdVehicleCargoHeader &h = *reinterpret_cast<RttdVehicleCargoHeader *>(this->list);
+		for (uint i = 0; i < to_underlying(MoveToAction::End); i++) h.action_counts[i] = this->sl_action_counts[i];
+	}
+	this->FinishSaveLoad();
+}
+
+StationCargoList::StationCargoList() : list(rttd_scl_new()) {}
+
+/** Destroy the list and the packets in it. */
+StationCargoList::~StationCargoList()
+{
+	rttd_scl_delete(this->list);
+}
+
+/** Empty the list without deleting the packets: the pools are being cleaned. */
+void StationCargoList::OnCleanPool()
+{
+	rttd_scl_clear(this->list);
+}
+
+/**
+ * Call a function for the lists of packets, in next hop order.
+ * @param only Only the list of this next hop, or all lists when negative.
+ * @param f Function called with ctx, the next hop and the packets of its list.
+ * @param ctx Context for f.
+ */
+void StationCargoList::ForEachList(int only, void (*f)(void *, StationID, CargoPacket *const *, size_t), void *ctx) const
+{
+	struct Forward {
+		void (*f)(void *, StationID, CargoPacket *const *, size_t);
+		void *ctx;
+	} fwd{f, ctx};
+	rttd_scl_for_each_list(this->list, only, [](void *c, uint16_t next, CargoPacket *const *packets, size_t n) {
+		Forward &fwd = *static_cast<Forward *>(c);
+		fwd.f(fwd.ctx, StationID{next}, packets, n);
+	}, &fwd);
+}
+
+/** @return The number of next hops with packets (MultiMap::MapSize in OpenTTD). */
+size_t StationCargoList::MapSize() const
+{
+	return rttd_scl_map_size(this->list);
+}
 
 /**
  * Appends the given cargo packet to the range of packets with the same next station
@@ -723,72 +565,32 @@ uint VehicleCargoList::Reroute(uint max_move, VehicleCargoList *dest, StationID 
 void StationCargoList::Append(CargoPacket *cp, StationID next)
 {
 	assert(cp != nullptr);
-	this->AddToCache(cp);
+	rttd_scl_append(this->list, cp, next.base());
+}
 
-	StationCargoPacketMap::List &list = this->packets[next];
-	for (StationCargoPacketMap::List::reverse_iterator it(list.rbegin());
-			it != list.rend(); it++) {
-		if (StationCargoList::TryMerge(*it, cp)) return;
-	}
-
-	/* The packet could not be merged with another one */
-	list.push_back(cp);
+/** Invalidates the cached data and rebuild it. */
+void StationCargoList::InvalidateCache()
+{
+	rttd_scl_invalidate_cache(this->list);
 }
 
 /**
- * Shifts cargo from the front of the packet list for a specific station and
- * applies some action to it.
- * @tparam Taction Action class or function to be used. It should define
- *                 "bool operator()(CargoPacket *)". If true is returned the
- *                 cargo packet will be removed from the list. Otherwise it
- *                 will be kept and the loop will be aborted.
- * @param action Action instance to be applied.
- * @param next Next hop the cargo wants to visit.
- * @return True if all packets with the given next hop have been removed,
- *         False otherwise.
+ * Check for cargo headed for a specific station.
+ * @param next Station the cargo is headed for.
+ * @return If there is any cargo for that station.
  */
-template <class Taction>
-bool StationCargoList::ShiftCargo(Taction &action, StationID next)
+bool StationCargoList::HasCargoFor(std::span<const StationID> next) const
 {
-	std::pair<Iterator, Iterator> range(this->packets.equal_range(next));
-	for (Iterator it(range.first); it != range.second && it.GetKey() == next;) {
-		if (action.MaxMove() == 0) return false;
-		CargoPacket *cp = *it;
-		if (action(cp)) {
-			it = this->packets.erase(it);
-		} else {
-			return false;
-		}
-	}
-	return true;
+	return rttd_scl_has_cargo_for(this->list, StationSpan(next), next.size());
 }
 
 /**
- * Shifts cargo from the front of the packet list for a specific station and
- * and optional also from the list for "any station", then applies some action
- * to it.
- * @tparam Taction Action class or function to be used. It should define
- *                 "bool operator()(CargoPacket *)". If true is returned the
- *                 cargo packet will be removed from the list. Otherwise it
- *                 will be kept and the loop will be aborted.
- * @param action Action instance to be applied.
- * @param next Next hop the cargo wants to visit.
- * @param include_invalid If cargo from the StationID::Invalid() list should be
- *                        used if necessary.
- * @return Amount of cargo actually moved.
+ * Returns first station of the first cargo packet in this list.
+ * @return The before mentioned station.
  */
-template <class Taction>
-uint StationCargoList::ShiftCargo(Taction action, std::span<const StationID> next, bool include_invalid)
+StationID StationCargoList::GetFirstStation() const
 {
-	uint max_move = action.MaxMove();
-	for (auto it = next.rbegin(); it != next.rend(); ++it) {
-		this->ShiftCargo(action, *it);
-		if (action.MaxMove() == 0) break;
-	}
-	if (include_invalid && action.MaxMove() > 0) {
-		this->ShiftCargo(action, StationID::Invalid());
-	}
-	return max_move - action.MaxMove();
+	return StationID{rttd_scl_first_station(this->list)};
 }
 
 /**
@@ -801,48 +603,10 @@ uint StationCargoList::ShiftCargo(Taction action, std::span<const StationID> nex
  */
 uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_source)
 {
-	max_move = std::min(max_move, this->count);
-	uint prev_count = this->count;
-	uint moved = 0;
-	uint loop = 0;
-	bool do_count = cargo_per_source != nullptr;
-	while (max_move > moved) {
-		for (Iterator it(this->packets.begin()); it != this->packets.end();) {
-			CargoPacket *cp = *it;
-			if (prev_count > max_move && RandomRange(prev_count) < prev_count - max_move) {
-				if (do_count && loop == 0) {
-					(*cargo_per_source)[cp->first_station] += cp->count;
-				}
-				++it;
-				continue;
-			}
-			uint diff = max_move - moved;
-			if (cp->count > diff) {
-				if (diff > 0) {
-					this->RemoveFromCache(cp, diff);
-					cp->Reduce(diff);
-					moved += diff;
-				}
-				if (loop > 0) {
-					if (do_count) (*cargo_per_source)[cp->first_station] -= diff;
-					return moved;
-				} else {
-					if (do_count) (*cargo_per_source)[cp->first_station] += cp->count;
-					++it;
-				}
-			} else {
-				it = this->packets.erase(it);
-				if (do_count && loop > 0) {
-					(*cargo_per_source)[cp->first_station] -= cp->count;
-				}
-				moved += cp->count;
-				this->RemoveFromCache(cp, cp->count);
-				delete cp;
-			}
-		}
-		loop++;
-	}
-	return moved;
+	if (cargo_per_source == nullptr) return rttd_scl_truncate(this->list, max_move, nullptr, nullptr);
+	return rttd_scl_truncate(this->list, max_move, [](void *ctx, uint16_t station, uint32_t amount) {
+		(*static_cast<StationCargoAmountMap *>(ctx))[StationID{station}] += amount;
+	}, cargo_per_source);
 }
 
 /**
@@ -855,7 +619,7 @@ uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_
  */
 uint StationCargoList::Reserve(uint max_move, VehicleCargoList *dest, std::span<const StationID> next_station, TileIndex current_tile)
 {
-	return this->ShiftCargo(CargoReservation(this, dest, max_move, current_tile), next_station, true);
+	return rttd_scl_reserve(this->list, max_move, dest->list, StationSpan(next_station), next_station.size(), current_tile.base());
 }
 
 /**
@@ -872,14 +636,7 @@ uint StationCargoList::Reserve(uint max_move, VehicleCargoList *dest, std::span<
  */
 uint StationCargoList::Load(uint max_move, VehicleCargoList *dest, std::span<const StationID> next_station, TileIndex current_tile)
 {
-	uint move = std::min(dest->ActionCount(VehicleCargoList::MoveToAction::Load), max_move);
-	if (move > 0) {
-		this->reserved_count -= move;
-		dest->Reassign<VehicleCargoList::MoveToAction::Load, VehicleCargoList::MoveToAction::Keep>(move);
-		return move;
-	} else {
-		return this->ShiftCargo(CargoLoad{this, dest, max_move, current_tile}, next_station, true);
-	}
+	return rttd_scl_load(this->list, max_move, dest->list, StationSpan(next_station), next_station.size(), current_tile.base());
 }
 
 /**
@@ -889,21 +646,19 @@ uint StationCargoList::Load(uint max_move, VehicleCargoList *dest, std::span<con
  * @param avoid Station to exclude from routing and current next hop of packets to reroute.
  * @param avoid2 Additional station to exclude from routing.
  * @param ge GoodsEntry to get the routing info from.
- * @return The number of elements that got rerouted.
+ * @return Amount of cargo actually rerouted.
  */
 uint StationCargoList::Reroute(uint max_move, StationCargoList *dest, StationID avoid, StationID avoid2, const GoodsEntry *ge)
 {
-	return this->ShiftCargo(StationCargoReroute(this, dest, max_move, avoid, avoid2, ge), {&avoid, 1}, false);
+	return rttd_scl_reroute(this->list, max_move, dest->list, avoid.base(), avoid2.base(), ge);
 }
 
-/*
- * We have to instantiate everything we want to be usable.
- */
-template class CargoList<VehicleCargoList, CargoPacketList>;
-template class CargoList<StationCargoList, StationCargoPacketMap>;
-
-/**
- * Moves some cargo from one designation to another.
- * @return Amount of cargo actually reassigned.
- */
-template uint VehicleCargoList::Reassign<VehicleCargoList::MoveToAction::Deliver, VehicleCargoList::MoveToAction::Keep>(uint);
+/** Move the loaded packets, whose pointers have been fixed, to the list; the caches are rebuilt later by CargoPacket::AfterLoad. */
+void StationCargoList::FinishLoad()
+{
+	for (auto &[next, packets] : this->sl_packets) {
+		std::vector<CargoPacket *> v(packets.begin(), packets.end());
+		rttd_scl_push_loaded(this->list, next.base(), v.data(), v.size());
+	}
+	this->sl_packets.clear();
+}

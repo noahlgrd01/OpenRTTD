@@ -695,8 +695,8 @@ public:
 		SaveLoad::Variable<VarFileType::U16>("cargo_cap", SLE_OBJECT_ADDRESS(Vehicle, cargo_cap)),
 		SaveLoad::Variable<VarFileType::U16>("refit_cap", SLE_OBJECT_ADDRESS(Vehicle, refit_cap), SaveLoadVersion::GoalProgressPlaneAcceleration),
 		SaveLoad::Variable<VarFileType::U16>("cargo_count", SLE_GLOBAL_ADDRESS(_cargo_count), SaveLoadVersion::MinVersion, SaveLoadVersion::CargoPackets),
-		SaveLoad::ReferenceList<SLRefType::CargoPacket>("cargo.packets", SLE_OBJECT_ADDRESS(Vehicle, cargo.packets), SaveLoadVersion::CargoPackets),
-		SaveLoad::Array<VarFileType::U32, to_underlying(VehicleCargoList::MoveToAction::End)>("cargo.action_counts", SLE_OBJECT_ADDRESS(Vehicle, cargo.action_counts), SaveLoadVersion::CargoReservation),
+		SaveLoad::ReferenceList<SLRefType::CargoPacket>("cargo.packets", SLE_OBJECT_ADDRESS(Vehicle, cargo.sl_packets), SaveLoadVersion::CargoPackets),
+		SaveLoad::Array<VarFileType::U32, to_underlying(VehicleCargoList::MoveToAction::End)>("cargo.action_counts", SLE_OBJECT_ADDRESS(Vehicle, cargo.sl_action_counts), SaveLoadVersion::CargoReservation),
 		SaveLoad::Variable<VarFileType::U16>("cargo_age_counter", SLE_OBJECT_ADDRESS(Vehicle, cargo_age_counter), SaveLoadVersion::NewGRFCustomCargoAging),
 
 		SaveLoad::Variable<VarFileType::U8>("day_counter", SLE_OBJECT_ADDRESS(Vehicle, day_counter)),
@@ -786,7 +786,10 @@ public:
 
 	void Save(Vehicle *v) const override
 	{
+		/* The cargo list is owned by Rust; its packets and counts are saved from a temporary copy. */
+		v->cargo.PrepareSave();
 		SlObject(v, this->GetDescription());
+		v->cargo.FinishSaveLoad();
 	}
 
 	void Load(Vehicle *v) const override
@@ -797,6 +800,8 @@ public:
 	void FixPointers(Vehicle *v) const override
 	{
 		SlObject(v, this->GetDescription());
+		/* The pointers are fixed: hand the packets to the cargo list. */
+		v->cargo.FinishLoad(!IsSavegameVersionBefore(SaveLoadVersion::CargoReservation));
 	}
 };
 

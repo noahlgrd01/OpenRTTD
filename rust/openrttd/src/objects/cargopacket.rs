@@ -14,6 +14,7 @@
 use super::subsidy::Source;
 use crate::core::pool::Pool;
 use crate::map::MapState;
+use std::ptr::NonNull;
 
 /// `INVALID_TILE`.
 pub const INVALID_TILE: u32 = u32::MAX;
@@ -133,6 +134,36 @@ fn packets() -> &'static mut Pool<Box<CargoPacket>> {
     unsafe { &mut *(&raw mut CARGO_PACKETS) }
 }
 
+/// `CargoPacket::Split`: split `new_size` items off `cp` into a new packet; `None` when the pool is full.
+pub fn split(cp: &mut CargoPacket, new_size: u32) -> Option<NonNull<CargoPacket>> {
+    let pool = packets();
+    if !pool.can_allocate(1) {
+        return None;
+    }
+    let fs = cp.feeder_share_of(new_size);
+    let new = cp.split_copy(new_size as u16, fs);
+    cp.feeder_share = cp.feeder_share.saturating_sub(fs);
+    cp.count = (cp.count as u32).wrapping_sub(new_size) as u16;
+    let i = pool.insert(Box::new(new)).ok()?;
+    let b = pool.get_mut(i).unwrap();
+    b.index = i as u32;
+    Some(NonNull::from(&mut **b))
+}
+
+/// Delete a packet (`delete cp`).
+pub fn delete(cp: NonNull<CargoPacket>) {
+    // SAFETY: packets handed around are live members of the pool.
+    let index = unsafe { cp.as_ref().index };
+    packets().remove(index as usize);
+}
+
+/// `CargoPacket::Merge`: merge `other` into `cp` and delete it.
+pub fn merge(cp: &mut CargoPacket, other: NonNull<CargoPacket>) {
+    // SAFETY: as for delete.
+    cp.absorb(unsafe { other.as_ref() });
+    delete(other);
+}
+
 /// `CargoPacket::InvalidateAllFrom(Source)`.
 pub fn invalidate_source(pool: &mut Pool<Box<CargoPacket>>, src: Source) {
     for i in 0..pool.pool_size() {
@@ -171,34 +202,14 @@ pub mod logic_ffi {
     /// `cp` must be a valid packet of the pool.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_cargopacket_split(cp: *mut CargoPacket, new_size: u32) -> *mut CargoPacket {
-        let pool = packets();
-        if !pool.can_allocate(1) {
-            return std::ptr::null_mut();
-        }
-        let cp = unsafe { &mut *cp };
-        let fs = cp.feeder_share_of(new_size);
-        let new = cp.split_copy(new_size as u16, fs);
-        cp.feeder_share = cp.feeder_share.saturating_sub(fs);
-        cp.count = (cp.count as u32).wrapping_sub(new_size) as u16;
-        match pool.insert(Box::new(new)) {
-            Ok(i) => {
-                let b = pool.get_mut(i).unwrap();
-                b.index = i as u32;
-                &mut **b as *mut CargoPacket
-            }
-            Err(_) => std::ptr::null_mut(),
-        }
+        split(unsafe { &mut *cp }, new_size).map_or(std::ptr::null_mut(), |p| p.as_ptr())
     }
 
     /// # Safety
     /// `cp` and `other` must be valid packets of the pool; `other` is removed.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_cargopacket_merge(cp: *mut CargoPacket, other: *mut CargoPacket) {
-        let index = unsafe {
-            (*cp).absorb(&*other);
-            (*other).index
-        };
-        packets().remove(index as usize);
+        merge(unsafe { &mut *cp }, unsafe { NonNull::new_unchecked(other) });
     }
 
     /// # Safety

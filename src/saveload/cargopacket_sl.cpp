@@ -30,11 +30,9 @@
 		 * to the current tile of the vehicle to prevent excessive profits
 		 */
 		for (const Vehicle *v : Vehicle::Iterate()) {
-			const CargoPacketList *packets = v->cargo.Packets();
-			for (VehicleCargoList::ConstIterator it(packets->begin()); it != packets->end(); it++) {
-				CargoPacket *cp = *it;
+			v->cargo.ForEachPacket([v](CargoPacket *cp) {
 				cp->source_xy = Station::IsValidID(cp->first_station) ? Station::Get(cp->first_station)->xy : v->tile;
-			}
+			});
 		}
 
 		/* Store position of the station where the goods come from, so there
@@ -45,11 +43,9 @@
 		for (Station *st : Station::Iterate()) {
 			for (GoodsEntry &ge : st->goods) {
 				if (!ge.HasData()) continue;
-				const StationCargoPacketMap *packets = ge.GetData().cargo.Packets();
-				for (StationCargoList::ConstIterator it(packets->begin()); it != packets->end(); it++) {
-					CargoPacket *cp = *it;
+				ge.GetData().cargo.ForEachPacket([st](StationID, CargoPacket *cp) {
 					cp->source_xy = Station::IsValidID(cp->first_station) ? Station::Get(cp->first_station)->xy : st->xy;
-				}
+				});
 			}
 		}
 	}
@@ -85,36 +81,27 @@
 		for (Station *st : Station::Iterate()) {
 			for (GoodsEntry &ge : st->goods) {
 				if (!ge.HasData()) continue;
-				StationCargoList &cargo_list = ge.GetData().cargo;
-				for (auto it = cargo_list.Packets()->begin(); it != cargo_list.Packets()->end(); ++it) {
-					for (CargoPacket *cp : it->second) {
-						if (cp->source_xy != INVALID_TILE && cp->source_xy != st->xy) {
-							cp->travelled.x = TileX(cp->source_xy) - TileX(st->xy);
-							cp->travelled.y = TileY(cp->source_xy) - TileY(st->xy);
-						}
+				ge.GetData().cargo.ForEachPacket([st](StationID, CargoPacket *cp) {
+					if (cp->source_xy != INVALID_TILE && cp->source_xy != st->xy) {
+						cp->travelled.x = TileX(cp->source_xy) - TileX(st->xy);
+						cp->travelled.y = TileY(cp->source_xy) - TileY(st->xy);
 					}
-				}
+				});
 			}
 		}
 
 		/* Update the cargo-traveled in vehicles as if they were loaded at the source tile. */
 		for (Vehicle *v : Vehicle::Iterate()) {
-			for (auto it = v->cargo.Packets()->begin(); it != v->cargo.Packets()->end(); it++) {
-				if ((*it)->source_xy != INVALID_TILE) {
-					(*it)->UpdateLoadingTile((*it)->source_xy);
-				}
-			}
+			v->cargo.ForEachPacket([](CargoPacket *cp) {
+				if (cp->source_xy != INVALID_TILE) cp->UpdateLoadingTile(cp->source_xy);
+			});
 		}
 	}
 
-#ifdef WITH_ASSERT
 	/* in_vehicle is a NOSAVE; it tells if cargo is in a vehicle or not. Restore the value in here. */
 	for (Vehicle *v : Vehicle::Iterate()) {
-		for (auto it = v->cargo.Packets()->begin(); it != v->cargo.Packets()->end(); it++) {
-			(*it)->in_vehicle = true;
-		}
+		v->cargo.ForEachPacket([](CargoPacket *cp) { cp->in_vehicle = true; });
 	}
-#endif /* WITH_ASSERT */
 }
 
 /**

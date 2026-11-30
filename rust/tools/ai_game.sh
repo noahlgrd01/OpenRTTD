@@ -5,6 +5,7 @@
 # must be identical. This exercises companies, stations, vehicles, orders, pathfinding and cargo.
 #
 # Usage: ai_game.sh <reference-openttd> <openrttd-openttd> [ticks] [workdir] [seed...]
+# Environment: CFG_EXTRA (extra openttd.cfg lines, e.g. "[linkgraph]\ndistribution_pax = 2" for cargodist).
 set -u
 REF=$(realpath "$1"); NEW=$(realpath "$2"); TICKS=${3:-30000}; WORK=$(realpath -m "${4:-$(mktemp -d)}")
 shift $(( $# >= 4 ? 4 : $# ))
@@ -21,6 +22,7 @@ for seed in $SEEDS; do
 		d="$WORK/$seed-$b"; rm -rf "$d"; mkdir -p "$d/ai"
 		cp -r "$HERE/test_ai" "$d/ai/testai"
 		printf '[misc]\nsavegame_format = none\n[gui]\nautosave_on_exit = true\nautosave = off\n[difficulty]\nmax_no_competitors = 2\ncompetitors_interval = 1\n[ai_players]\ntestai =\ntestai =\n' > "$d/openttd.cfg"
+		[ -n "$CFG_EXTRA" ] && printf "$CFG_EXTRA\n" >> "$d/openttd.cfg"
 		(cd "$d" && "$bin" -x -c openttd.cfg -g -G "$seed" -v null:ticks="$TICKS" -s null -m null -d script=4 > run.log 2>&1)
 		grep -F "] [I] " "$d/run.log" | sed 's/.*\] \[I\] //' > "$d/ai.log"
 	done

@@ -192,7 +192,8 @@ static OldPersistentStorage _old_st_persistent_storage;
  */
 static void SwapPackets(GoodsEntry *ge)
 {
-	StationCargoPacketMap &ge_packets = const_cast<StationCargoPacketMap &>(*ge->GetOrCreateData().cargo.Packets());
+	/* The packets are kept in the temporary storage of the list until the pointers are fixed. */
+	StationCargoSaveMap &ge_packets = ge->GetOrCreateData().cargo.sl_packets;
 
 	if (_packets.empty()) {
 		std::map<StationID, std::list<CargoPacket *> >::iterator it(ge_packets.find(StationID::Invalid()));
@@ -277,11 +278,13 @@ public:
 			return;
 		}
 
-		const auto *packets = ge->GetData().cargo.Packets();
-		SlSetStructListLength(packets->MapSize());
-		for (StationCargoPacketMap::ConstMapIterator it(packets->begin()); it != packets->end(); ++it) {
-			SlObject(const_cast<StationCargoPacketMap::value_type *>(&(*it)), this->GetDescription());
-		}
+		const StationCargoList &cargo = ge->GetData().cargo;
+		SlSetStructListLength(cargo.MapSize());
+		auto description = this->GetDescription();
+		cargo.ForEachList(-1, [](void *ctx, StationID next, CargoPacket *const *packets, size_t n) {
+			StationCargoPair pair{next, std::list<CargoPacket *>(packets, packets + n)};
+			SlObject(&pair, *static_cast<SaveLoadTable *>(ctx));
+		}, &description);
 	}
 
 	void Load(GoodsEntry *ge) const override
@@ -293,7 +296,7 @@ public:
 		StationCargoPair pair;
 		for (uint j = 0; j < num_dests; ++j) {
 			SlObject(&pair, this->GetLoadDescription());
-			const_cast<StationCargoPacketMap &>(*(data.cargo.Packets()))[pair.first].swap(pair.second);
+			data.cargo.sl_packets[pair.first].swap(pair.second);
 			assert(pair.second.empty());
 		}
 	}
@@ -302,8 +305,8 @@ public:
 	{
 		if (!ge->HasData()) return;
 
-		for (StationCargoPacketMap::ConstMapIterator it = ge->GetData().cargo.Packets()->begin(); it != ge->GetData().cargo.Packets()->end(); ++it) {
-			SlObject(const_cast<StationCargoPair *>(&(*it)), this->GetDescription());
+		for (auto &pair : ge->GetData().cargo.sl_packets) {
+			SlObject(&pair, this->GetDescription());
 		}
 	}
 };
@@ -491,7 +494,7 @@ public:
 		SlSetStructListLength(NUM_CARGO);
 
 		for (GoodsEntry &ge : st->goods) {
-			SlStationGoods::cargo_reserved_count = ge.HasData() ? ge.GetData().cargo.reserved_count : 0;
+			SlStationGoods::cargo_reserved_count = ge.HasData() ? ge.GetData().cargo.ReservedCount() : 0;
 			SlObject(&ge, this->GetDescription());
 		}
 	}
@@ -513,7 +516,7 @@ public:
 			GoodsEntry &ge = *it;
 			SlObject(&ge, this->GetLoadDescription());
 			if (!IsSavegameVersionBefore(SaveLoadVersion::CargoReservation) && SlStationGoods::cargo_reserved_count != 0) {
-				ge.GetOrCreateData().cargo.reserved_count = SlStationGoods::cargo_reserved_count;
+				ge.GetOrCreateData().cargo.Header().reserved_count = SlStationGoods::cargo_reserved_count;
 			}
 			if (IsSavegameVersionBefore(SaveLoadVersion::Cargodist)) {
 				SwapPackets(&ge);
@@ -554,6 +557,8 @@ public:
 			} else {
 				SlObject(&ge, this->GetDescription());
 			}
+			/* The pointers are fixed: hand the packets to the cargo list. */
+			if (ge.HasData()) ge.GetData().cargo.FinishLoad();
 		}
 	}
 };

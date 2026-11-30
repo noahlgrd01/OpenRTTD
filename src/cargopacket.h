@@ -17,7 +17,6 @@
 #include "order_type.h"
 #include "cargo_type.h"
 #include "source_type.h"
-#include "core/multimap.hpp"
 #include "saveload/saveload_type.h"
 
 /** Unique identifier for a single cargo packet. */
@@ -34,7 +33,6 @@ extern const RttdPoolOps _cargopacket_pool;
 
 struct GoodsEntry; // forward-declare for Stage() and RerouteStalePackets()
 
-template <class Tinst, class Tcont> class CargoList;
 class StationCargoList; // forward-declare, so we can use it in VehicleCargoList.
 extern SaveLoadTable GetCargoPacketDesc();
 
@@ -60,7 +58,6 @@ private:
 	StationID next_hop = StationID::Invalid(); ///< Station where the cargo wants to go next.
 
 	/** The CargoList caches, thus needs to know about it. */
-	template <class Tinst, class Tcont> friend class CargoList;
 	friend class VehicleCargoList;
 	friend class StationCargoList;
 	/** We want this to be saved, right? */
@@ -249,22 +246,30 @@ public:
 	static void AfterLoad();
 };
 
-/**
- * Simple collection class for a list of cargo packets.
- * @tparam Tinst Actual instantiation of this cargo list.
- */
-template <class Tinst, class Tcont>
-class CargoList {
-public:
-	/** The iterator for our container. */
-	typedef typename Tcont::iterator Iterator;
-	/** The reverse iterator for our container. */
-	typedef typename Tcont::reverse_iterator ReverseIterator;
-	/** The const iterator for our container. */
-	typedef typename Tcont::const_iterator ConstIterator;
-	/** The const reverse iterator for our container. */
-	typedef typename Tcont::const_reverse_iterator ConstReverseIterator;
+/** Cached values at the start of the Rust vehicle cargo list (objects::cargolist::VehicleCargoList). */
+struct RttdVehicleCargoHeader {
+	uint32_t count; ///< Number of cargo entities.
+	uint32_t action_counts[4]; ///< Counts of cargo to be transferred, delivered, kept and loaded.
+	uint64_t cargo_periods_in_transit; ///< Sum of the cargo aging periods in transit of each entity.
+	int64_t feeder_share; ///< Feeder share of all packets.
+};
 
+/** Cached values at the start of the Rust station cargo list (objects::cargolist::StationCargoList). */
+struct RttdStationCargoHeader {
+	uint32_t count; ///< Number of cargo entities available for loading.
+	uint32_t reserved_count; ///< Amount of cargo being reserved for loading.
+	uint64_t cargo_periods_in_transit; ///< Sum of the cargo aging periods in transit of each entity.
+};
+
+class StationCargoList;
+struct CargoPayment;
+
+/**
+ * CargoList that is used for vehicles. The packets and the logic are owned by Rust
+ * (rust/openrttd/src/objects/cargolist.rs); this class is its C++ interface.
+ */
+class VehicleCargoList {
+public:
 	/** Kind of actions that could be done with packets on move. */
 	enum class MoveToAction : uint8_t {
 		Transfer, ///< Transfer the cargo to the station.
@@ -274,34 +279,40 @@ public:
 		End, ///< End marker.
 	};
 
-protected:
-	uint count = 0; ///< Cache for the number of cargo entities.
-	uint64_t cargo_periods_in_transit = 0; ///< Cache for the sum of number of cargo aging periods in transit of each entity; comparable to man-hours.
+private:
+	struct RttdVehicleCargoList *list; ///< The Rust list.
 
-	Tcont packets{}; ///< The cargo packets in this list.
+	inline const RttdVehicleCargoHeader &Header() const { return *reinterpret_cast<const RttdVehicleCargoHeader *>(this->list); }
 
-	void AddToCache(const CargoPacket *cp);
+	/* Temporary storage while saving and loading; the packets are references (indices) until the pointers are fixed. */
+	std::list<CargoPacket *> sl_packets{}; ///< NOSAVE: packets being saved or loaded.
+	std::array<uint, to_underlying(MoveToAction::End)> sl_action_counts{}; ///< NOSAVE: designation counts being saved or loaded.
 
-	void RemoveFromCache(const CargoPacket *cp, uint count);
-
-	static bool TryMerge(CargoPacket *cp, CargoPacket *icp);
+	friend class StationCargoList;
+	friend class SlVehicleCommon;
 
 public:
-	/** Create the cargo list. */
-	CargoList() {}
+	static uint16_t StageFlow(void *ctx, CargoPacket *cp, uint8_t mode, bool *restricted);
 
-	~CargoList();
+	VehicleCargoList();
+	~VehicleCargoList();
+	VehicleCargoList(const VehicleCargoList &) = delete;
+	VehicleCargoList &operator=(const VehicleCargoList &) = delete;
 
 	void OnCleanPool();
 
 	/**
-	 * Returns a pointer to the cargo packet list (so you can iterate over it etc).
-	 * @return Pointer to the packet list.
+	 * Call a function for each packet, in order.
+	 * @param f Function taking a CargoPacket *; it must not change the list.
 	 */
-	inline const Tcont *Packets() const
+	template <typename F>
+	void ForEachPacket(F f) const
 	{
-		return &this->packets;
+		for (size_t i = 0, n = this->Length(); i < n; i++) f(this->PacketAt(i));
 	}
+
+	size_t Length() const;
+	CargoPacket *PacketAt(size_t i) const;
 
 	/**
 	 * Returns average number of cargo aging periods in transit for a cargo entity.
@@ -309,67 +320,8 @@ public:
 	 */
 	inline uint PeriodsInTransit() const
 	{
-		return this->count == 0 ? 0 : this->cargo_periods_in_transit / this->count;
+		return this->Header().count == 0 ? 0 : static_cast<uint>(this->Header().cargo_periods_in_transit / this->Header().count);
 	}
-
-	void InvalidateCache();
-};
-
-typedef std::list<CargoPacket *> CargoPacketList;
-
-/**
- * CargoList that is used for vehicles.
- */
-class VehicleCargoList : public CargoList<VehicleCargoList, CargoPacketList> {
-protected:
-	/** The (direct) parent of this class. */
-	typedef CargoList<VehicleCargoList, CargoPacketList> Parent;
-
-	Money feeder_share; ///< Cache for the feeder share.
-	EnumIndexArray<uint, MoveToAction, MoveToAction::End> action_counts{}; ///< Counts of cargo to be transferred, delivered, kept and loaded.
-
-	template <class Taction>
-	void ShiftCargo(Taction action);
-
-	template <class Taction>
-	void PopCargo(Taction action);
-
-	/**
-	 * Assert that the designation counts add up.
-	 */
-	inline void AssertCountConsistency() const
-	{
-		assert(this->action_counts[MoveToAction::Keep] +
-				this->action_counts[MoveToAction::Deliver] +
-				this->action_counts[MoveToAction::Transfer] +
-				this->action_counts[MoveToAction::Load] == this->count);
-	}
-
-	void AddToCache(const CargoPacket *cp);
-	void RemoveFromCache(const CargoPacket *cp, uint count);
-
-	void AddToMeta(const CargoPacket *cp, MoveToAction action);
-	void RemoveFromMeta(const CargoPacket *cp, MoveToAction action, uint count);
-	uint TryRemoveFromMeta(const CargoPacket *cp, MoveToAction action, uint count);
-
-	static MoveToAction ChooseAction(const CargoPacket *cp, StationID cargo_next,
-			StationID current_station, bool accepted, std::span<const StationID> next_station);
-
-public:
-	/** The station cargo list needs to control the unloading. */
-	friend class StationCargoList;
-	/** The super class ought to know what it's doing. */
-	friend class CargoList<VehicleCargoList, CargoPacketList>;
-	/* So we can use private/protected variables in the saveload code */
-	friend class SlVehicleCommon;
-
-	friend class CargoShift;
-	friend class CargoTransfer;
-	friend class CargoDelivery;
-	template <class Tsource>
-	friend class CargoRemoval;
-	friend class CargoReturn;
-	friend class VehicleCargoReroute;
 
 	/**
 	 * Returns the first station of the first cargo packet in this list.
@@ -377,7 +329,7 @@ public:
 	 */
 	inline StationID GetFirstStation() const
 	{
-		return this->count == 0 ? StationID::Invalid() : this->packets.front()->first_station;
+		return this->Header().count == 0 ? StationID::Invalid() : this->PacketAt(0)->GetFirstStation();
 	}
 
 	/**
@@ -386,7 +338,7 @@ public:
 	 */
 	inline Money GetFeederShare() const
 	{
-		return this->feeder_share;
+		return this->Header().feeder_share;
 	}
 
 	/**
@@ -396,17 +348,16 @@ public:
 	 */
 	inline uint ActionCount(MoveToAction action) const
 	{
-		return this->action_counts[action];
+		return this->Header().action_counts[to_underlying(action)];
 	}
 
 	/**
-	 * Returns sum of cargo on board the vehicle (ie not only
-	 * reserved).
+	 * Returns sum of cargo on board the vehicle (ie not only reserved).
 	 * @return Cargo on board the vehicle.
 	 */
 	inline uint StoredCount() const
 	{
-		return this->count - this->action_counts[MoveToAction::Load];
+		return this->Header().count - this->ActionCount(MoveToAction::Load);
 	}
 
 	/**
@@ -415,7 +366,7 @@ public:
 	 */
 	inline uint TotalCount() const
 	{
-		return this->count;
+		return this->Header().count;
 	}
 
 	/**
@@ -424,7 +375,7 @@ public:
 	 */
 	inline uint ReservedCount() const
 	{
-		return this->action_counts[MoveToAction::Load];
+		return this->ActionCount(MoveToAction::Load);
 	}
 
 	/**
@@ -433,7 +384,7 @@ public:
 	 */
 	inline uint UnloadCount() const
 	{
-		return this->action_counts[MoveToAction::Transfer] + this->action_counts[MoveToAction::Deliver];
+		return this->ActionCount(MoveToAction::Transfer) + this->ActionCount(MoveToAction::Deliver);
 	}
 
 	/**
@@ -442,102 +393,109 @@ public:
 	 */
 	inline uint RemainingCount() const
 	{
-		return this->action_counts[MoveToAction::Keep] + this->action_counts[MoveToAction::Load];
+		return this->ActionCount(MoveToAction::Keep) + this->ActionCount(MoveToAction::Load);
 	}
 
 	void Append(CargoPacket *cp, MoveToAction action = MoveToAction::Keep);
-
 	void AgeCargo();
-
 	void InvalidateCache();
-
 	bool Stage(bool accepted, StationID current_station, std::span<const StationID> next_station, OrderUnloadType unload_type, const GoodsEntry *ge, CargoType cargo, CargoPayment *payment, TileIndex current_tile);
-
-	/**
-	 * Marks all cargo in the vehicle as to be kept. This is mostly useful for
-	 * loading old savegames. When loading is aborted the reserved cargo has
-	 * to be returned first.
-	 */
-	inline void KeepAll()
-	{
-		this->action_counts[MoveToAction::Deliver] = 0;
-		this->action_counts[MoveToAction::Transfer] = 0;
-		this->action_counts[MoveToAction::Load] = 0;
-		this->action_counts[MoveToAction::Keep] = this->count;
-	}
+	void KeepAll();
 
 	/* Methods for moving cargo around. First parameter is always maximum
 	 * amount of cargo to be moved. Second parameter is destination (if
 	 * applicable), return value is amount of cargo actually moved. */
 
 	template <MoveToAction Tfrom, MoveToAction Tto>
-	uint Reassign(uint max_move);
+	uint Reassign(uint max_move)
+	{
+		static_assert((Tfrom != MoveToAction::Transfer && Tto != MoveToAction::Transfer) || (Tfrom == MoveToAction::Deliver && Tto == MoveToAction::Transfer));
+		static_assert(to_underlying(Tfrom) - to_underlying(Tto) == 1 || to_underlying(Tto) - to_underlying(Tfrom) == 1);
+		return this->Reassign(Tfrom, Tto, max_move);
+	}
+	uint Reassign(MoveToAction from, MoveToAction to, uint max_move);
 	uint Return(uint max_move, StationCargoList *dest, StationID next_station, TileIndex current_tile);
 	uint Unload(uint max_move, StationCargoList *dest, CargoType cargo, CargoPayment *payment, TileIndex current_tile);
 	uint Shift(uint max_move, VehicleCargoList *dest);
 	uint Truncate(uint max_move = UINT_MAX);
 	uint Reroute(uint max_move, VehicleCargoList *dest, StationID avoid, StationID avoid2, const GoodsEntry *ge);
+
+	void PrepareSave();
+	void FinishSaveLoad();
+	void FinishLoad(bool set_action_counts);
 };
 
-typedef MultiMap<StationID, CargoPacket *> StationCargoPacketMap;
 typedef std::map<StationID, uint> StationCargoAmountMap;
+/** The lists of packets of a station by next hop, as saved in savegames. */
+typedef std::map<StationID, std::list<CargoPacket *>> StationCargoSaveMap;
 
 /**
- * CargoList that is used for stations.
+ * CargoList that is used for stations. The packets and the logic are owned by Rust
+ * (rust/openrttd/src/objects/cargolist.rs); this class is its C++ interface.
  */
-class StationCargoList : public CargoList<StationCargoList, StationCargoPacketMap> {
-protected:
-	/** The (direct) parent of this class. */
-	typedef CargoList<StationCargoList, StationCargoPacketMap> Parent;
+class StationCargoList {
+private:
+	struct RttdStationCargoList *list; ///< The Rust list.
 
-	uint reserved_count; ///< Amount of cargo being reserved for loading.
+	inline const RttdStationCargoHeader &Header() const { return *reinterpret_cast<const RttdStationCargoHeader *>(this->list); }
+	inline RttdStationCargoHeader &Header() { return *reinterpret_cast<RttdStationCargoHeader *>(this->list); }
+
+	friend class VehicleCargoList;
+	friend class SlStationGoods;
+	friend class SlStationCargo;
 
 public:
-	/** The super class ought to know what it's doing. */
-	friend class CargoList<StationCargoList, StationCargoPacketMap>;
-	/* So we can use private/protected variables in the saveload code */
-	friend class SlStationGoods;
+	StationCargoSaveMap sl_packets{}; ///< NOSAVE: packets being loaded, as references (indices) until the pointers are fixed.
 
-	friend class CargoLoad;
-	friend class CargoTransfer;
-	template <class Tsource>
-	friend class CargoRemoval;
-	friend class CargoReservation;
-	friend class CargoReturn;
-	friend class StationCargoReroute;
+	StationCargoList();
+	~StationCargoList();
+	StationCargoList(const StationCargoList &) = delete;
+	StationCargoList &operator=(const StationCargoList &) = delete;
 
-	static void InvalidateAllFrom(Source src);
+	void OnCleanPool();
 
-	template <class Taction>
-	bool ShiftCargo(Taction &action, StationID next);
+	void ForEachList(int only, void (*f)(void *, StationID, CargoPacket *const *, size_t), void *ctx) const;
 
-	template <class Taction>
-	uint ShiftCargo(Taction action, std::span<const StationID> next, bool include_invalid);
+	/**
+	 * Call a function for each packet, in next hop order.
+	 * @param f Function taking the next hop and a CargoPacket *; it must not change the list.
+	 */
+	template <typename F>
+	void ForEachPacket(F f) const
+	{
+		this->ForEachList(-1, [](void *ctx, StationID next, CargoPacket *const *packets, size_t n) {
+			for (size_t i = 0; i < n; i++) (*static_cast<F *>(ctx))(next, packets[i]);
+		}, &f);
+	}
+
+	/**
+	 * Call a function for each packet headed for a given next hop.
+	 * @param next The next hop.
+	 * @param f Function taking the next hop and a CargoPacket *; it must not change the list.
+	 */
+	template <typename F>
+	void ForEachPacketFor(StationID next, F f) const
+	{
+		this->ForEachList(next.base(), [](void *ctx, StationID next, CargoPacket *const *packets, size_t n) {
+			for (size_t i = 0; i < n; i++) (*static_cast<F *>(ctx))(next, packets[i]);
+		}, &f);
+	}
+
+	size_t MapSize() const;
+
+	/**
+	 * Returns average number of cargo aging periods in transit for a cargo entity.
+	 * @return The before mentioned number.
+	 */
+	inline uint PeriodsInTransit() const
+	{
+		return this->Header().count == 0 ? 0 : static_cast<uint>(this->Header().cargo_periods_in_transit / this->Header().count);
+	}
 
 	void Append(CargoPacket *cp, StationID next);
-
-	/**
-	 * Check for cargo headed for a specific station.
-	 * @param next Station the cargo is headed for.
-	 * @return If there is any cargo for that station.
-	 */
-	inline bool HasCargoFor(std::span<const StationID> next) const
-	{
-		for (const StationID &station : next) {
-			if (this->packets.find(station) != this->packets.end()) return true;
-		}
-		/* Packets for StationID::Invalid() can go anywhere. */
-		return this->packets.find(StationID::Invalid()) != this->packets.end();
-	}
-
-	/**
-	 * Returns first station of the first cargo packet in this list.
-	 * @return The before mentioned station.
-	 */
-	inline StationID GetFirstStation() const
-	{
-		return this->count == 0 ? StationID::Invalid() : this->packets.begin()->second.front()->first_station;
-	}
+	void InvalidateCache();
+	bool HasCargoFor(std::span<const StationID> next) const;
+	StationID GetFirstStation() const;
 
 	/**
 	 * Returns sum of cargo still available for loading at the station.
@@ -546,7 +504,7 @@ public:
 	 */
 	inline uint AvailableCount() const
 	{
-		return this->count;
+		return this->Header().count;
 	}
 
 	/**
@@ -555,7 +513,7 @@ public:
 	 */
 	inline uint ReservedCount() const
 	{
-		return this->reserved_count;
+		return this->Header().reserved_count;
 	}
 
 	/**
@@ -565,7 +523,7 @@ public:
 	 */
 	inline uint TotalCount() const
 	{
-		return this->count + this->reserved_count;
+		return this->Header().count + this->Header().reserved_count;
 	}
 
 	/* Methods for moving cargo around. First parameter is always maximum
@@ -576,6 +534,8 @@ public:
 	uint Load(uint max_move, VehicleCargoList *dest, std::span<const StationID> next, TileIndex current_tile);
 	uint Truncate(uint max_move = UINT_MAX, StationCargoAmountMap *cargo_per_source = nullptr);
 	uint Reroute(uint max_move, StationCargoList *dest, StationID avoid, StationID avoid2, const GoodsEntry *ge);
+
+	void FinishLoad();
 };
 
 #endif /* CARGOPACKET_H */
