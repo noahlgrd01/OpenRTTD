@@ -32,6 +32,7 @@ for climate in arctic tropic; do
 	step "original generator ($climate)"; CFG_EXTRA="[game_creation]\nlandscape = $climate\nland_generator = 0" WORKDIR="$WORK/orig-$climate" "$HERE/determinism.sh" "$REF/openttd" "$NEW/openttd" 2000 3 77 > "$WORK/orig-$climate.log" 2>&1 && ok || ko
 done
 step "AI games (vehicles)"; "$HERE/ai_game.sh" "$REF/openttd" "$NEW/openttd" 30000 "$WORK/ai" 1 42 > "$WORK/ai.log" 2>&1 && ok || ko
+step "AI games (cargodist)"; CFG_EXTRA="[linkgraph]\ndistribution_pax = 2\ndistribution_mail = 1\ndistribution_default = 2\nrecalc_interval = 4\nrecalc_time = 8" "$HERE/ai_game.sh" "$REF/openttd" "$NEW/openttd" 60000 "$WORK/ai-cd" 3 > "$WORK/ai-cd.log" 2>&1 && ok || ko
 step "script objects (GS)"; "$HERE/gs_objects.sh" "$REF/openttd" "$NEW/openttd" "$WORK/gsobj" > "$WORK/gsobj.log" 2>&1 && ok || ko
 step "savegames new -> reference"; "$HERE/crosscompat.sh" "$NEW/openttd" "$REF/openttd" "$WORK/x1" > "$WORK/x1.log" 2>&1; grep -qE "FAILED|differences" "$WORK/x1.log" && ko || ok
 step "savegames reference -> new"; "$HERE/crosscompat.sh" "$REF/openttd" "$NEW/openttd" "$WORK/x2" > "$WORK/x2.log" 2>&1; grep -qE "FAILED|differences" "$WORK/x2.log" && ko || ok

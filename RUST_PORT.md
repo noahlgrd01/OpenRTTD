@@ -69,7 +69,8 @@ must be the same as in OpenTTD.
 - `rust/tools/ai_game.sh <reference-openttd> <openrttd-openttd> [ticks] [workdir] [seeds...]`: two copies of
   a test AI (`rust/tools/test_ai`: bus lines in the biggest towns and an air route, growing over time) play
   in both builds; AI logs and savegames must match. This covers companies, stations, vehicles, orders,
-  pathfinding and cargo.
+  pathfinding and cargo. `CFG_EXTRA` adds settings, e.g. cargodist (`[linkgraph]\ndistribution_pax = 2`);
+  `validate.sh` plays both manual distribution and cargodist games.
 - `rust/tools/gs_objects.sh <reference-openttd> <openrttd-openttd> [workdir]`: a game script creating,
   changing and removing signs, goals, story pages and league tables at random; output and savegames must
   match.
