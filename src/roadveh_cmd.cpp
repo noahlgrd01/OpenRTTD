@@ -1026,435 +1026,247 @@ static bool CanBuildTramTrackOnTile(CompanyID c, TileIndex t, RoadType rt, RoadB
 	return Command<Commands::BuildRoad>::Do(DoCommandFlag::NoWater, t, r, rt, {}, TownID::Invalid()).Succeeded();
 }
 
-bool IndividualRoadVehicleController(RoadVehicle *v, const RoadVehicle *prev)
+/* Callbacks of the Rust controller (vehicle/road_controller.rs). */
+
+static RoadVehicle *RV(void *v) { return static_cast<RoadVehicle *>(v); }
+
+static void *RvFindCloseTo(void *v, int32_t x, int32_t y, uint8_t dir)
 {
-	if (v->overtaking != 0)  {
-		if (IsTileType(v->tile, TileType::Station)) {
-			/* Force us to be not overtaking! */
-			v->overtaking = 0;
-		} else if (++v->overtaking_ctr >= RV_OVERTAKE_TIMEOUT) {
-			/* If overtaking just aborts at a random moment, we can have a out-of-bound problem,
-			 *  if the vehicle started a corner. To protect that, only allow an abort of
-			 *  overtake if we are on straight roads */
-			if (v->state < RVSB_IN_ROAD_STOP && IsStraightRoadTrackdir(static_cast<Trackdir>(v->state))) {
-				v->overtaking = 0;
-			}
-		}
+	return RoadVehFindCloseTo(RV(v), x, y, static_cast<Direction>(dir));
+}
+
+static uint16_t RvFirstCurSpeed(void *u) { return RV(u)->First()->cur_speed; }
+
+static void RvBlockedInFront(void *vp, void *up)
+{
+	RoadVehicle *v = RV(vp);
+	RoadVehicle *u = RV(up)->First();
+	/* There is a vehicle in front overtake it if possible */
+	if (v->overtaking == 0) RoadVehCheckOvertake(v, u);
+	if (v->overtaking == 0) v->cur_speed = u->cur_speed;
+
+	/* In case an RV is stopped in a road stop, why not try to load? */
+	if (v->cur_speed == 0 && IsInsideMM(v->state, RVSB_IN_DT_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END) &&
+			v->current_order.ShouldStopAtStation(v, GetStationIndex(v->tile)) &&
+			v->owner == GetTileOwner(v->tile) && !v->current_order.IsType(OT_LEAVESTATION) &&
+			GetRoadStopType(v->tile) == (v->IsBus() ? RoadStopType::Bus : RoadStopType::Truck)) {
+		Station *st = Station::GetByTile(v->tile);
+		v->last_station_visited = st->index;
+		RoadVehArrivesAt(v, st);
+		v->BeginLoading();
+		TriggerRoadStopRandomisation(st, v->tile, StationRandomTrigger::VehicleArrives);
+		TriggerRoadStopAnimation(st, v->tile, StationAnimationTrigger::VehicleArrives);
 	}
+}
 
-	/* If this vehicle is in a depot and we've reached this point it must be
-	 * one of the articulated parts. It will stay in the depot until activated
-	 * by the previous vehicle in the chain when it gets to the right place. */
-	if (v->IsInDepot()) return true;
+static uint8_t RvEnterTile(void *v, uint32_t tile, int32_t x, int32_t y) { return VehicleEnterTile(RV(v), TileIndex{tile}, x, y).base(); }
+static void RvUpdatePosition(void *v) { RV(v)->UpdatePosition(); }
+static int32_t RvUpdateInclination(void *v, bool new_tile, bool update_delta) { return RV(v)->UpdateInclination(new_tile, update_delta); }
 
-	if (v->state == RVSB_WORMHOLE) {
-		/* Vehicle is entering a depot or is on a bridge or in a tunnel */
-		GetNewVehiclePosResult gp = GetNewVehiclePos(v);
-
-		if (v->IsFrontEngine()) {
-			const Vehicle *u = RoadVehFindCloseTo(v, gp.x, gp.y, v->direction);
-			if (u != nullptr) {
-				v->cur_speed = u->First()->cur_speed;
-				return false;
-			}
-		}
-
-		if (IsTileType(gp.new_tile, TileType::TunnelBridge) && VehicleEnterTile(v, gp.new_tile, gp.x, gp.y).Test(VehicleEnterTileState::EnteredWormhole)) {
-			/* Vehicle has just entered a bridge or tunnel */
-			v->x_pos = gp.x;
-			v->y_pos = gp.y;
-			v->UpdatePosition();
-			v->UpdateInclination(true, true);
-			return true;
-		}
-
-		v->x_pos = gp.x;
-		v->y_pos = gp.y;
-		v->UpdatePosition();
-		if (!v->vehstatus.Test(VehState::Hidden)) v->Vehicle::UpdateViewport(true);
-		return true;
+static void RvUpdateViewport(void *v, bool full)
+{
+	if (full) {
+		RV(v)->UpdateViewport(true, true);
+	} else {
+		RV(v)->Vehicle::UpdateViewport(true);
 	}
+}
 
-	/* Get move position data for next frame.
-	 * For a drive-through road stop use 'straight road' move data.
-	 * In this case v->state is masked to give the road stop entry direction. */
-	RoadDriveEntry rd = _road_drive_data[GetRoadTramType(v->roadtype)][(
-		(HasBit(v->state, RVS_IN_DT_ROAD_STOP) ? v->state & RVSB_ROAD_STOP_TRACKDIR_MASK : v->state) +
-		(to_underlying(_settings_game.vehicle.road_side) << RVS_DRIVE_SIDE)) ^ v->overtaking][v->frame + 1];
+static bool RvIsHidden(void *v) { return RV(v)->vehstatus.Test(VehState::Hidden); }
+static void RvZPosAffectSpeed(void *v, int32_t old_z) { RoadZPosAffectSpeed(RV(v), old_z); }
+static uint8_t RvFindPath(void *v, uint32_t tile, uint8_t enterdir) { return to_underlying(RoadFindPathToDest(RV(v), TileIndex{tile}, static_cast<DiagDirection>(enterdir))); }
 
-	if (rd.x & RDE_NEXT_TILE) {
-		DiagDirection diagdir = static_cast<DiagDirection>(rd.x & 3);
-		TileIndex tile = v->tile + TileOffsByDiagDir(diagdir);
-		Trackdir dir;
+static uint8_t RvFollowPrevious(void *v, void *prev, uint32_t tile, uint8_t enterdir, bool already_reversed)
+{
+	return to_underlying(FollowPreviousRoadVehicle(RV(v), RV(prev), TileIndex{tile}, static_cast<DiagDirection>(enterdir), already_reversed));
+}
 
-		if (v->IsFrontEngine()) {
-			/* If this is the front engine, look for the right path. */
-			if (HasTileAnyRoadType(tile, v->compatible_roadtypes)) {
-				dir = RoadFindPathToDest(v, tile, diagdir);
-			} else {
-				dir = _road_reverse_table[diagdir];
-			}
-		} else {
-			dir = FollowPreviousRoadVehicle(v, prev, tile, diagdir, false);
-		}
+static bool RvHasCompatibleRoad(void *v, uint32_t tile) { return HasTileAnyRoadType(TileIndex{tile}, RV(v)->compatible_roadtypes); }
 
-		if (dir == Trackdir::Invalid) {
-			if (!v->IsFrontEngine()) FatalError("Disconnecting road vehicle.");
-			v->cur_speed = 0;
-			return false;
-		}
-
-again:
-		uint start_frame = RVC_DEFAULT_START_FRAME;
-		if (IsReversingRoadTrackdir(dir)) {
-			/* When turning around we can't be overtaking. */
-			v->overtaking = 0;
-
-			/* Turning around */
-			if (RoadTypeIsTram(v->roadtype)) {
-				/* Determine the road bits the tram needs to be able to turn around
-				 * using the 'big' corner loop. */
-				RoadBit needed;
-				switch (dir) {
-					default: NOT_REACHED();
-					case Trackdir::RvRev_NE: needed = RoadBit::SW; break;
-					case Trackdir::RvRev_SE: needed = RoadBit::NW; break;
-					case Trackdir::RvRev_SW: needed = RoadBit::NE; break;
-					case Trackdir::RvRev_NW: needed = RoadBit::SE; break;
-				}
-				if ((v->Previous() != nullptr && v->Previous()->tile == tile) ||
-						(v->IsFrontEngine() && IsNormalRoadTile(tile) && !HasRoadWorks(tile) &&
-							HasTileAnyRoadType(tile, v->compatible_roadtypes) &&
-							GetRoadBits(tile, RoadTramType::Tram).Test(needed))) {
-					/*
-					 * Taking the 'big' corner for trams only happens when:
-					 * - The previous vehicle in this (articulated) tram chain is
-					 *   already on the 'next' tile, we just follow them regardless of
-					 *   anything. When it is NOT on the 'next' tile, the tram started
-					 *   doing a reversing turn when the piece of tram track on the next
-					 *   tile did not exist yet. Do not use the big tram loop as that is
-					 *   going to cause the tram to split up.
-					 * - Or the front of the tram can drive over the next tile.
-					 */
-				} else if (!v->IsFrontEngine() || !CanBuildTramTrackOnTile(v->owner, tile, v->roadtype, needed) || GetAnyRoadBits(v->tile, RoadTramType::Tram, false).Reset(needed).Any()) {
-					/*
-					 * Taking the 'small' corner for trams only happens when:
-					 * - We are not the from vehicle of an articulated tram.
-					 * - Or when the company cannot build on the next tile.
-					 *
-					 * The 'small' corner means that the vehicle is on the end of a
-					 * tram track and needs to start turning there. To do this properly
-					 * the tram needs to start at an offset in the tram turning 'code'
-					 * for 'big' corners. It furthermore does not go to the next tile,
-					 * so that needs to be fixed too.
-					 */
-					tile = v->tile;
-					start_frame = RVC_TURN_AROUND_START_FRAME_SHORT_TRAM;
-				} else {
-					/* The company can build on the next tile, so wait till they do. */
-					v->cur_speed = 0;
-					return false;
-				}
-			} else if (IsNormalRoadTile(v->tile) && GetDisallowedRoadDirections(v->tile).Any()) {
-				v->cur_speed = 0;
-				return false;
-			} else {
-				tile = v->tile;
-			}
-		}
-
-		/* Get position data for first frame on the new tile */
-		const RoadDriveEntry *rdp = _road_drive_data[GetRoadTramType(v->roadtype)][(to_underlying(dir) + (to_underlying(_settings_game.vehicle.road_side) << RVS_DRIVE_SIDE)) ^ v->overtaking];
-
-		int x = TileX(tile) * TILE_SIZE + rdp[start_frame].x;
-		int y = TileY(tile) * TILE_SIZE + rdp[start_frame].y;
-
-		Direction new_dir = RoadVehGetSlidingDirection(v, x, y);
-		if (v->IsFrontEngine()) {
-			const Vehicle *u = RoadVehFindCloseTo(v, x, y, new_dir);
-			if (u != nullptr) {
-				v->cur_speed = u->First()->cur_speed;
-				/* We might be blocked, prevent pathfinding rerun as we already know where we are heading to. */
-				v->path.emplace_back(dir, tile);
-				return false;
-			}
-		}
-
-		auto vets = VehicleEnterTile(v, tile, x, y);
-		if (vets.Test(VehicleEnterTileState::CannotEnter)) {
-			if (!IsTileType(tile, TileType::TunnelBridge)) {
-				v->cur_speed = 0;
-				return false;
-			}
-			/* Try an about turn to re-enter the previous tile */
-			dir = _road_reverse_table[static_cast<DiagDirection>(rd.x & 3)];
-			goto again;
-		}
-
-		if (IsInsideMM(v->state, RVSB_IN_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END) && IsTileType(v->tile, TileType::Station)) {
-			if (IsReversingRoadTrackdir(dir) && IsInsideMM(v->state, RVSB_IN_ROAD_STOP, RVSB_IN_ROAD_STOP_END)) {
-				/* New direction is trying to turn vehicle around.
-				 * We can't turn at the exit of a road stop so wait.*/
-				v->cur_speed = 0;
-				return false;
-			}
-
-			/* If we are a drive through road stop and the next tile is of
-			 * the same road stop and the next tile isn't this one (i.e. we
-			 * are not reversing), then keep the reservation and state.
-			 * This way we will not be shortly unregister from the road
-			 * stop. It also makes it possible to load when on the edge of
-			 * two road stops; otherwise you could get vehicles that should
-			 * be loading but are not actually loading. */
-			if (IsDriveThroughStopTile(v->tile) &&
-					RoadStop::IsDriveThroughRoadStopContinuation(v->tile, tile) &&
-					v->tile != tile) {
-				/* So, keep 'our' state */
-				dir = static_cast<Trackdir>(v->state);
-			} else if (IsStationRoadStop(v->tile)) {
-				/* We're not continuing our drive through road stop, so leave. */
-				RoadStop::GetByTile(v->tile, GetRoadStopType(v->tile))->Leave(v);
-			}
-		}
-
-		if (!vets.Test(VehicleEnterTileState::EnteredWormhole)) {
-			TileIndex old_tile = v->tile;
-
-			v->tile = tile;
-			v->state = (uint8_t)dir;
-			v->frame = start_frame;
-			RoadTramType rtt = GetRoadTramType(v->roadtype);
-			if (GetRoadType(old_tile, rtt) != GetRoadType(tile, rtt)) {
-				if (v->IsFrontEngine()) {
-					RoadVehUpdateCache(v);
-				}
-				v->First()->CargoChanged();
-			}
-		}
-		if (new_dir != v->direction) {
-			v->direction = new_dir;
-			if (_settings_game.vehicle.roadveh_acceleration_model == AccelerationModel::Original) v->cur_speed -= v->cur_speed >> 2;
-		}
-		v->x_pos = x;
-		v->y_pos = y;
-		v->UpdatePosition();
-		RoadZPosAffectSpeed(v, v->UpdateInclination(true, true));
-		return true;
+static uint8_t RvTramReverse(void *vp, uint32_t t, uint8_t d)
+{
+	RoadVehicle *v = RV(vp);
+	TileIndex tile{t};
+	/* Determine the road bits the tram needs to be able to turn around using the 'big' corner loop. */
+	RoadBit needed;
+	switch (static_cast<Trackdir>(d)) {
+		default: NOT_REACHED();
+		case Trackdir::RvRev_NE: needed = RoadBit::SW; break;
+		case Trackdir::RvRev_SE: needed = RoadBit::NW; break;
+		case Trackdir::RvRev_SW: needed = RoadBit::NE; break;
+		case Trackdir::RvRev_NW: needed = RoadBit::SE; break;
 	}
-
-	if (rd.x & RDE_TURNED) {
-		/* Vehicle has finished turning around, it will now head back onto the same tile */
-		Trackdir dir;
-		uint turn_around_start_frame = RVC_TURN_AROUND_START_FRAME;
-
-		if (RoadTypeIsTram(v->roadtype) && !IsRoadDepotTile(v->tile) && GetAnyRoadBits(v->tile, RoadTramType::Tram, true).Count() == 1) {
-			/*
-			 * The tram is turning around with one tram 'roadbit'. This means that
-			 * it is using the 'big' corner 'drive data'. However, to support the
-			 * trams to take a small corner, there is a 'turned' marker in the middle
-			 * of the turning 'drive data'. When the tram took the long corner, we
-			 * will still use the 'big' corner drive data, but we advance it one
-			 * frame. We furthermore set the driving direction so the turning is
-			 * going to be properly shown.
-			 */
-			turn_around_start_frame = RVC_START_FRAME_AFTER_LONG_TRAM;
-			switch (static_cast<DiagDirection>(rd.x & 0x3)) {
-				default: NOT_REACHED();
-				case DiagDirection::NW: dir = Trackdir::RvRev_SE; break;
-				case DiagDirection::NE: dir = Trackdir::RvRev_SW; break;
-				case DiagDirection::SE: dir = Trackdir::RvRev_NW; break;
-				case DiagDirection::SW: dir = Trackdir::RvRev_NE; break;
-			}
-		} else {
-			if (v->IsFrontEngine()) {
-				/* If this is the front engine, look for the right path. */
-				dir = RoadFindPathToDest(v, v->tile, (DiagDirection)(rd.x & 3));
-			} else {
-				dir = FollowPreviousRoadVehicle(v, prev, v->tile, (DiagDirection)(rd.x & 3), true);
-			}
-		}
-
-		if (dir == Trackdir::Invalid) {
-			v->cur_speed = 0;
-			return false;
-		}
-
-		const RoadDriveEntry *rdp = _road_drive_data[GetRoadTramType(v->roadtype)][(to_underlying(_settings_game.vehicle.road_side) << RVS_DRIVE_SIDE) + to_underlying(dir)];
-
-		int x = TileX(v->tile) * TILE_SIZE + rdp[turn_around_start_frame].x;
-		int y = TileY(v->tile) * TILE_SIZE + rdp[turn_around_start_frame].y;
-
-		Direction new_dir = RoadVehGetSlidingDirection(v, x, y);
-		if (v->IsFrontEngine()) {
-			const Vehicle *u = RoadVehFindCloseTo(v, x, y, new_dir);
-			if (u != nullptr) {
-				v->cur_speed = u->First()->cur_speed;
-				/* We might be blocked, prevent pathfinding rerun as we already know where we are heading to. */
-				v->path.emplace_back(dir, v->tile);
-				return false;
-			}
-		}
-
-		auto vets = VehicleEnterTile(v, v->tile, x, y);
-		if (vets.Test(VehicleEnterTileState::CannotEnter)) {
-			v->cur_speed = 0;
-			return false;
-		}
-
-		v->state = to_underlying(dir);
-		v->frame = turn_around_start_frame;
-
-		if (new_dir != v->direction) {
-			v->direction = new_dir;
-			if (_settings_game.vehicle.roadveh_acceleration_model == AccelerationModel::Original) v->cur_speed -= v->cur_speed >> 2;
-		}
-
-		v->x_pos = x;
-		v->y_pos = y;
-		v->UpdatePosition();
-		RoadZPosAffectSpeed(v, v->UpdateInclination(true, true));
-		return true;
+	if ((v->Previous() != nullptr && v->Previous()->tile == tile) ||
+			(v->IsFrontEngine() && IsNormalRoadTile(tile) && !HasRoadWorks(tile) &&
+				HasTileAnyRoadType(tile, v->compatible_roadtypes) &&
+				GetRoadBits(tile, RoadTramType::Tram).Test(needed))) {
+		/* Take the 'big' corner: the previous part is already on the next tile, or the front can drive over it. */
+		return RTTD_TRAM_REVERSE_BIG;
 	}
+	if (!v->IsFrontEngine() || !CanBuildTramTrackOnTile(v->owner, tile, v->roadtype, needed) || GetAnyRoadBits(v->tile, RoadTramType::Tram, false).Reset(needed).Any()) {
+		/* Take the 'small' corner at the end of the tram track. */
+		return RTTD_TRAM_REVERSE_SMALL;
+	}
+	/* The company can build on the next tile, so wait till they do. */
+	return RTTD_TRAM_REVERSE_WAIT;
+}
 
-	/* This vehicle is not in a wormhole and it hasn't entered a new tile. If
-	 * it's on a depot tile, check if it's time to activate the next vehicle in
-	 * the chain yet. */
+static bool RvOneWayRoad(uint32_t t) { TileIndex tile{t}; return IsNormalRoadTile(tile) && GetDisallowedRoadDirections(tile).Any(); }
+static void RvPushPath(void *v, uint8_t dir, uint32_t tile) { RV(v)->path.emplace_back(static_cast<Trackdir>(dir), TileIndex{tile}); }
+
+static int32_t RvRoadStopTransition(void *vp, uint32_t t, uint8_t d)
+{
+	RoadVehicle *v = RV(vp);
+	TileIndex tile{t};
+	Trackdir dir = static_cast<Trackdir>(d);
+	if (IsReversingRoadTrackdir(dir) && IsInsideMM(v->state, RVSB_IN_ROAD_STOP, RVSB_IN_ROAD_STOP_END)) {
+		/* New direction is trying to turn vehicle around. We can't turn at the exit of a road stop so wait. */
+		return -1;
+	}
+	/* Continuing a drive-through stop on its next tile keeps the reservation and state, so vehicles on the edge
+	 * of two road stops can load; otherwise leave the stop. */
+	if (IsDriveThroughStopTile(v->tile) && RoadStop::IsDriveThroughRoadStopContinuation(v->tile, tile) && v->tile != tile) {
+		return v->state;
+	}
+	if (IsStationRoadStop(v->tile)) RoadStop::GetByTile(v->tile, GetRoadStopType(v->tile))->Leave(v);
+	return d;
+}
+
+static void RvChangedTile(void *vp, uint32_t old)
+{
+	RoadVehicle *v = RV(vp);
+	RoadTramType rtt = GetRoadTramType(v->roadtype);
+	if (GetRoadType(TileIndex{old}, rtt) != GetRoadType(v->tile, rtt)) {
+		if (v->IsFrontEngine()) RoadVehUpdateCache(v);
+		v->First()->CargoChanged();
+	}
+}
+
+static bool RvTramSingleBit(void *vp)
+{
+	RoadVehicle *v = RV(vp);
+	return !IsRoadDepotTile(v->tile) && GetAnyRoadBits(v->tile, RoadTramType::Tram, true).Count() == 1;
+}
+
+static void RvDepotReleaseNext(void *vp)
+{
+	RoadVehicle *v = RV(vp);
 	if (v->Next() != nullptr && IsRoadDepotTile(v->tile)) {
-		if (v->frame == v->gcache.cached_veh_length + RVC_DEPOT_START_FRAME) {
-			RoadVehLeaveDepot(v->Next(), false);
-		}
+		if (v->frame == v->gcache.cached_veh_length + RVC_DEPOT_START_FRAME) RoadVehLeaveDepot(v->Next(), false);
 	}
+}
 
-	/* Calculate new position for the vehicle */
-	int x = (v->x_pos & ~15) + (rd.x & 15);
-	int y = (v->y_pos & ~15) + (rd.y & 15);
-
-	Direction new_dir = RoadVehGetSlidingDirection(v, x, y);
-
-	if (v->IsFrontEngine() && !IsInsideMM(v->state, RVSB_IN_ROAD_STOP, RVSB_IN_ROAD_STOP_END)) {
-		/* Vehicle is not in a road stop.
-		 * Check for another vehicle to overtake */
-		RoadVehicle *u = RoadVehFindCloseTo(v, x, y, new_dir);
-
-		if (u != nullptr) {
-			u = u->First();
-			/* There is a vehicle in front overtake it if possible */
-			if (v->overtaking == 0) RoadVehCheckOvertake(v, u);
-			if (v->overtaking == 0) v->cur_speed = u->cur_speed;
-
-			/* In case an RV is stopped in a road stop, why not try to load? */
-			if (v->cur_speed == 0 && IsInsideMM(v->state, RVSB_IN_DT_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END) &&
-					v->current_order.ShouldStopAtStation(v, GetStationIndex(v->tile)) &&
-					v->owner == GetTileOwner(v->tile) && !v->current_order.IsType(OT_LEAVESTATION) &&
-					GetRoadStopType(v->tile) == (v->IsBus() ? RoadStopType::Bus : RoadStopType::Truck)) {
-				Station *st = Station::GetByTile(v->tile);
-				v->last_station_visited = st->index;
-				RoadVehArrivesAt(v, st);
-				v->BeginLoading();
-				TriggerRoadStopRandomisation(st, v->tile, StationRandomTrigger::VehicleArrives);
-				TriggerRoadStopAnimation(st, v->tile, StationAnimationTrigger::VehicleArrives);
-			}
-			return false;
-		}
-	}
-
-	Direction old_dir = v->direction;
-	if (new_dir != old_dir) {
-		v->direction = new_dir;
-		if (_settings_game.vehicle.roadveh_acceleration_model == AccelerationModel::Original) v->cur_speed -= v->cur_speed >> 2;
-
-		/* Delay the vehicle in curves by making it require one additional frame per turning direction (two in total).
-		 * A vehicle has to spend at least 9 frames on a tile, so the following articulated part can follow.
-		 * (The following part may only be one tile behind, and the front part is moved before the following ones.)
-		 * The short (inner) curve has 8 frames, this elongates it to 10. */
-		v->UpdateViewport(true, true);
-		return true;
-	}
-
-	/* If the vehicle is in a normal road stop and the frame equals the stop frame OR
-	 * if the vehicle is in a drive-through road stop and this is the destination station
-	 * and it's the correct type of stop (bus or truck) and the frame equals the stop frame...
-	 * (the station test and stop type test ensure that other vehicles, using the road stop as
-	 * a through route, do not stop) */
-	if (v->IsFrontEngine() && ((IsInsideMM(v->state, RVSB_IN_ROAD_STOP, RVSB_IN_ROAD_STOP_END) &&
+static int32_t RvAtStop(void *vp, int32_t x, int32_t y)
+{
+	RoadVehicle *v = RV(vp);
+	/* At the stop position of a bay, or of a drive-through stop of the destination with the right stop type. */
+	if (!v->IsFrontEngine() || !((IsInsideMM(v->state, RVSB_IN_ROAD_STOP, RVSB_IN_ROAD_STOP_END) &&
 			_road_stop_stop_frame[v->state - RVSB_IN_ROAD_STOP + (to_underlying(_settings_game.vehicle.road_side) << RVS_DRIVE_SIDE)] == v->frame) ||
 			(IsInsideMM(v->state, RVSB_IN_DT_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END) &&
 			v->current_order.ShouldStopAtStation(v, GetStationIndex(v->tile)) &&
 			v->owner == GetTileOwner(v->tile) &&
 			GetRoadStopType(v->tile) == (v->IsBus() ? RoadStopType::Bus : RoadStopType::Truck) &&
 			v->frame == RVC_DRIVE_THROUGH_STOP_FRAME))) {
+		return RTTD_AT_STOP_CONTINUE;
+	}
 
-		RoadStop *rs = RoadStop::GetByTile(v->tile, GetRoadStopType(v->tile));
-		Station *st = Station::GetByTile(v->tile);
+	RoadStop *rs = RoadStop::GetByTile(v->tile, GetRoadStopType(v->tile));
+	Station *st = Station::GetByTile(v->tile);
 
-		/* Vehicle is at the stop position (at a bay) in a road stop.
-		 * Note, if vehicle is loading/unloading it has already been handled,
-		 * so if we get here the vehicle has just arrived or is just ready to leave. */
-		if (!HasBit(v->state, RVS_ENTERED_STOP)) {
-			/* Vehicle has arrived at a bay in a road stop */
+	/* If loading/unloading it has already been handled, so the vehicle has just arrived or is ready to leave. */
+	if (!HasBit(v->state, RVS_ENTERED_STOP)) {
+		/* Vehicle has arrived at a bay in a road stop */
+		if (IsDriveThroughStopTile(v->tile)) {
+			TileIndex next_tile = TileAddByDir(v->tile, v->direction);
 
-			if (IsDriveThroughStopTile(v->tile)) {
-				TileIndex next_tile = TileAddByDir(v->tile, v->direction);
-
-				/* Check if next inline bay is free and has compatible road. */
-				if (RoadStop::IsDriveThroughRoadStopContinuation(v->tile, next_tile) && HasTileAnyRoadType(next_tile, v->compatible_roadtypes)) {
-					v->frame++;
-					v->x_pos = x;
-					v->y_pos = y;
-					v->UpdatePosition();
-					RoadZPosAffectSpeed(v, v->UpdateInclination(true, false));
-					return true;
-				}
+			/* Check if next inline bay is free and has compatible road. */
+			if (RoadStop::IsDriveThroughRoadStopContinuation(v->tile, next_tile) && HasTileAnyRoadType(next_tile, v->compatible_roadtypes)) {
+				v->frame++;
+				v->x_pos = x;
+				v->y_pos = y;
+				v->UpdatePosition();
+				RoadZPosAffectSpeed(v, v->UpdateInclination(true, false));
+				return RTTD_AT_STOP_MOVED;
 			}
-
-			rs->SetEntranceBusy(false);
-			SetBit(v->state, RVS_ENTERED_STOP);
-
-			v->last_station_visited = st->index;
-
-			if (IsDriveThroughStopTile(v->tile) || (v->current_order.IsType(OT_GOTO_STATION) && v->current_order.GetDestination() == st->index)) {
-				RoadVehArrivesAt(v, st);
-				v->BeginLoading();
-				TriggerRoadStopRandomisation(st, v->tile, StationRandomTrigger::VehicleArrives);
-				TriggerRoadStopAnimation(st, v->tile, StationAnimationTrigger::VehicleArrives);
-				return false;
-			}
-		} else {
-			/* Vehicle is ready to leave a bay in a road stop */
-			if (rs->IsEntranceBusy()) {
-				/* Road stop entrance is busy, so wait as there is nowhere else to go */
-				v->cur_speed = 0;
-				return false;
-			}
-			if (v->current_order.IsType(OT_LEAVESTATION)) v->current_order.Free();
 		}
 
-		if (IsBayRoadStopTile(v->tile)) rs->SetEntranceBusy(true);
+		rs->SetEntranceBusy(false);
+		SetBit(v->state, RVS_ENTERED_STOP);
 
-		StartRoadVehSound(v);
-		SetWindowWidgetDirty(WindowClass::VehicleView, v->index, WID_VV_START_STOP);
+		v->last_station_visited = st->index;
+
+		if (IsDriveThroughStopTile(v->tile) || (v->current_order.IsType(OT_GOTO_STATION) && v->current_order.GetDestination() == st->index)) {
+			RoadVehArrivesAt(v, st);
+			v->BeginLoading();
+			TriggerRoadStopRandomisation(st, v->tile, StationRandomTrigger::VehicleArrives);
+			TriggerRoadStopAnimation(st, v->tile, StationAnimationTrigger::VehicleArrives);
+			return RTTD_AT_STOP_STOP;
+		}
+	} else {
+		/* Vehicle is ready to leave a bay in a road stop */
+		if (rs->IsEntranceBusy()) {
+			/* Road stop entrance is busy, so wait as there is nowhere else to go */
+			v->cur_speed = 0;
+			return RTTD_AT_STOP_STOP;
+		}
+		if (v->current_order.IsType(OT_LEAVESTATION)) v->current_order.Free();
 	}
 
-	/* Check tile position conditions - i.e. stop position in depot,
-	 * entry onto bridge or into tunnel */
-	auto vets = VehicleEnterTile(v, v->tile, x, y);
-	if (vets.Test(VehicleEnterTileState::CannotEnter)) {
-		v->cur_speed = 0;
-		return false;
-	}
+	if (IsBayRoadStopTile(v->tile)) rs->SetEntranceBusy(true);
 
-	if (v->current_order.IsType(OT_LEAVESTATION) && IsDriveThroughStopTile(v->tile)) {
-		v->current_order.Free();
-	}
+	StartRoadVehSound(v);
+	SetWindowWidgetDirty(WindowClass::VehicleView, v->index, WID_VV_START_STOP);
+	return RTTD_AT_STOP_CONTINUE;
+}
 
-	/* Move to next frame unless vehicle arrived at a stop position
-	 * in a depot or entered a tunnel/bridge */
-	if (!vets.Test(VehicleEnterTileState::EnteredWormhole)) v->frame++;
-	v->x_pos = x;
-	v->y_pos = y;
-	v->UpdatePosition();
-	RoadZPosAffectSpeed(v, v->UpdateInclination(false, true));
-	return true;
+static void RvLeaveStationDriveThrough(void *vp)
+{
+	RoadVehicle *v = RV(vp);
+	if (v->current_order.IsType(OT_LEAVESTATION) && IsDriveThroughStopTile(v->tile)) v->current_order.Free();
+}
+
+[[noreturn]] static void RvDisconnected(void *) { FatalError("Disconnecting road vehicle."); }
+
+static int32_t RvUpdateSpeed(void *v) { return RV(v)->UpdateSpeed(); }
+static void *RvNext(void *v) { return RV(v)->Next(); }
+static RttdVehicleMotion *RvMotion(void *v) { return RV(v); }
+static RttdRoadVehicleMotion *RvRoadMotion(void *v) { return RV(v); }
+
+static RttdRoadParams RvParams(void *vp)
+{
+	const RoadVehicle *v = RV(vp);
+	RttdRoadParams p;
+	p.front = v->IsFrontEngine();
+	p.tram = RoadTypeIsTram(v->roadtype);
+	p.road_side = to_underlying(_settings_game.vehicle.road_side);
+	p.original_acceleration = _settings_game.vehicle.roadveh_acceleration_model == AccelerationModel::Original;
+	return p;
+}
+
+static bool RvCheckTrainCrash(void *v) { return RoadVehCheckTrainCrash(RV(v)); }
+
+static void RvFinishMove(void *vp)
+{
+	RoadVehicle *v = RV(vp);
+	v->SetLastSpeed();
+	for (RoadVehicle *u = v; u != nullptr; u = u->Next()) {
+		if (u->vehstatus.Test(VehState::Hidden)) continue;
+		u->UpdateViewport(false, false);
+	}
+}
+
+static const RttdRoadHost _road_host = {
+	{reinterpret_cast<const void * const *>(_road_drive_data[RoadTramType::Road]), reinterpret_cast<const void * const *>(_road_drive_data[RoadTramType::Tram])},
+	RvFindCloseTo, RvFirstCurSpeed, RvBlockedInFront, RvEnterTile, RvUpdatePosition, RvUpdateInclination, RvUpdateViewport,
+	RvIsHidden, RvZPosAffectSpeed, RvFindPath, RvFollowPrevious, RvHasCompatibleRoad, RvTramReverse, RvOneWayRoad, RvPushPath,
+	RvRoadStopTransition, RvChangedTile, RvTramSingleBit, RvDepotReleaseNext, RvAtStop, RvLeaveStationDriveThrough, RvDisconnected,
+	RvUpdateSpeed, RvNext, RvMotion, RvRoadMotion, RvParams, RvCheckTrainCrash, RvFinishMove,
+};
+
+bool IndividualRoadVehicleController(RoadVehicle *v, const RoadVehicle *prev)
+{
+	return rttd_roadveh_individual_controller(&_road_host, v, const_cast<RoadVehicle *>(prev),
+			static_cast<RttdVehicleMotion *>(v), static_cast<RttdRoadVehicleMotion *>(v), RvParams(v));
 }
 
 static bool RoadVehController(RoadVehicle *v)
@@ -1488,42 +1300,8 @@ static bool RoadVehController(RoadVehicle *v)
 
 	v->ShowVisualEffect();
 
-	/* Check how far the vehicle needs to proceed */
-	int j = v->UpdateSpeed();
-
-	int adv_spd = v->GetAdvanceDistance();
-	bool blocked = false;
-	while (j >= adv_spd) {
-		j -= adv_spd;
-
-		RoadVehicle *u = v;
-		for (RoadVehicle *prev = nullptr; u != nullptr; prev = u, u = u->Next()) {
-			if (!IndividualRoadVehicleController(u, prev)) {
-				blocked = true;
-				break;
-			}
-		}
-		if (blocked) break;
-
-		/* Determine distance to next map position */
-		adv_spd = v->GetAdvanceDistance();
-
-		/* Test for a collision, but only if another movement will occur. */
-		if (j >= adv_spd && RoadVehCheckTrainCrash(v)) break;
-	}
-
-	v->SetLastSpeed();
-
-	for (RoadVehicle *u = v; u != nullptr; u = u->Next()) {
-		if (u->vehstatus.Test(VehState::Hidden)) continue;
-
-		u->UpdateViewport(false, false);
-	}
-
-	/* If movement is blocked, set 'progress' to its maximum, so the roadvehicle does
-	 * not accelerate again before it can actually move. I.e. make sure it tries to advance again
-	 * on next tick to discover whether it is still blocked. */
-	if (v->progress == 0) v->progress = blocked ? adv_spd - 1 : j;
+	/* Advance all parts as far as the speed allows (vehicle/road_controller.rs). */
+	rttd_roadveh_advance(&_road_host, v);
 
 	return true;
 }

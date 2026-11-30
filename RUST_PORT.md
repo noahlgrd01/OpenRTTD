@@ -103,6 +103,11 @@ Test AI game with cargodist (seed 3, 100 000 ticks, about 80 vehicles): referenc
 packet instead of the pool cache of the C++ pool); the rest was already there before them (vehicle helpers
 crossing the C ABI per call). Candidates when the vehicle controllers move to Rust as a whole.
 
+After the road vehicle controller moved to Rust (test AI game, seed 3, 100 000 ticks, manual distribution, 4 runs
+each): reference 2.43-2.47 s, OpenRTTD 2.57-2.59 s (+5 to 6 %). The controller still calls C++ about ten times
+per frame (tile entry, position and viewport updates, pathfinder, road stops); the gap should close as those
+move to Rust (map queries, vehicle position hash) and the callbacks disappear.
+
 ## Building
 
 ```
@@ -139,6 +144,8 @@ cd build && ctest            # C++ unit tests and regression (AI / GS) tests
 | 2026-11-30 | `src/economy.cpp` (`ReserveConsist`, `IterateVehicleParts` and the refit actions of `HandleStationRefit`) | `station::loading` | Cargo reservation for a consist and the empty check, capacity bookkeeping, return and reservation steps of the station refit, walking articulated parts, multiheaded engines and aircraft shadows from a snapshot of the consist. The refit command and the choice of the auto-refit cargo stay in C++ |
 | 2026-11-30 | `src/aircraft_cmd.cpp` (`AirportMove`, `AirportSetBlocks`, `AirportHasBlock`, `AirportClearBlock`, `FreeTerminal`, `AirportFindFreeTerminal`, `AirportFindFreeHelipad`, landing runway choice), `src/airport.cpp` | `vehicle::fta` | The airport state machines and the movement of aircraft through them in Rust: next position, block reservation and release, terminal groups, helipads and landing runways. The state handlers stay in C++. Checked against copies of the original code on all airport types |
 | 2026-11-30 | `src/vehicle_base.h`, `src/roadveh.h` (position, speed, direction, progress; road vehicle state, frame, overtaking and counters) | `vehicle::motion` | The motion fields of vehicles move to `#[repr(C)]` structures that `Vehicle` and `RoadVehicle` inherit (`src/rust/rttd_motion.h`): C++ keeps using them by name, the Rust controllers read and write them in place |
+| 2026-11-30 | `src/roadveh_cmd.cpp` (`IndividualRoadVehicleController`) | `vehicle::road_controller` | The road vehicle controller in Rust: one frame of the drive data, entering the next tile, turning around (with the tram corners), wormholes, overtaking timeouts, slowing down in curves. It works on the shared motion fields; the pathfinder, following parts, road stops, tile entry, cache and viewport updates are C++ callbacks. Trams are not covered by the comparison games (the base set has none) |
+| 2026-11-30 | `src/roadveh_cmd.cpp` (movement loop of `RoadVehController`) | `vehicle::road_controller` | Advancing all parts of a road vehicle by its speed, stopping when blocked, the train crash check between steps and the progress kept for the next tick in Rust |
 | 2026-11-29 | `src/aircraft_cmd.cpp` (`GetTileHeightBelowAircraft`, `GetAircraftFlightLevelBounds`, `GetAircraftHoldMaxAltitude`, `GetAircraftFlightLevel`) | `vehicle::aircraft` | Flight levels of aircraft and flying disaster vehicles in Rust |
 | 2026-11-29 | `src/ground_vehicle.cpp` (`GetAcceleration`), `src/ground_vehicle.hpp` (`DoUpdateSpeed`), `src/aircraft_cmd.cpp` (`UpdateAircraftSpeed`) | `vehicle::physics` | Speed and acceleration of road vehicles, trains and aircraft in Rust; checked with AI games (5 seeds x 60 000 ticks) and 200 000 random inputs for all branches (trains, maglev) |
 | 2026-11-29 | `src/economy.cpp` (`GetTransportedGoodsIncome` formula) | `economy::income` | Income of deliveries in Rust (saturating like `Money`); the NewGRF profit callback stays C++. Checked on 241 920 combinations and in the AI games |

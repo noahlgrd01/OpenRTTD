@@ -15,3 +15,4 @@ pub mod fta;
 pub mod motion;
 pub mod physics;
 pub mod road;
+pub mod road_controller;

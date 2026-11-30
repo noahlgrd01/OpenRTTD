@@ -164,6 +164,55 @@ static_assert(sizeof(RttdLoadResult) == 8);
 static_assert(sizeof(RttdLoadUnloadFinishInput) == 24);
 static_assert(sizeof(RttdLoadUnloadFinishOutput) == 12);
 
+/** Per call settings of the road vehicle controller; layout identical to `RoadParams`. */
+struct RttdRoadParams {
+	bool front;
+	bool tram;
+	uint8_t road_side;
+	bool original_acceleration;
+};
+
+/** The C++ side of the Rust road vehicle controller; layout identical to `RoadHost` in vehicle/road_controller.rs. */
+struct RttdRoadHost {
+	const void * const *drive_data[2];
+	void *(*find_close_to)(void *v, int32_t x, int32_t y, uint8_t dir);
+	uint16_t (*first_cur_speed)(void *u);
+	void (*blocked_in_front)(void *v, void *u);
+	uint8_t (*enter_tile)(void *v, uint32_t tile, int32_t x, int32_t y);
+	void (*update_position)(void *v);
+	int32_t (*update_inclination)(void *v, bool new_tile, bool update_delta);
+	void (*update_viewport)(void *v, bool full);
+	bool (*is_hidden)(void *v);
+	void (*z_pos_affect_speed)(void *v, int32_t old_z);
+	uint8_t (*find_path)(void *v, uint32_t tile, uint8_t enterdir);
+	uint8_t (*follow_previous)(void *v, void *prev, uint32_t tile, uint8_t enterdir, bool already_reversed);
+	bool (*has_compatible_road)(void *v, uint32_t tile);
+	uint8_t (*tram_reverse)(void *v, uint32_t tile, uint8_t dir);
+	bool (*one_way_road)(uint32_t tile);
+	void (*push_path)(void *v, uint8_t dir, uint32_t tile);
+	int32_t (*road_stop_transition)(void *v, uint32_t tile, uint8_t dir);
+	void (*changed_tile)(void *v, uint32_t old_tile);
+	bool (*tram_single_bit)(void *v);
+	void (*depot_release_next)(void *v);
+	int32_t (*at_stop)(void *v, int32_t x, int32_t y);
+	void (*leave_station_dt)(void *v);
+	void (*disconnected)(void *v);
+	int32_t (*update_speed)(void *v);
+	void *(*next)(void *v);
+	struct RttdVehicleMotion *(*motion)(void *v);
+	struct RttdRoadVehicleMotion *(*road_motion)(void *v);
+	RttdRoadParams (*params)(void *v);
+	bool (*check_train_crash)(void *v);
+	void (*finish_move)(void *v);
+};
+
+static constexpr uint8_t RTTD_TRAM_REVERSE_BIG = 0;
+static constexpr uint8_t RTTD_TRAM_REVERSE_SMALL = 1;
+static constexpr uint8_t RTTD_TRAM_REVERSE_WAIT = 2;
+static constexpr int32_t RTTD_AT_STOP_CONTINUE = 0;
+static constexpr int32_t RTTD_AT_STOP_MOVED = 1;
+static constexpr int32_t RTTD_AT_STOP_STOP = 2;
+
 /** One movement choice of an airport position; layout identical to `FtaEntry` in vehicle/fta.rs. */
 struct RttdAirportFtaEntry {
 	uint64_t blocks;
@@ -177,6 +226,9 @@ static_assert(sizeof(RttdAirportFtaEntry) == 16);
 enum class RttdAirportMoveResult : uint8_t { AtHeading, Moved, Blocked, Stuck };
 
 extern "C" {
+	void rttd_roadveh_advance(const RttdRoadHost *h, void *v);
+	bool rttd_roadveh_individual_controller(const RttdRoadHost *h, void *v, void *prev, struct RttdVehicleMotion *m, struct RttdRoadVehicleMotion *r, RttdRoadParams p);
+
 	struct RttdAirportFta *rttd_airport_fta_new(const RttdAirportFtaEntry *entries, const uint8_t *counts, size_t n, const uint8_t *terminals, uint8_t num_helipads);
 	void rttd_airport_fta_delete(struct RttdAirportFta *f);
 	RttdAirportMoveResult rttd_airport_move(const struct RttdAirportFta *f, uint8_t *pos, uint8_t *previous_pos, uint8_t state, uint64_t *blocks);

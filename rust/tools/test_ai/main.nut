@@ -55,6 +55,25 @@ function TestAI::BuildStop(town, avoid)
 	return null;
 }
 
+/** Build a bus stop with a bay (not drive through) next to a town road, away from the tiles in `avoid`. */
+function TestAI::BuildBayStop(town, avoid)
+{
+	local dirs = [AIMap.GetTileIndex(1, 0), AIMap.GetTileIndex(0, 1), AIMap.GetTileIndex(-1, 0), AIMap.GetTileIndex(0, -1)];
+	foreach (t, _ in TilesAround(town, 10)) {
+		local near = false;
+		foreach (o in avoid) if (AIMap.DistanceManhattan(t, o) < 4) near = true;
+		if (near || !AITile.IsBuildable(t) || AITile.GetSlope(t) != AITile.SLOPE_FLAT) continue;
+		foreach (d in dirs) {
+			if (!AIRoad.IsRoadTile(t + d) || AITile.GetSlope(t + d) != AITile.SLOPE_FLAT) continue;
+			if (AIRoad.BuildRoadStation(t, t + d, AIRoad.ROADVEHTYPE_BUS, AIStation.STATION_NEW)) {
+				if (AIRoad.BuildRoad(t + d, t)) return t;
+				AITile.DemolishTile(t);
+			}
+		}
+	}
+	return null;
+}
+
 /** Build a road depot next to a town road. */
 function TestAI::BuildDepot(town)
 {
@@ -117,9 +136,10 @@ function TestAI::AddVehicle(line)
 /** Bus line in a town; the n-th line gets different order flags, and the first one a feeder line. */
 function TestAI::BusLine(town, n)
 {
-	local a = BuildStop(town, []);
+	/* The fifth town gets stops with bays. */
+	local a = n == 4 ? BuildBayStop(town, []) : BuildStop(town, []);
 	if (a == null) { Log("no stop in " + AITown.GetName(town)); return; }
-	local b = BuildStop(town, [a]);
+	local b = n == 4 ? BuildBayStop(town, [a]) : BuildStop(town, [a]);
 	if (b == null) { Log("no second stop in " + AITown.GetName(town)); return; }
 	local depot = BuildDepot(town);
 	if (depot == null) { Log("no depot in " + AITown.GetName(town)); return; }
