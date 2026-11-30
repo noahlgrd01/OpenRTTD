@@ -107,6 +107,24 @@ AirportFTAClass::AirportFTAClass(
 {
 	/* Build the state machine itself */
 	AirportBuildAutomata(this->layout, this->nofelements, apFA);
+
+	/* And its copy for the Rust movement code: the choices of all positions, in order. */
+	std::vector<RttdAirportFtaEntry> entries;
+	std::vector<uint8_t> counts;
+	for (const AirportFTA &head : this->layout) {
+		uint8_t count = 0;
+		for (const AirportFTA *f = &head; f != nullptr; f = f->next.get()) {
+			entries.push_back({f->blocks.base(), f->position, f->next_position, f->heading});
+			count++;
+		}
+		counts.push_back(count);
+	}
+	this->rust = rttd_airport_fta_new(entries.data(), counts.data(), counts.size(), this->terminals, this->num_helipads);
+}
+
+AirportFTAClass::~AirportFTAClass()
+{
+	rttd_airport_fta_delete(this->rust);
 }
 
 /**

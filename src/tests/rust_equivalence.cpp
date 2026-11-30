@@ -28,6 +28,7 @@
 #include "../direction_func.h"
 #include "../vehicle_type.h"
 #include "../airport.h"
+#include "../newgrf_airport.h"
 
 #include "../safeguards.h"
 
@@ -525,5 +526,224 @@ TEST_CASE("Rust station loading arithmetic matches C++")
 		uint base = r.Next(256), callback = r.Next(3) == 0 ? r.Next(256) : 0, multiplier = r.Next(0x400);
 		bool air_mail = r.Next(2) == 0, ndm = r.Next(2) == 0;
 		REQUIRE(rttd_loading_load_amount(base, air_mail, callback, ndm, multiplier) == reference::LoadAmount(base, air_mail, callback, ndm, multiplier));
+	}
+}
+
+namespace reference {
+
+/** The state of an aircraft on an airport, for the copies of the original movement code below. */
+struct AirportAircraft {
+	uint8_t pos;
+	uint8_t previous_pos;
+	uint8_t state;
+	AirportBlocks blocks;
+	bool stopped = false;
+};
+
+static void ClearBlock(const AirportFTAClass *apc, AirportAircraft &v)
+{
+	if (apc->layout[v.previous_pos].blocks != apc->layout[v.pos].blocks) {
+		if (v.blocks.Test(AirportBlock::Zeppeliner) && apc->layout[v.previous_pos].blocks == AirportBlock::RunwayIn) return;
+		v.blocks.Reset(apc->layout[v.previous_pos].blocks);
+	}
+}
+
+static bool HasBlock(AirportAircraft &v, const AirportFTA *current_pos, const AirportFTAClass *apc)
+{
+	const AirportFTA *reference = &apc->layout[v.pos];
+	const AirportFTA *next = &apc->layout[current_pos->next_position];
+	if (apc->layout[current_pos->position].blocks != next->blocks) {
+		AirportBlocks blocks = next->blocks;
+		if (current_pos != reference && current_pos->blocks != AirportBlock::Nothing) blocks.Set(current_pos->blocks);
+		if (v.blocks.Any(blocks)) {
+			v.stopped = true;
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool SetBlocks(AirportAircraft &v, const AirportFTA *current_pos, const AirportFTAClass *apc)
+{
+	const AirportFTA *next = &apc->layout[current_pos->next_position];
+	const AirportFTA *reference = &apc->layout[v.pos];
+	if (!apc->layout[current_pos->position].blocks.All(next->blocks)) {
+		AirportBlocks blocks = next->blocks;
+		const AirportFTA *current = current_pos;
+		if (current == reference) current = current->next.get();
+		while (current != nullptr) {
+			if (current->heading == current_pos->heading && current->blocks.Any()) {
+				blocks.Set(current->blocks);
+				break;
+			}
+			current = current->next.get();
+		}
+		if (current_pos->blocks == next->blocks) blocks.Flip(next->blocks);
+		if (v.blocks.Any(blocks)) {
+			v.stopped = true;
+			return false;
+		}
+		if (next->blocks != AirportBlock::Nothing) v.blocks.Set(blocks);
+	}
+	return true;
+}
+
+/** @return 0 at heading, 1 moved, 2 blocked, 3 stuck. */
+static int Move(AirportAircraft &v, const AirportFTAClass *apc)
+{
+	const AirportFTA *current = &apc->layout[v.pos];
+	if (current->heading == v.state) return 0;
+	v.previous_pos = v.pos;
+	if (current->next == nullptr) {
+		if (SetBlocks(v, current, apc)) {
+			v.pos = current->next_position;
+			return 1;
+		}
+		return 2;
+	}
+	do {
+		if (v.state == current->heading || current->heading == TO_ALL) {
+			if (SetBlocks(v, current, apc)) {
+				v.pos = current->next_position;
+				return 1;
+			}
+			return 2;
+		}
+		current = current->next.get();
+	} while (current != nullptr);
+	return 3;
+}
+
+static const std::pair<uint8_t, AirportBlock> _terminal_mapping[] = {
+	{TERM1, AirportBlock::Term1}, {TERM2, AirportBlock::Term2}, {TERM3, AirportBlock::Term3}, {TERM4, AirportBlock::Term4},
+	{TERM5, AirportBlock::Term5}, {TERM6, AirportBlock::Term6}, {TERM7, AirportBlock::Term7}, {TERM8, AirportBlock::Term8},
+	{HELIPAD1, AirportBlock::Helipad1}, {HELIPAD2, AirportBlock::Helipad2}, {HELIPAD3, AirportBlock::Helipad3},
+};
+
+static bool FreeTerminal(AirportAircraft &v, uint8_t i, uint8_t last_terminal)
+{
+	for (; i < last_terminal; i++) {
+		if (!v.blocks.Any(_terminal_mapping[i].second)) {
+			v.state = _terminal_mapping[i].first;
+			v.blocks.Set(_terminal_mapping[i].second);
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool FindFreeTerminal(AirportAircraft &v, const AirportFTAClass *apc)
+{
+	if (apc->terminals[0] > 1) {
+		const AirportFTA *temp = apc->layout[v.pos].next.get();
+		while (temp != nullptr) {
+			if (temp->heading == TERMGROUP) {
+				if (!v.blocks.Any(temp->blocks)) {
+					uint target_group = temp->next_position + 1;
+					uint group_start = 0;
+					for (uint i = 1; i < target_group; i++) group_start += apc->terminals[i];
+					uint group_end = group_start + apc->terminals[target_group];
+					if (FreeTerminal(v, group_start, group_end)) return true;
+				}
+			} else {
+				return false;
+			}
+			temp = temp->next.get();
+		}
+	}
+	uint num = 0;
+	for (uint i = apc->terminals[0]; i > 0; i--) num += apc->terminals[i];
+	return FreeTerminal(v, 0, num);
+}
+
+static bool FindFreeHelipad(AirportAircraft &v, const AirportFTAClass *apc)
+{
+	if (apc->num_helipads == 0) return FindFreeTerminal(v, apc);
+	return FreeTerminal(v, MAX_TERMINALS, apc->num_helipads + MAX_TERMINALS);
+}
+
+static bool ChooseLanding(AirportAircraft &v, const AirportFTAClass *apc, uint8_t landingtype)
+{
+	const AirportFTA *current = apc->layout[v.pos].next.get();
+	while (current != nullptr) {
+		if (current->heading == landingtype) {
+			bool stopped = v.stopped;
+			if (!HasBlock(v, current, apc)) {
+				v.pos = current->next_position;
+				v.blocks.Set(apc->layout[v.pos].blocks);
+				return true;
+			}
+			v.stopped = stopped;
+		}
+		current = current->next.get();
+	}
+	return false;
+}
+
+} // namespace reference
+
+TEST_CASE("Rust airport state machines match C++")
+{
+	Randomizer r;
+	r.SetSeed(31337);
+	AirportSpec::ResetAirports();
+	for (uint8_t type = 0; type < NEW_AIRPORT_OFFSET; type++) {
+		const AirportFTAClass *apc = GetAirport(type);
+		for (int i = 0; i < 20000; i++) {
+			reference::AirportAircraft v{};
+			v.pos = r.Next(apc->nofelements);
+			v.previous_pos = r.Next(apc->nofelements);
+			v.state = r.Next(MAX_HEADINGS + 1);
+			uint64_t mask = (static_cast<uint64_t>(r.Next()) << 32) | r.Next();
+			uint64_t mask2 = (static_cast<uint64_t>(r.Next()) << 32) | r.Next();
+			v.blocks = AirportBlocks{mask & mask2 & (r.Next(2) == 0 ? mask : 0xFFFFFFFFFFFFFFFFULL)};
+
+			/* Moving. */
+			{
+				reference::AirportAircraft e = v;
+				int expected = reference::Move(e, apc);
+				uint8_t pos = v.pos, prev = v.previous_pos;
+				uint64_t blocks = v.blocks.base();
+				RttdAirportMoveResult res = rttd_airport_move(apc->rust, &pos, &prev, v.state, &blocks);
+				REQUIRE(static_cast<int>(res) == expected);
+				REQUIRE(pos == e.pos);
+				REQUIRE(prev == e.previous_pos);
+				REQUIRE(blocks == e.blocks.base());
+			}
+			/* Leaving a block. */
+			{
+				reference::AirportAircraft e = v;
+				reference::ClearBlock(apc, e);
+				uint64_t blocks = v.blocks.base();
+				rttd_airport_clear_block(apc->rust, v.previous_pos, v.pos, &blocks);
+				REQUIRE(blocks == e.blocks.base());
+			}
+			/* Waiting for a block. */
+			{
+				reference::AirportAircraft e = v;
+				REQUIRE(rttd_airport_has_block(apc->rust, v.pos, v.blocks.base()) == reference::HasBlock(e, &apc->layout[v.pos], apc));
+			}
+			/* Terminals and helipads. */
+			for (bool helipad : {false, true}) {
+				if (apc->terminals == nullptr && (!helipad || apc->num_helipads == 0)) continue;
+				reference::AirportAircraft e = v;
+				bool expected = helipad ? reference::FindFreeHelipad(e, apc) : reference::FindFreeTerminal(e, apc);
+				uint8_t state = v.state;
+				uint64_t blocks = v.blocks.base();
+				REQUIRE(rttd_airport_find_free_terminal(apc->rust, v.pos, helipad, &state, &blocks) == expected);
+				REQUIRE(state == e.state);
+				REQUIRE(blocks == e.blocks.base());
+			}
+			/* Landing. */
+			for (uint8_t landing : {static_cast<uint8_t>(LANDING), static_cast<uint8_t>(HELILANDING)}) {
+				reference::AirportAircraft e = v;
+				bool expected = reference::ChooseLanding(e, apc, landing);
+				uint8_t pos = v.pos;
+				uint64_t blocks = v.blocks.base();
+				REQUIRE(rttd_airport_choose_landing(apc->rust, &pos, landing, &blocks) == expected);
+				REQUIRE(pos == e.pos);
+				REQUIRE(blocks == e.blocks.base());
+			}
+		}
 	}
 }

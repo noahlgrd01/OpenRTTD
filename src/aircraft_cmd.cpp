@@ -81,8 +81,7 @@ void Aircraft::UpdateDeltaXY()
 }
 
 static bool AirportMove(Aircraft *v, const AirportFTAClass *apc);
-static bool AirportSetBlocks(Aircraft *v, const AirportFTA *current_pos, const AirportFTAClass *apc);
-static bool AirportHasBlock(Aircraft *v, const AirportFTA *current_pos, const AirportFTAClass *apc);
+static bool AirportHasBlock(Aircraft *v, const AirportFTAClass *apc);
 static bool AirportFindFreeTerminal(Aircraft *v, const AirportFTAClass *apc);
 static bool AirportFindFreeHelipad(Aircraft *v, const AirportFTAClass *apc);
 static void CrashAirplane(Aircraft *v);
@@ -1449,7 +1448,7 @@ static void AircraftEventHandler_InHangar(Aircraft *v, const AirportFTAClass *ap
 	}
 
 	/* if the block of the next position is busy, stay put */
-	if (AirportHasBlock(v, &apc->layout[v->pos], apc)) return;
+	if (AirportHasBlock(v, apc)) return;
 
 	/* We are already at the target airport, we need to find a terminal */
 	if (v->current_order.GetDestination() == v->targetairport) {
@@ -1493,7 +1492,7 @@ static void AircraftEventHandler_AtTerminal(Aircraft *v, const AirportFTAClass *
 	if (v->current_order.IsType(OT_NOTHING)) return;
 
 	/* if the block of the next position is busy, stay put */
-	if (AirportHasBlock(v, &apc->layout[v->pos], apc)) return;
+	if (AirportHasBlock(v, apc)) return;
 
 	/* airport-road is free. We either have to go to another airport, or to the hangar
 	 * ---> start moving */
@@ -1573,28 +1572,13 @@ static void AircraftEventHandler_Flying(Aircraft *v, const AirportFTAClass *apc)
 		 * if it is an airplane, look for LANDING, for helicopter HELILANDING
 		 * it is possible to choose from multiple landing runways, so loop until a free one is found */
 		uint8_t landingtype = (v->subtype == AIR_HELICOPTER) ? HELILANDING : LANDING;
-		const AirportFTA *current = apc->layout[v->pos].next.get();
-		while (current != nullptr) {
-			if (current->heading == landingtype) {
-				/* save speed before, since if AirportHasBlock is false, it resets them to 0
-				 * we don't want that for plane in air
-				 * hack for speed thingy */
-				uint16_t tcur_speed = v->cur_speed;
-				uint16_t tsubspeed = v->subspeed;
-				if (!AirportHasBlock(v, current, apc)) {
-					v->state = landingtype; // LANDING / HELILANDING
-					if (v->state == HELILANDING) v->flags.Set(VehicleAirFlag::HelicopterDirectDescent);
-					/* it's a bit dirty, but I need to set position to next position, otherwise
-					 * if there are multiple runways, plane won't know which one it took (because
-					 * they all have heading LANDING). And also occupy that block! */
-					v->pos = current->next_position;
-					st->airport.blocks.Set(apc->layout[v->pos].blocks);
-					return;
-				}
-				v->cur_speed = tcur_speed;
-				v->subspeed = tsubspeed;
-			}
-			current = current->next.get();
+		uint64_t blocks = st->airport.blocks.base();
+		if (rttd_airport_choose_landing(apc->rust, &v->pos, landingtype, &blocks)) {
+			/* The position is the runway taken (there may be several, all with heading LANDING), and its block is occupied. */
+			st->airport.blocks = AirportBlocks{blocks};
+			v->state = landingtype; // LANDING / HELILANDING
+			if (v->state == HELILANDING) v->flags.Set(VehicleAirFlag::HelicopterDirectDescent);
+			return;
 		}
 	}
 	v->state = FLYING;
@@ -1625,7 +1609,7 @@ static void AircraftEventHandler_HeliLanding(Aircraft *v, [[maybe_unused]] const
 static void AircraftEventHandler_EndLanding(Aircraft *v, const AirportFTAClass *apc)
 {
 	/* next block busy, don't do a thing, just wait */
-	if (AirportHasBlock(v, &apc->layout[v->pos], apc)) return;
+	if (AirportHasBlock(v, apc)) return;
 
 	/* if going to terminal (OT_GOTO_STATION) choose one
 	 * 1. in case all terminals are busy AirportFindFreeTerminal() returns false or
@@ -1641,7 +1625,7 @@ static void AircraftEventHandler_EndLanding(Aircraft *v, const AirportFTAClass *
 static void AircraftEventHandler_HeliEndLanding(Aircraft *v, const AirportFTAClass *apc)
 {
 	/*  next block busy, don't do a thing, just wait */
-	if (AirportHasBlock(v, &apc->layout[v->pos], apc)) return;
+	if (AirportHasBlock(v, apc)) return;
 
 	/* if going to helipad (OT_GOTO_STATION) choose one. If airport doesn't have helipads, choose terminal
 	 * 1. in case all terminals/helipads are busy (AirportFindFreeHelipad() returns false) or
@@ -1692,16 +1676,10 @@ static AircraftStateHandler * const _aircraft_state_handlers[] = {
 static void AirportClearBlock(const Aircraft *v, const AirportFTAClass *apc)
 {
 	/* we have left the previous block, and entered the new one. Free the previous block */
-	if (apc->layout[v->previous_pos].blocks != apc->layout[v->pos].blocks) {
-		Station *st = Station::Get(v->targetairport);
-
-		if (st->airport.blocks.Test(AirportBlock::Zeppeliner) &&
-				apc->layout[v->previous_pos].blocks == AirportBlock::RunwayIn) {
-			return;
-		}
-
-		st->airport.blocks.Reset(apc->layout[v->previous_pos].blocks);
-	}
+	Station *st = Station::Get(v->targetairport);
+	uint64_t blocks = st->airport.blocks.base();
+	rttd_airport_clear_block(apc->rust, v->previous_pos, v->pos, &blocks);
+	st->airport.blocks = AirportBlocks{blocks};
 }
 
 static void AirportGoToNextPosition(Aircraft *v)
@@ -1724,248 +1702,81 @@ static bool AirportMove(Aircraft *v, const AirportFTAClass *apc)
 		assert(v->pos < apc->nofelements);
 	}
 
-	const AirportFTA *current = &apc->layout[v->pos];
-	/* we have arrived in an important state (eg terminal, hangar, etc.) */
-	if (current->heading == v->state) {
-		uint8_t prev_pos = v->pos; // location could be changed in state, so save it before-hand
-		uint8_t prev_state = v->state;
-		_aircraft_state_handlers[v->state](v, apc);
-		if (v->state != FLYING) v->previous_pos = prev_pos;
-		if (v->state != prev_state || v->pos != prev_pos) UpdateAircraftCache(v);
-		return true;
-	}
-
-	v->previous_pos = v->pos; // save previous location
-
-	/* there is only one choice to move to */
-	if (current->next == nullptr) {
-		if (AirportSetBlocks(v, current, apc)) {
-			v->pos = current->next_position;
-			UpdateAircraftCache(v);
-		} // move to next position
-		return false;
-	}
-
-	/* there are more choices to choose from, choose the one that
-	 * matches our heading */
-	do {
-		if (v->state == current->heading || current->heading == TO_ALL) {
-			if (AirportSetBlocks(v, current, apc)) {
-				v->pos = current->next_position;
-				UpdateAircraftCache(v);
-			} // move to next position
-			return false;
+	Station *st = Station::Get(v->targetairport);
+	uint64_t blocks = st->airport.blocks.base();
+	uint8_t prev_pos = v->pos; // location could be changed in state, so save it before-hand
+	RttdAirportMoveResult res = rttd_airport_move(apc->rust, &v->pos, &v->previous_pos, v->state, &blocks);
+	st->airport.blocks = AirportBlocks{blocks};
+	switch (res) {
+		case RttdAirportMoveResult::AtHeading: {
+			/* we have arrived in an important state (eg terminal, hangar, etc.) */
+			uint8_t prev_state = v->state;
+			_aircraft_state_handlers[v->state](v, apc);
+			if (v->state != FLYING) v->previous_pos = prev_pos;
+			if (v->state != prev_state || v->pos != prev_pos) UpdateAircraftCache(v);
+			return true;
 		}
-		current = current->next.get();
-	} while (current != nullptr);
 
-	Debug(Facility::Misc, Severity::Critical, "[Ap] cannot move further on Airport! (pos {} state {}) for vehicle {}", v->pos, v->state, v->index);
-	NOT_REACHED();
+		case RttdAirportMoveResult::Moved:
+			UpdateAircraftCache(v);
+			return false;
+
+		case RttdAirportMoveResult::Blocked:
+			/* The next block is busy, wait until it is free. */
+			v->cur_speed = 0;
+			v->subspeed = 0;
+			return false;
+
+		default:
+			Debug(Facility::Misc, Severity::Critical, "[Ap] cannot move further on Airport! (pos {} state {}) for vehicle {}", v->pos, v->state, v->index);
+			NOT_REACHED();
+	}
 }
 
 /**
  * Checks whether the next block the aircraft wants to travel on is busy.
  * @param v The aircraft to consider.
- * @param current_pos The current position in the state machine the aircraft is at.
  * @param apc The airport's state machine.
  * @return \c true iff the road ahead is busy, eg. you must wait before proceeding.
  */
-static bool AirportHasBlock(Aircraft *v, const AirportFTA *current_pos, const AirportFTAClass *apc)
+static bool AirportHasBlock(Aircraft *v, const AirportFTAClass *apc)
 {
-	const AirportFTA *reference = &apc->layout[v->pos];
-	const AirportFTA *next = &apc->layout[current_pos->next_position];
-
-	/* same block, then of course we can move */
-	if (apc->layout[current_pos->position].blocks != next->blocks) {
-		const Station *st = Station::Get(v->targetairport);
-		AirportBlocks blocks = next->blocks;
-
-		/* check additional possible extra blocks */
-		if (current_pos != reference && current_pos->blocks != AirportBlock::Nothing) {
-			blocks.Set(current_pos->blocks);
-		}
-
-		if (st->airport.blocks.Any(blocks)) {
-			v->cur_speed = 0;
-			v->subspeed = 0;
-			return true;
-		}
+	if (rttd_airport_has_block(apc->rust, v->pos, Station::Get(v->targetairport)->airport.blocks.base())) {
+		v->cur_speed = 0;
+		v->subspeed = 0;
+		return true;
 	}
 	return false;
 }
 
 /**
- * "reserve" a block for the plane
- * @param v airplane that requires the operation
- * @param current_pos of the vehicle in the list of blocks
- * @param apc airport on which block is requested to be set
- * @returns true on success. Eg, next block was free and we have occupied it
+ * Find a free terminal or helipad and assign it if available.
+ * @param v Aircraft to handle.
+ * @param apc Airport state machine.
+ * @param helipad Look for a helipad (terminals when the airport has none).
+ * @return Found a free terminal or helipad and assigned it.
  */
-static bool AirportSetBlocks(Aircraft *v, const AirportFTA *current_pos, const AirportFTAClass *apc)
+static bool AirportFindFree(Aircraft *v, const AirportFTAClass *apc, bool helipad)
 {
-	const AirportFTA *next = &apc->layout[current_pos->next_position];
-	const AirportFTA *reference = &apc->layout[v->pos];
-
-	/* if the next position is in another block, check it and wait until it is free */
-	if (!apc->layout[current_pos->position].blocks.All(next->blocks)) {
-		AirportBlocks blocks = next->blocks;
-		/* search for all all elements in the list with the same state, and blocks != N
-		 * this means more blocks should be checked/set */
-		const AirportFTA *current = current_pos;
-		if (current == reference) current = current->next.get();
-		while (current != nullptr) {
-			if (current->heading == current_pos->heading && current->blocks.Any()) {
-				blocks.Set(current->blocks);
-				break;
-			}
-			current = current->next.get();
-		}
-
-		/* if the block to be checked is in the next position, then exclude that from
-		 * checking, because it has been set by the airplane before */
-		if (current_pos->blocks == next->blocks) blocks.Flip(next->blocks);
-
-		Station *st = Station::Get(v->targetairport);
-		if (st->airport.blocks.Any(blocks)) {
-			v->cur_speed = 0;
-			v->subspeed = 0;
-			return false;
-		}
-
-		if (next->blocks != AirportBlock::Nothing) {
-			st->airport.blocks.Set(blocks); // occupy next block
-		}
-	}
+	Station *st = Station::Get(v->targetairport);
+	uint64_t blocks = st->airport.blocks.base();
+	uint8_t state = v->state;
+	if (!rttd_airport_find_free_terminal(apc->rust, v->pos, helipad, &state, &blocks)) return false;
+	v->state = state; // start moving to that terminal/helipad
+	st->airport.blocks = AirportBlocks{blocks}; // occupy terminal/helipad
 	return true;
 }
 
-/**
- * Combination of aircraft state for going to a certain terminal and the
- * airport flag for that terminal block.
- */
-struct MovementTerminalMapping {
-	AirportMovementStates state; ///< Aircraft movement state when going to this terminal.
-	AirportBlock blocks; ///< Bitmask in the airport flags that need to be free for this terminal.
-};
-
-/** A list of all valid terminals and their associated blocks. */
-static const MovementTerminalMapping _airport_terminal_mapping[] = {
-	{TERM1, AirportBlock::Term1},
-	{TERM2, AirportBlock::Term2},
-	{TERM3, AirportBlock::Term3},
-	{TERM4, AirportBlock::Term4},
-	{TERM5, AirportBlock::Term5},
-	{TERM6, AirportBlock::Term6},
-	{TERM7, AirportBlock::Term7},
-	{TERM8, AirportBlock::Term8},
-	{HELIPAD1, AirportBlock::Helipad1},
-	{HELIPAD2, AirportBlock::Helipad2},
-	{HELIPAD3, AirportBlock::Helipad3},
-};
-
-/**
- * Find a free terminal or helipad, and if available, assign it.
- * @param v Aircraft looking for a free terminal or helipad.
- * @param i First terminal to examine.
- * @param last_terminal Terminal number to stop examining.
- * @return A terminal or helipad has been found, and has been assigned to the aircraft.
- */
-static bool FreeTerminal(Aircraft *v, uint8_t i, uint8_t last_terminal)
-{
-	assert(last_terminal <= lengthof(_airport_terminal_mapping));
-	Station *st = Station::Get(v->targetairport);
-	for (; i < last_terminal; i++) {
-		if (!st->airport.blocks.Any(_airport_terminal_mapping[i].blocks)) {
-			/* TERMINAL# HELIPAD# */
-			v->state = _airport_terminal_mapping[i].state; // start moving to that terminal/helipad
-			st->airport.blocks.Set(_airport_terminal_mapping[i].blocks); // occupy terminal/helipad
-			return true;
-		}
-	}
-	return false;
-}
-
-/**
- * Get the number of terminals at the airport.
- * @param apc Airport description.
- * @return Number of terminals.
- */
-static uint GetNumTerminals(const AirportFTAClass *apc)
-{
-	uint num = 0;
-
-	for (uint i = apc->terminals[0]; i > 0; i--) num += apc->terminals[i];
-
-	return num;
-}
-
-/**
- * Find a free terminal, and assign it if available.
- * @param v Aircraft to handle.
- * @param apc Airport state machine.
- * @return Found a free terminal and assigned it.
- */
+/** Find a free terminal, and assign it if available. */
 static bool AirportFindFreeTerminal(Aircraft *v, const AirportFTAClass *apc)
 {
-	/* example of more terminalgroups
-	 * {0,HANGAR,AirportBlock::Nothing,1}, {0,TERMGROUP,AirportBlock::TermGroup1,0}, {0,TERMGROUP,TERM_GROUP2_ENTER_block,1}, {0,0,N,1},
-	 * Heading TERMGROUP denotes a group. We see 2 groups here:
-	 * 1. group 0 -- AirportBlock::TermGroup1 (check block)
-	 * 2. group 1 -- TERM_GROUP2_ENTER_block (check block)
-	 * First in line is checked first, group 0. If the block (AirportBlock::TermGroup1) is free, it
-	 * looks at the corresponding terminals of that group. If no free ones are found, other
-	 * possible groups are checked (in this case group 1, since that is after group 0). If that
-	 * fails, then attempt fails and plane waits
-	 */
-	if (apc->terminals[0] > 1) {
-		const Station *st = Station::Get(v->targetairport);
-		const AirportFTA *temp = apc->layout[v->pos].next.get();
-
-		while (temp != nullptr) {
-			if (temp->heading == TERMGROUP) {
-				if (!st->airport.blocks.Any(temp->blocks)) {
-					/* read which group do we want to go to?
-					 * (the first free group) */
-					uint target_group = temp->next_position + 1;
-
-					/* at what terminal does the group start?
-					 * that means, sum up all terminals of
-					 * groups with lower number */
-					uint group_start = 0;
-					for (uint i = 1; i < target_group; i++) {
-						group_start += apc->terminals[i];
-					}
-
-					uint group_end = group_start + apc->terminals[target_group];
-					if (FreeTerminal(v, group_start, group_end)) return true;
-				}
-			} else {
-				/* once the heading isn't 255, we've exhausted the possible blocks.
-				 * So we cannot move */
-				return false;
-			}
-			temp = temp->next.get();
-		}
-	}
-
-	/* if there is only 1 terminalgroup, all terminals are checked (starting from 0 to max) */
-	return FreeTerminal(v, 0, GetNumTerminals(apc));
+	return AirportFindFree(v, apc, false);
 }
 
-/**
- * Find a free helipad, and assign it if available.
- * @param v Aircraft to handle.
- * @param apc Airport state machine.
- * @return Found a free helipad and assigned it.
- */
+/** Find a free helipad (or terminal when there are no helipads), and assign it if available. */
 static bool AirportFindFreeHelipad(Aircraft *v, const AirportFTAClass *apc)
 {
-	/* if an airport doesn't have helipads, use terminals */
-	if (apc->num_helipads == 0) return AirportFindFreeTerminal(v, apc);
-
-	/* only 1 helicoptergroup, check all helipads
-	 * The blocks for helipads start after the last terminal (MAX_TERMINALS) */
-	return FreeTerminal(v, MAX_TERMINALS, apc->num_helipads + MAX_TERMINALS);
+	return AirportFindFree(v, apc, true);
 }
 
 /**

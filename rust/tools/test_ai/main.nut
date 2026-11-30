@@ -144,29 +144,39 @@ function TestAI::BusLine(town, n)
 	}
 }
 
-/** Small airport near a town. */
-function TestAI::BuildAirport(town)
+/** Airport of a type near a town. */
+function TestAI::BuildAirport(town, type)
 {
-	local w = AIAirport.GetAirportWidth(AIAirport.AT_SMALL), h = AIAirport.GetAirportHeight(AIAirport.AT_SMALL);
+	local w = AIAirport.GetAirportWidth(type), h = AIAirport.GetAirportHeight(type);
 	foreach (t, _ in TilesAround(town, 15)) {
 		if (!AITile.IsBuildableRectangle(t, w, h)) continue;
-		if (AIAirport.BuildAirport(t, AIAirport.AT_SMALL, AIStation.STATION_NEW)) return t;
+		if (AIAirport.BuildAirport(t, type, AIStation.STATION_NEW)) return t;
 	}
 	return null;
 }
 
-function TestAI::AirRoute(t1, t2)
+/** The biggest airport type that can be built now. */
+function TestAI::BiggestAirport()
 {
-	local a = BuildAirport(t1);
-	if (a == null) return;
-	local b = BuildAirport(t2);
-	if (b == null) return;
+	foreach (type in [AIAirport.AT_INTERCON, AIAirport.AT_INTERNATIONAL, AIAirport.AT_METROPOLITAN, AIAirport.AT_LARGE, AIAirport.AT_COMMUTER]) {
+		if (AIAirport.IsValidAirportType(type)) return type;
+	}
+	return AIAirport.AT_SMALL;
+}
+
+function TestAI::AirRoute(t1, t2, type)
+{
+	local a = BuildAirport(t1, type);
+	if (a == null) { Log("no airport of type " + type + " in " + AITown.GetName(t1)); return; }
+	local b = BuildAirport(t2, type);
+	if (b == null) { Log("no airport of type " + type + " in " + AITown.GetName(t2)); return; }
 	local engine = PickEngine(AIVehicle.VT_AIR, Passengers(), true);
 	if (engine == null) { Log("no plane"); return; }
 	local line = NewLine("air", AIAirport.GetHangarOfAirport(a), a, b, AIOrder.OF_NONE, AIOrder.OF_NONE, engine);
 	/* A refit order at the second airport (the default planes cannot refit there, but the station refit runs). */
 	foreach (c, _ in AICargoList()) if (AICargo.HasCargoClass(c, AICargo.CC_MAIL)) line.refit_b = c;
-	Log("air route " + AITown.GetName(t1) + " - " + AITown.GetName(t2) + ": " + a + " " + b);
+	line.max = type == AIAirport.AT_SMALL ? 6 : 8;
+	Log("air route " + AITown.GetName(t1) + " - " + AITown.GetName(t2) + " type " + type + ": " + a + " " + b);
 	AddVehicle(line); AddVehicle(line);
 }
 
@@ -328,14 +338,15 @@ function TestAI::Start()
 	local towns = AITownList();
 	towns.Valuate(AITown.GetPopulation); towns.Sort(AIList.SORT_BY_VALUE, false);
 	local n = 0;
-	local first = null, second = null;
+	local first = null, second = null, third = null, fourth = null;
 	foreach (t, _ in towns) {
-		if (first == null) first = t; else if (second == null) second = t;
+		if (first == null) first = t; else if (second == null) second = t; else if (third == null) third = t; else if (fourth == null) fourth = t;
 		BusLine(t, n);
 		if (++n == 6) break;
 	}
 	for (local k = 0; k < 30 && rail_lines == 0; k++) RailLine();
-	if (second != null) AirRoute(first, second);
+	if (second != null) AirRoute(first, second, AIAirport.AT_SMALL);
+	if (fourth != null) AirRoute(third, fourth, BiggestAirport());
 
 	/* Grow the lines over time, report the state regularly. */
 	local round = 0;

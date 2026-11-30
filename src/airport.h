@@ -191,8 +191,13 @@ public:
 		return &moving_data[position];
 	}
 
+	~AirportFTAClass();
+	AirportFTAClass(const AirportFTAClass &) = delete;
+	AirportFTAClass &operator=(const AirportFTAClass &) = delete;
+
 	const AirportMovingData *moving_data; ///< Movement data.
 	std::vector<AirportFTA> layout; ///< state machine for airport
+	struct RttdAirportFta *rust = nullptr; ///< The state machine for the Rust movement code (vehicle/fta.rs).
 	const uint8_t *terminals;                ///< %Array with the number of terminal groups, followed by the number of terminals in each group.
 	const uint8_t num_helipads;              ///< Number of helipads on this airport. When 0 helicopters will go to normal terminals.
 	Flags flags;                          ///< Flags for this airport type.

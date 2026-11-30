@@ -164,7 +164,27 @@ static_assert(sizeof(RttdLoadResult) == 8);
 static_assert(sizeof(RttdLoadUnloadFinishInput) == 24);
 static_assert(sizeof(RttdLoadUnloadFinishOutput) == 12);
 
+/** One movement choice of an airport position; layout identical to `FtaEntry` in vehicle/fta.rs. */
+struct RttdAirportFtaEntry {
+	uint64_t blocks;
+	uint8_t position;
+	uint8_t next_position;
+	uint8_t heading;
+};
+static_assert(sizeof(RttdAirportFtaEntry) == 16);
+
+/** Results of rttd_airport_move. */
+enum class RttdAirportMoveResult : uint8_t { AtHeading, Moved, Blocked, Stuck };
+
 extern "C" {
+	struct RttdAirportFta *rttd_airport_fta_new(const RttdAirportFtaEntry *entries, const uint8_t *counts, size_t n, const uint8_t *terminals, uint8_t num_helipads);
+	void rttd_airport_fta_delete(struct RttdAirportFta *f);
+	RttdAirportMoveResult rttd_airport_move(const struct RttdAirportFta *f, uint8_t *pos, uint8_t *previous_pos, uint8_t state, uint64_t *blocks);
+	void rttd_airport_clear_block(const struct RttdAirportFta *f, uint8_t previous_pos, uint8_t pos, uint64_t *blocks);
+	bool rttd_airport_has_block(const struct RttdAirportFta *f, uint8_t pos, uint64_t blocks);
+	bool rttd_airport_find_free_terminal(const struct RttdAirportFta *f, uint8_t pos, bool helipad, uint8_t *state, uint64_t *blocks);
+	bool rttd_airport_choose_landing(const struct RttdAirportFta *f, uint8_t *pos, uint8_t landing, uint64_t *blocks);
+
 	void rttd_loading_unload_part(RttdLoadUnloadState *state, struct RttdVehicleCargoList *v, struct RttdStationCargoList *st, uint32_t cargo_cap, uint8_t cargo, bool accepts, uint8_t unload_type, bool gradual, uint32_t limit, void *payment, uint32_t tile, RttdUnloadResult *out);
 	void rttd_loading_load_part(RttdLoadUnloadState *state, struct RttdVehicleCargoList *v, struct RttdStationCargoList *st, uint32_t cap_left, uint8_t cargo, const uint16_t *next, size_t n, uint32_t tile, RttdLoadResult *out);
 	void rttd_loading_part_fill(RttdLoadUnloadState *state, uint32_t stored, uint32_t cargo_cap, uint8_t cargo);
