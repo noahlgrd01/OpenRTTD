@@ -67,7 +67,7 @@ must be the same as in OpenTTD.
 - `rust/tools/tgp_matrix.sh <reference-openttd> <openrttd-openttd> [workdir]`: terrain generation with
   12 combinations of the world generation settings, compared between both builds.
 - `rust/tools/ai_game.sh <reference-openttd> <openrttd-openttd> [ticks] [workdir] [seeds...]`: two copies of
-  a test AI (`rust/tools/test_ai`: bus lines in the biggest towns and an air route, growing over time) play
+  a test AI (`rust/tools/test_ai`: bus lines in the biggest towns, one fed by transfers, with unload and full load orders, an air route and freight train lines between industries, growing over time) play
   in both builds; AI logs and savegames must match. This covers companies, stations, vehicles, orders,
   pathfinding and cargo. `CFG_EXTRA` adds settings, e.g. cargodist (`[linkgraph]\ndistribution_pax = 2`);
   `validate.sh` plays both manual distribution and cargodist games.

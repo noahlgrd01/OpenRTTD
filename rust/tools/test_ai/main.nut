@@ -1,8 +1,11 @@
 /* This file is part of OpenRTTD; GPL-2.0-only, see COPYING.md.
- * A small deterministic AI: bus lines inside the biggest towns and one air route, with more vehicles bought
- * over time. Every action is logged so two builds can be compared. */
+ * A small deterministic AI: bus lines inside the biggest towns (one feeding another by transfer, one always
+ * unloading, one waiting for a full load), one air route and freight train lines between industries, with more
+ * vehicles bought over time. Every action is logged so two builds can be compared. */
 class TestAI extends AIController {
-	lines = null; ///< Array of [depot, stop_a, stop_b, vehicles[], engine]
+	lines = null; ///< Array of tables {kind, depot, a, b, fa, fb, vehicles, engine, wagon, cargo, max}
+	rail_attempts = 0; ///< Number of tries to build a freight train line.
+	rail_lines = 0; ///< Number of freight train lines built.
 	constructor() { lines = []; }
 }
 
@@ -37,12 +40,14 @@ function TestAI::TilesAround(town, radius)
 	return list;
 }
 
-/** Build a drive through bus stop on a town road tile (the command refuses junctions), away from `avoid`. */
+/** Build a drive through bus stop on a town road tile (the command refuses junctions), away from the tiles in `avoid`. */
 function TestAI::BuildStop(town, avoid)
 {
 	local dirs = [AIMap.GetTileIndex(1, 0), AIMap.GetTileIndex(0, 1)];
 	foreach (t, _ in TilesAround(town, 10)) {
-		if ((avoid != null && AIMap.DistanceManhattan(t, avoid) < 4) || !AIRoad.IsRoadTile(t) || AITile.GetSlope(t) != AITile.SLOPE_FLAT) continue;
+		local near = false;
+		foreach (o in avoid) if (AIMap.DistanceManhattan(t, o) < 4) near = true;
+		if (near || !AIRoad.IsRoadTile(t) || AITile.GetSlope(t) != AITile.SLOPE_FLAT) continue;
 		foreach (d in dirs) {
 			if (AIRoad.BuildDriveThroughRoadStation(t, t + d, AIRoad.ROADVEHTYPE_BUS, AIStation.STATION_NEW)) return t;
 		}
@@ -67,39 +72,74 @@ function TestAI::BuildDepot(town)
 	return null;
 }
 
+/** A line served by vehicles of `engine` between the stations at tiles a and b, with order flags fa and fb. */
+function TestAI::NewLine(kind, depot, a, b, fa, fb, engine)
+{
+	local line = {kind = kind, depot = depot, a = a, b = b, fa = fa, fb = fb, vehicles = [], engine = engine, wagon = null, cargo = Passengers(), max = 6};
+	lines.append(line);
+	return line;
+}
+
+/** Build a train of the line's locomotive and wagons; returns the vehicle or null. */
+function TestAI::BuildTrain(line)
+{
+	local v = AIVehicle.BuildVehicle(line.depot, line.engine);
+	if (!AIVehicle.IsValidVehicle(v)) return v;
+	for (local i = 0; i < 6; i++) {
+		local w = AIVehicle.BuildVehicle(line.depot, line.wagon);
+		if (!AIVehicle.IsValidVehicle(w)) { Log("wagon failed: " + AIError.GetLastErrorString()); break; }
+		if (AIVehicle.GetCapacity(w, line.cargo) == 0 && !AIVehicle.RefitVehicle(w, line.cargo)) Log("wagon refit failed: " + AIError.GetLastErrorString());
+		if (!AIVehicle.MoveWagon(w, 0, v, AIVehicle.GetNumWagons(v) - 1)) { Log("attach failed: " + AIError.GetLastErrorString()); AIVehicle.SellVehicle(w); break; }
+	}
+	return v;
+}
+
 /** Buy a vehicle for a line and send it. */
 function TestAI::AddVehicle(line)
 {
-	local v = AIVehicle.BuildVehicle(line[0], line[4]);
+	local v = line.kind == "rail" ? BuildTrain(line) : AIVehicle.BuildVehicle(line.depot, line.engine);
 	if (!AIVehicle.IsValidVehicle(v)) { Log("buy failed: " + AIError.GetLastErrorString()); return false; }
-	local cargo = Passengers();
-	if (AIVehicle.GetCapacity(v, cargo) == 0) AIVehicle.RefitVehicle(v, cargo);
-	if (line[3].len() == 0) {
-		AIOrder.AppendOrder(v, line[1], AIOrder.OF_NONE);
-		AIOrder.AppendOrder(v, line[2], AIOrder.OF_NONE);
+	if (AIVehicle.GetCapacity(v, line.cargo) == 0) AIVehicle.RefitVehicle(v, line.cargo);
+	if (line.vehicles.len() == 0) {
+		if (!AIOrder.AppendOrder(v, line.a, line.fa)) Log("order failed: " + AIError.GetLastErrorString());
+		if (!AIOrder.AppendOrder(v, line.b, line.fb)) Log("order failed: " + AIError.GetLastErrorString());
 	} else {
-		AIOrder.ShareOrders(v, line[3][0]);
+		AIOrder.ShareOrders(v, line.vehicles[0]);
 	}
 	AIVehicle.StartStopVehicle(v);
-	line[3].append(v);
-	Log("vehicle " + v + " engine " + line[4] + " on line " + line[1] + "-" + line[2]);
+	line.vehicles.append(v);
+	Log("vehicle " + v + " engine " + line.engine + " capacity " + AIVehicle.GetCapacity(v, line.cargo) + " on " + line.kind + " line " + line.a + "-" + line.b);
 	return true;
 }
 
-function TestAI::BusLine(town)
+/** Bus line in a town; the n-th line gets different order flags, and the first one a feeder line. */
+function TestAI::BusLine(town, n)
 {
-	local a = BuildStop(town, null);
+	local a = BuildStop(town, []);
 	if (a == null) { Log("no stop in " + AITown.GetName(town)); return; }
-	local b = BuildStop(town, a);
+	local b = BuildStop(town, [a]);
 	if (b == null) { Log("no second stop in " + AITown.GetName(town)); return; }
 	local depot = BuildDepot(town);
 	if (depot == null) { Log("no depot in " + AITown.GetName(town)); return; }
 	local engine = PickEngine(AIVehicle.VT_ROAD, Passengers(), false);
 	if (engine == null) { Log("no bus"); return; }
-	local line = [depot, a, b, [], engine];
-	lines.append(line);
-	Log("bus line in " + AITown.GetName(town) + ": stops " + a + " " + b + " depot " + depot);
+	local fa = AIOrder.OF_NONE, fb = AIOrder.OF_NONE;
+	if (n == 1) fb = AIOrder.OF_UNLOAD;
+	if (n == 2) fa = AIOrder.OF_FULL_LOAD_ANY;
+	if (n == 3) fa = AIOrder.OF_NON_STOP_INTERMEDIATE | AIOrder.OF_NO_UNLOAD;
+	local line = NewLine("bus", depot, a, b, fa, fb, engine);
+	Log("bus line in " + AITown.GetName(town) + ": stops " + a + " " + b + " depot " + depot + " flags " + fa + " " + fb);
 	AddVehicle(line); AddVehicle(line);
+
+	if (n == 0) {
+		/* A feeder: passengers from a third stop are transferred at the first stop, where the line above picks them up. */
+		local c = BuildStop(town, [a, b]);
+		if (c == null) { Log("no feeder stop in " + AITown.GetName(town)); return; }
+		local feeder = NewLine("bus", depot, c, a, AIOrder.OF_NONE, AIOrder.OF_TRANSFER | AIOrder.OF_NO_LOAD, engine);
+		feeder.max = 4;
+		Log("feeder line in " + AITown.GetName(town) + ": stops " + c + " " + a);
+		AddVehicle(feeder); AddVehicle(feeder);
+	}
 }
 
 /** Small airport near a town. */
@@ -121,10 +161,156 @@ function TestAI::AirRoute(t1, t2)
 	if (b == null) return;
 	local engine = PickEngine(AIVehicle.VT_AIR, Passengers(), true);
 	if (engine == null) { Log("no plane"); return; }
-	local line = [AIAirport.GetHangarOfAirport(a), a, b, [], engine];
-	lines.append(line);
+	local line = NewLine("air", AIAirport.GetHangarOfAirport(a), a, b, AIOrder.OF_NONE, AIOrder.OF_NONE, engine);
 	Log("air route " + AITown.GetName(t1) + " - " + AITown.GetName(t2) + ": " + a + " " + b);
 	AddVehicle(line); AddVehicle(line);
+}
+
+function TestAI::Min(a, b) { return a < b ? a : b; }
+function TestAI::Max(a, b) { return a > b ? a : b; }
+
+/** A flat tile that can be built on. */
+function TestAI::IsFree(t)
+{
+	return AIMap.IsValidTile(t) && AITile.IsBuildable(t) && AITile.GetSlope(t) == AITile.SLOPE_FLAT;
+}
+
+/** Whether a station of 3 tiles in x direction at t, with the tiles before and after it, can be built. */
+function TestAI::StationSpot(t)
+{
+	for (local i = -1; i <= 3; i++) if (!IsFree(t + AIMap.GetTileIndex(i, 0))) return false;
+	return true;
+}
+
+/** A tile the rail can cross: buildable and not steep (foundations level the others). */
+function TestAI::IsPassable(t)
+{
+	return AIMap.IsValidTile(t) && AITile.IsBuildable(t) && !AITile.IsSteepSlope(AITile.GetSlope(t));
+}
+
+/** Shortest path of passable tiles from `from` to `to` (4 directions, breadth first, deterministic); array or null. */
+function TestAI::FindPath(from, to)
+{
+	local x0 = Min(AIMap.GetTileX(from), AIMap.GetTileX(to)) - 8, x1 = Max(AIMap.GetTileX(from), AIMap.GetTileX(to)) + 8;
+	local y0 = Min(AIMap.GetTileY(from), AIMap.GetTileY(to)) - 8, y1 = Max(AIMap.GetTileY(from), AIMap.GetTileY(to)) + 8;
+	local dirs = [AIMap.GetTileIndex(1, 0), AIMap.GetTileIndex(0, 1), AIMap.GetTileIndex(-1, 0), AIMap.GetTileIndex(0, -1)];
+	local prev = {};
+	prev[from] <- -1;
+	local queue = [from];
+	for (local i = 0; i < queue.len(); i++) {
+		local t = queue[i];
+		if (t == to) {
+			local path = [];
+			for (local p = to; p != -1; p = prev[p]) path.insert(0, p);
+			return path;
+		}
+		foreach (d in dirs) {
+			local n = t + d;
+			if (n in prev) continue;
+			local x = AIMap.GetTileX(n), y = AIMap.GetTileY(n);
+			if (x < x0 || x > x1 || y < y0 || y > y1) continue;
+			if (n != to && !IsPassable(n)) continue;
+			prev[n] <- t;
+			queue.append(n);
+		}
+	}
+	return null;
+}
+
+/** The locomotive and wagon for a freight cargo, or null. */
+function TestAI::PickTrain(cargo)
+{
+	local rt = AIRail.GetCurrentRailType();
+	local locos = AIEngineList(AIVehicle.VT_RAIL);
+	locos.Valuate(AIEngine.IsBuildable); locos.KeepValue(1);
+	locos.Valuate(AIEngine.IsWagon); locos.KeepValue(0);
+	locos.Valuate(AIEngine.HasPowerOnRail, rt); locos.KeepValue(1);
+	locos.Valuate(AIEngine.GetPrice); locos.Sort(AIList.SORT_BY_VALUE, true);
+	local wagons = AIEngineList(AIVehicle.VT_RAIL);
+	wagons.Valuate(AIEngine.IsBuildable); wagons.KeepValue(1);
+	wagons.Valuate(AIEngine.IsWagon); wagons.KeepValue(1);
+	wagons.Valuate(AIEngine.CanRunOnRail, rt); wagons.KeepValue(1);
+	wagons.Valuate(AIEngine.CanRefitCargo, cargo); wagons.KeepValue(1);
+	wagons.Valuate(AIEngine.GetPrice); wagons.Sort(AIList.SORT_BY_VALUE, true);
+	if (locos.IsEmpty() || wagons.IsEmpty()) return null;
+	return [locos.Begin(), wagons.Begin()];
+}
+
+/** Station tile near an industry: producing (`accepting` false) or accepting the cargo; the station extends in x. */
+function TestAI::IndustryStation(industry, cargo, accepting, towards)
+{
+	local tiles = accepting ? AITileList_IndustryAccepting(industry, 4) : AITileList_IndustryProducing(industry, 4);
+	tiles.Valuate(AIMap.DistanceManhattan, towards); tiles.Sort(AIList.SORT_BY_VALUE, true);
+	foreach (t, _ in tiles) {
+		if (!StationSpot(t)) continue;
+		if (accepting && AITile.GetCargoAcceptance(t, cargo, 3, 1, 4) < 8) continue;
+		return t;
+	}
+	return null;
+}
+
+/** Try to build a freight train line from an industry to one accepting its cargo. */
+function TestAI::RailLine()
+{
+	local done = 0;
+	foreach (i, _ in AIIndustryList()) {
+		foreach (cargo, _ in AICargoList_IndustryProducing(i)) {
+			if (AICargo.HasCargoClass(cargo, AICargo.CC_PASSENGERS) || AICargo.HasCargoClass(cargo, AICargo.CC_MAIL)) continue;
+			local accepting = AIIndustryList_CargoAccepting(cargo);
+			accepting.Valuate(AIIndustry.GetDistanceManhattanToTile, AIIndustry.GetLocation(i));
+			accepting.KeepBetweenValue(15, 45); accepting.Sort(AIList.SORT_BY_VALUE, true);
+			foreach (j, _ in accepting) {
+				if (done++ == rail_attempts) {
+					rail_attempts++;
+					return BuildRailLine(i, j, cargo);
+				}
+			}
+		}
+	}
+	rail_attempts++;
+	return false;
+}
+
+function TestAI::BuildRailLine(i, j, cargo)
+{
+	local trains = PickTrain(cargo);
+	if (trains == null) { Log("no train for cargo " + cargo); return false; }
+	local src = IndustryStation(i, cargo, false, AIIndustry.GetLocation(j));
+	if (src == null) return false;
+	local dst = IndustryStation(j, cargo, true, src);
+	if (dst == null) return false;
+
+	/* The tracks leave each station at the end facing the other station; the producer's other end gets the depot. */
+	local dx = AIMap.GetTileIndex(1, 0);
+	local src_east = AIMap.GetTileX(dst) > AIMap.GetTileX(src);
+	local src_end = src_east ? src + 2 * dx : src;
+	local src_exit = src_east ? src + 3 * dx : src - dx;
+	local depot = src_east ? src - dx : src + 3 * dx;
+	local depot_front = src_east ? src : src + 2 * dx;
+	local dst_end = src_east ? dst : dst + 2 * dx;
+	local dst_exit = src_east ? dst - dx : dst + 3 * dx;
+
+	local path = FindPath(src_exit, dst_exit);
+	if (path == null) { Log("no rail path " + AIIndustry.GetName(i) + " - " + AIIndustry.GetName(j)); return false; }
+
+	if (!AIRail.BuildRailStation(src, AIRail.RAILTRACK_NE_SW, 1, 3, AIStation.STATION_NEW)) { Log("station failed: " + AIError.GetLastErrorString()); return false; }
+	if (!AIRail.BuildRailStation(dst, AIRail.RAILTRACK_NE_SW, 1, 3, AIStation.STATION_NEW)) { Log("station failed: " + AIError.GetLastErrorString()); return false; }
+	if (!AIRail.BuildRailDepot(depot, depot_front)) { Log("depot failed: " + AIError.GetLastErrorString()); return false; }
+	local full = [src_end];
+	full.extend(path);
+	full.append(dst_end);
+	for (local k = 1; k < full.len() - 1; k++) {
+		if (!AIRail.BuildRail(full[k - 1], full[k], full[k + 1])) { Log("rail failed at " + full[k] + ": " + AIError.GetLastErrorString()); return false; }
+	}
+
+	local line = NewLine("rail", depot, src, dst, AIOrder.OF_FULL_LOAD_ANY, AIOrder.OF_UNLOAD | AIOrder.OF_NO_LOAD, trains[0]);
+	line.wagon = trains[1];
+	line.cargo = cargo;
+	line.max = 1;
+	rail_lines++;
+	Log("rail line " + AIIndustry.GetName(i) + " - " + AIIndustry.GetName(j) + " cargo " + AICargo.GetCargoLabel(cargo) + ": " + src + " " + dst + " depot " + depot + " length " + path.len());
+	AddVehicle(line);
+	return true;
 }
 
 function TestAI::Start()
@@ -132,6 +318,7 @@ function TestAI::Start()
 	AICompany.SetName("TestAI");
 	AICompany.SetLoanAmount(AICompany.GetMaxLoanAmount());
 	AIRoad.SetCurrentRoadType(AIRoadTypeList(AIRoad.ROADTRAMTYPES_ROAD).Begin());
+	AIRail.SetCurrentRailType(AIRailTypeList().Begin());
 
 	local towns = AITownList();
 	towns.Valuate(AITown.GetPopulation); towns.Sort(AIList.SORT_BY_VALUE, false);
@@ -139,9 +326,10 @@ function TestAI::Start()
 	local first = null, second = null;
 	foreach (t, _ in towns) {
 		if (first == null) first = t; else if (second == null) second = t;
-		BusLine(t);
+		BusLine(t, n);
 		if (++n == 6) break;
 	}
+	for (local k = 0; k < 30 && rail_lines == 0; k++) RailLine();
 	if (second != null) AirRoute(first, second);
 
 	/* Grow the lines over time, report the state regularly. */
@@ -150,11 +338,19 @@ function TestAI::Start()
 		this.Sleep(500);
 		round++;
 		AICompany.SetLoanAmount(AICompany.GetMaxLoanAmount());
+		if (rail_lines < 2 && rail_attempts < 40 && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 60000) RailLine();
 		foreach (line in lines) {
-			if (line[3].len() < 6 && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);
+			if (line.vehicles.len() < line.max && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);
 		}
 		local profit = 0;
-		foreach (line in lines) foreach (v in line[3]) if (AIVehicle.IsValidVehicle(v)) profit += AIVehicle.GetProfitThisYear(v);
-		Log("round " + round + " balance " + AICompany.GetBankBalance(AICompany.COMPANY_SELF) + " profit " + profit);
+		local by_kind = {bus = 0, feeder = 0, air = 0, rail = 0};
+		foreach (line in lines) foreach (v in line.vehicles) {
+			if (!AIVehicle.IsValidVehicle(v)) continue;
+			local p = AIVehicle.GetProfitThisYear(v);
+			profit += p;
+			by_kind[line.fb == (AIOrder.OF_TRANSFER | AIOrder.OF_NO_LOAD) ? "feeder" : line.kind] += p;
+		}
+		Log("round " + round + " balance " + AICompany.GetBankBalance(AICompany.COMPANY_SELF) + " profit " + profit +
+				" (bus " + by_kind.bus + ", feeder " + by_kind.feeder + ", air " + by_kind.air + ", rail " + by_kind.rail + ")");
 	}
 }
