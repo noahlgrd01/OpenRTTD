@@ -34,7 +34,8 @@ impl<D> Node<D> {
     }
 }
 
-/// A fast hasher for the node keys, which are already well distributed integers.
+/// A fast hasher for the node keys. The keys vary mostly in their high bits (tiles) while the hash tables index
+/// with the low bits, so the key is mixed with a folded multiplication.
 #[derive(Default)]
 pub struct KeyHasher(u64);
 
@@ -50,7 +51,8 @@ impl Hasher for KeyHasher {
     }
 
     fn write_u64(&mut self, v: u64) {
-        self.0 = v.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let m = (v as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = (m as u64) ^ ((m >> 64) as u64);
     }
 }
 

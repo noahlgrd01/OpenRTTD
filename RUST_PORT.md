@@ -118,6 +118,14 @@ speed in both builds (0.64-0.67 s), so the rest of the gap is in vehicle, statio
 perf available) is too coarse to pin it down. Cross-language LTO would remove the call overhead but needs a
 clang on the same LLVM as rustc (19 here, rustc uses 23).
 
+Profiled with `perf record` (2026-12-01) on the AI game of seed 11, 100 000 ticks, after the pathfinders moved to
+Rust: the hash maps of the Rust YAPF hashed node keys with a plain multiplication, which leaves the low bits (the
+ones hashbrown indexes with) almost constant as keys differ in their high bits (tiles); mixing them with a folded
+multiplication brought the pathfinders to the cost of the C++ ones. Both builds then take the same time
+(reference 2.96-3.00 s, OpenRTTD 2.94-3.01 s). The Rust tile loop is faster than the C++ one; the road vehicle
+speed update (C++ gathers the inputs, Rust computes) and the tile slope queries (a call instead of inline C++)
+remain slower.
+
 ## Building
 
 ```
