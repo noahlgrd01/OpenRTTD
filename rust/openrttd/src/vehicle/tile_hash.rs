@@ -100,11 +100,8 @@ impl TileHash {
         if index < self.nodes_len {
             return;
         }
-        let mut v = if self.nodes.is_null() {
-            Vec::new()
-        } else {
-            unsafe { Vec::from_raw_parts(self.nodes, self.nodes_len as usize, self.nodes_cap as usize) }
-        };
+        let mut v =
+            if self.nodes.is_null() { Vec::new() } else { unsafe { Vec::from_raw_parts(self.nodes, self.nodes_len as usize, self.nodes_cap as usize) } };
         v.resize(index as usize + 1, EMPTY_NODE);
         let mut v = std::mem::ManuallyDrop::new(v);
         self.nodes = v.as_mut_ptr();
@@ -171,7 +168,12 @@ impl TileHash {
     pub fn near(&self, x: i32, y: i32, max_dist: u32) -> Near<'_> {
         let rect = ((x - max_dist as i32).max(0), (y - max_dist as i32).max(0), (x + max_dist as i32).max(0), (y + max_dist as i32).max(0));
         let (hxmin, hxmax, hymin, hymax) = if 2 * max_dist < TILE_HASH_MASK * TILE_SIZE as u32 {
-            (hash_1d((rect.0 / TILE_SIZE) as u32), hash_1d((rect.2 / TILE_SIZE) as u32), hash_1d((rect.1 / TILE_SIZE) as u32), hash_1d((rect.3 / TILE_SIZE) as u32))
+            (
+                hash_1d((rect.0 / TILE_SIZE) as u32),
+                hash_1d((rect.2 / TILE_SIZE) as u32),
+                hash_1d((rect.1 / TILE_SIZE) as u32),
+                hash_1d((rect.3 / TILE_SIZE) as u32),
+            )
         } else {
             (0, TILE_HASH_MASK, 0, TILE_HASH_MASK)
         };
