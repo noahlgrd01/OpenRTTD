@@ -13,7 +13,10 @@
 #include "../../station_base.h"
 #include "../../core/random_func.hpp"
 
-#include "yapf.hpp"
+#include "../../landscape.h"
+#include "../pathfinder_func.h"
+#include "../follow_track.hpp"
+#include "yapf.h"
 #include "../water_regions.h"
 #include "../../rust/rttd_pathfinder.h"
 

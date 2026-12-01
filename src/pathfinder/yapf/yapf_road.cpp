@@ -8,7 +8,10 @@
 /** @file yapf_road.cpp The road pathfinding. */
 
 #include "../../stdafx.h"
-#include "yapf.hpp"
+#include "../../landscape.h"
+#include "../pathfinder_func.h"
+#include "../follow_track.hpp"
+#include "yapf.h"
 #include "../../roadstop_base.h"
 #include "../../bridge.h"
 #include "../../road.h"

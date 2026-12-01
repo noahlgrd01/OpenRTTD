@@ -8,7 +8,10 @@
 /** @file yapf_rail.cpp The rail pathfinding. */
 
 #include "../../stdafx.h"
-#include "yapf.hpp"
+#include "../../landscape.h"
+#include "../pathfinder_func.h"
+#include "../follow_track.hpp"
+#include "yapf.h"
 #include "yapf_cache.h"
 #include "../../bridge.h"
 #include "../../pbs.h"

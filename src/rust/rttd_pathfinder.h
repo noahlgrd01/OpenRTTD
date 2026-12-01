@@ -128,7 +128,14 @@ struct RttdPbsTileInfo {
 	bool okay; ///< Safe waiting position.
 };
 
+/** C++ side of the river builder (yapf_river::RiverHost). */
+struct RttdRiverHost {
+	bool (*flows_down)(uint32_t begin, uint32_t end); ///< RiverFlowsDown.
+	uint32_t (*random_cost)(); ///< Random part of the cost of a tile.
+};
+
 extern "C" {
+	bool rttd_river_find_path(const RttdRiverHost *h, uint32_t start_tile, uint32_t end_tile, int32_t max_search_nodes, void (*visit)(void *ctx, uint32_t tile), void *ctx);
 	uint8_t rttd_rail_choose_track(const RttdRailPfHost *h, const RttdRailPfQuery *q, uint32_t origin_tile, uint8_t origin_td, bool reserve_track, bool *path_found, RttdPbsTileInfo *target, uint32_t *dest);
 	bool rttd_rail_check_reverse(const RttdRailPfHost *h, const RttdRailPfQuery *q, uint32_t t1, uint8_t td1, uint32_t t2, uint8_t td2, int32_t reverse_penalty);
 	bool rttd_rail_find_nearest_depot(const RttdRailPfHost *h, const RttdRailPfQuery *q, uint32_t t1, uint8_t td1, uint32_t t2, uint8_t td2, int32_t max_penalty, int32_t reverse_penalty, uint32_t *depot, int32_t *cost, bool *reverse);
