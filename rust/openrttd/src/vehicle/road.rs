@@ -31,8 +31,7 @@ pub fn is_reversing_road_trackdir(td: u8) -> bool {
     td & 0x07 >= 6
 }
 
-/// Vehicle seen by the blocking search; layout identical to `RttdRoadVehCandidate`.
-#[repr(C)]
+/// Vehicle seen by the blocking search.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Candidate {
     pub x_pos: i32,
@@ -40,8 +39,8 @@ pub struct Candidate {
     pub z_pos: i32,
     /// `VehicleID`.
     pub index: u32,
-    /// `VehicleID` of the first vehicle of the chain.
-    pub first: u32,
+    /// Identity of the first vehicle of the chain (its address).
+    pub first: usize,
     pub direction: u8,
     /// `VehicleType::Road`.
     pub is_road: bool,
@@ -49,8 +48,7 @@ pub struct Candidate {
     pub in_depot: bool,
 }
 
-/// Searching vehicle of the blocking search; layout identical to `RttdRoadVehQuery`.
-#[repr(C)]
+/// Searching vehicle of the blocking search.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Query {
     /// Position the vehicle is about to move to.
@@ -58,8 +56,8 @@ pub struct Query {
     pub y: i32,
     /// Height of the searching vehicle.
     pub z_pos: i32,
-    /// `VehicleID` of the first vehicle of the searching chain.
-    pub first: u32,
+    /// Identity of the first vehicle of the searching chain.
+    pub first: usize,
     /// Direction the vehicle is about to move in.
     pub dir: u8,
 }
@@ -71,12 +69,12 @@ fn is_close_on_axis(dist: i32, diff: i32) -> bool {
     if dist < 0 { diff > dist && diff <= 0 } else { diff < dist && diff >= 0 }
 }
 
-/// `FindClosestBlockingRoadVeh` over all candidates: index in `candidates` of the closest road vehicle in the way,
+/// `FindClosestBlockingRoadVeh` over all candidates: the payload of the closest road vehicle in the way,
 /// by distance and then `VehicleID`.
-pub fn find_blocking(q: &Query, candidates: &[Candidate]) -> Option<usize> {
-    let mut best: Option<usize> = None;
+pub fn find_blocking_in<T: Copy>(q: &Query, candidates: impl IntoIterator<Item = (Candidate, T)>) -> Option<T> {
+    let mut best: Option<(u32, T)> = None;
     let mut best_diff = u32::MAX;
-    for (i, v) in candidates.iter().enumerate() {
+    for (v, payload) in candidates {
         let x_diff = v.x_pos.wrapping_sub(q.x);
         let y_diff = v.y_pos.wrapping_sub(q.y);
 
@@ -89,16 +87,21 @@ pub fn find_blocking(q: &Query, candidates: &[Candidate]) -> Option<usize> {
             continue;
         }
         let diff = x_diff.wrapping_abs().wrapping_add(y_diff.wrapping_abs()) as u32;
-        if diff > best_diff || (diff == best_diff && best.is_some_and(|b| v.index > candidates[b].index)) {
+        if diff > best_diff || (diff == best_diff && best.is_some_and(|(b, _)| v.index > b)) {
             continue;
         }
         let d = (v.direction & 7) as usize;
         if is_close_on_axis(DIST_X[d] as i32, x_diff) && is_close_on_axis(DIST_Y[d] as i32, y_diff) {
-            best = Some(i);
+            best = Some((v.index, payload));
             best_diff = diff;
         }
     }
-    best
+    best.map(|(_, p)| p)
+}
+
+/// [`find_blocking_in`] over a slice: the index of the blocking candidate.
+pub fn find_blocking(q: &Query, candidates: &[Candidate]) -> Option<usize> {
+    find_blocking_in(q, candidates.iter().copied().zip(0..))
 }
 
 /// `RoadVehGetNewDirection`: direction towards the position (x, y) one step away, or the current direction.
@@ -272,16 +275,6 @@ pub mod ffi {
 
     use super::*;
 
-    /// Returns the index in `candidates` of the blocking vehicle, or -1.
-    ///
-    /// # Safety
-    /// `q` must be valid and `candidates` must point to `count` candidates.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn rttd_roadveh_find_blocking(q: *const Query, candidates: *const Candidate, count: usize) -> isize {
-        let c = if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(candidates, count) } };
-        unsafe { find_blocking(&*q, c) }.map_or(-1, |i| i as isize)
-    }
-
     #[unsafe(no_mangle)]
     pub extern "C" fn rttd_roadveh_new_direction(x_pos: i32, y_pos: i32, direction: u8, x: i32, y: i32) -> u8 {
         new_direction(x_pos, y_pos, direction, x, y)
@@ -349,7 +342,7 @@ mod tests {
     #[test]
     fn blocking() {
         let q = Query { x: 100, y: 100, z_pos: 0, first: 1, dir: 1 };
-        let mk = |x, index| Candidate { x_pos: x, y_pos: 100, z_pos: 0, index, first: index, direction: 1, is_road: true, in_depot: false };
+        let mk = |x, index| Candidate { x_pos: x, y_pos: 100, z_pos: 0, index, first: index as usize, direction: 1, is_road: true, in_depot: false };
         // dist_x for NE is -8: vehicles at x in (92, 100] block.
         let c = [mk(95, 7), mk(97, 9), mk(97, 8), mk(91, 2), Candidate { first: 1, ..mk(99, 1) }];
         assert_eq!(find_blocking(&q, &c), Some(2));

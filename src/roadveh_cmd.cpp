@@ -564,46 +564,8 @@ static void StartRoadVehSound(const RoadVehicle *v)
 	}
 }
 
-/** Add a vehicle to the candidates of the blocking search. */
-static void AddRoadVehCandidate(std::vector<RttdRoadVehCandidate> &candidates, std::vector<Vehicle *> &vehicles, Vehicle *v)
-{
-	candidates.push_back({v->x_pos, v->y_pos, v->z_pos, v->index.base(), v->First()->index.base(), to_underlying(v->direction), v->type == VehicleType::Road, v->IsInDepot()});
-	vehicles.push_back(v);
-}
-
-static RoadVehicle *RoadVehFindCloseTo(RoadVehicle *v, int x, int y, Direction dir, bool update_blocked_ctr = true)
-{
-	static std::vector<RttdRoadVehCandidate> candidates;
-	static std::vector<Vehicle *> vehicles;
-	RoadVehicle *front = v->First();
-
-	if (front->reverse_ctr != 0) return nullptr;
-
-	candidates.clear();
-	vehicles.clear();
-	if (front->state == RVSB_WORMHOLE) {
-		for (Vehicle *u : VehiclesOnTile(v->tile)) AddRoadVehCandidate(candidates, vehicles, u);
-		for (Vehicle *u : VehiclesOnTile(GetOtherTunnelBridgeEnd(v->tile))) AddRoadVehCandidate(candidates, vehicles, u);
-	} else {
-		for (Vehicle *u : VehiclesNearTileXY(x, y, 8)) AddRoadVehCandidate(candidates, vehicles, u);
-	}
-
-	RttdRoadVehQuery query{x, y, v->z_pos, front->index.base(), to_underlying(dir)};
-	intptr_t best = rttd_roadveh_find_blocking(&query, candidates.data(), candidates.size());
-
-	/* This code protects a roadvehicle from being blocked for ever
-	 * If more than 1480 / 74 days a road vehicle is blocked, it will
-	 * drive just through it. The ultimate backup-code of TTD.
-	 * It can be disabled. */
-	if (best < 0) {
-		front->blocked_ctr = 0;
-		return nullptr;
-	}
-
-	if (update_blocked_ctr && ++front->blocked_ctr > 1480) return nullptr;
-
-	return RoadVehicle::From(vehicles[best]);
-}
+/* The blocking search is in Rust (vehicle/road_controller.rs), defined after its callbacks. */
+static RoadVehicle *RoadVehFindCloseTo(RoadVehicle *v, int x, int y, Direction dir, bool update_blocked_ctr = true);
 
 /**
  * A road vehicle arrives at a station. If it is the first time, create a news item.
@@ -1035,12 +997,7 @@ static bool CanBuildTramTrackOnTile(CompanyID c, TileIndex t, RoadType rt, RoadB
 
 static RoadVehicle *RV(void *v) { return static_cast<RoadVehicle *>(v); }
 
-static void *RvFindCloseTo(void *v, int32_t x, int32_t y, uint8_t dir)
-{
-	return RoadVehFindCloseTo(RV(v), x, y, static_cast<Direction>(dir));
-}
-
-static uint16_t RvFirstCurSpeed(void *u) { return RV(u)->First()->cur_speed; }
+static uint32_t RvOtherTunnelBridgeEnd(uint32_t tile) { return GetOtherTunnelBridgeEnd(TileIndex{tile}).base(); }
 
 static void RvBlockedInFront(void *vp, void *up)
 {
@@ -1078,7 +1035,6 @@ static void RvUpdateViewport(void *v, bool full)
 }
 
 static bool RvIsHidden(void *v) { return RV(v)->vehstatus.Test(VehState::Hidden); }
-static void RvZPosAffectSpeed(void *v, int32_t old_z) { RoadZPosAffectSpeed(RV(v), old_z); }
 static uint8_t RvFindPath(void *v, uint32_t tile, uint8_t enterdir) { return to_underlying(RoadFindPathToDest(RV(v), TileIndex{tile}, static_cast<DiagDirection>(enterdir))); }
 
 static uint8_t RvFollowPrevious(void *v, void *prev, uint32_t tile, uint8_t enterdir, bool already_reversed)
@@ -1234,8 +1190,6 @@ static void RvLeaveStationDriveThrough(void *vp)
 
 static int32_t RvUpdateSpeed(void *v) { return RV(v)->UpdateSpeed(); }
 static void *RvNext(void *v) { return RV(v)->Next(); }
-static RttdVehicleMotion *RvMotion(void *v) { return RV(v); }
-static RttdRoadVehicleMotion *RvRoadMotion(void *v) { return RV(v); }
 
 static RttdRoadParams RvParams(void *vp)
 {
@@ -1269,12 +1223,18 @@ static void RvStepTo(void *vp, bool new_tile)
 
 static const RttdRoadHost _road_host = {
 	{reinterpret_cast<const void * const *>(_road_drive_data[RoadTramType::Road]), reinterpret_cast<const void * const *>(_road_drive_data[RoadTramType::Tram])},
-	RvFindCloseTo, RvFirstCurSpeed, RvBlockedInFront, RvEnterTile, RvUpdatePosition, RvUpdateInclination, RvUpdateViewport,
-	RvIsHidden, RvZPosAffectSpeed, RvFindPath, RvFollowPrevious, RvHasCompatibleRoad, RvTramReverse, RvOneWayRoad, RvPushPath,
+	RvOtherTunnelBridgeEnd, RvBlockedInFront, RvEnterTile, RvUpdatePosition, RvUpdateInclination, RvUpdateViewport,
+	RvIsHidden, RvFindPath, RvFollowPrevious, RvHasCompatibleRoad, RvTramReverse, RvOneWayRoad, RvPushPath,
 	RvRoadStopTransition, RvChangedTile, RvTramSingleBit, RvDepotReleaseNext, RvAtStop, RvLeaveStationDriveThrough, RvDisconnected,
-	RvUpdateSpeed, RvNext, RvMotion, RvRoadMotion, RvParams, RvCheckTrainCrash, RvFinishMove, RvStepTo,
-	BaseOffset<RoadVehicle, RttdVehicleMotion>(), BaseOffset<RoadVehicle, RttdRoadVehicleMotion>(),
+	RvUpdateSpeed, RvNext, RvParams, RvCheckTrainCrash, RvFinishMove, RvStepTo,
+	BaseOffset<RoadVehicle, RttdVehicleMotion>(), BaseOffset<RoadVehicle, RttdRoadVehicleMotion>(), Vehicle::RttdFirstOffset(),
 };
+
+static RoadVehicle *RoadVehFindCloseTo(RoadVehicle *v, int x, int y, Direction dir, bool update_blocked_ctr)
+{
+	assert(v->IsFrontEngine());
+	return static_cast<RoadVehicle *>(rttd_roadveh_find_close_to(&_road_host, v, x, y, to_underlying(dir), update_blocked_ctr));
+}
 
 bool IndividualRoadVehicleController(RoadVehicle *v, const RoadVehicle *prev)
 {

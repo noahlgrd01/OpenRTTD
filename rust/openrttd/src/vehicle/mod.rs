@@ -17,4 +17,5 @@ pub mod physics;
 pub mod road;
 pub mod road_controller;
 pub mod ship_controller;
+pub mod tile_hash;
 pub mod train_controller;

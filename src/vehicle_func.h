@@ -20,6 +20,7 @@
 #include "newgrf_config.h"
 #include "track_type.h"
 #include "livery.h"
+#include "rust/rttd_vehicle_hash.h"
 
 /**
  * Special values for Vehicle::spritenum and (Aircraft|Rail|Road|Ship)VehicleInfo::image_index
@@ -66,9 +67,9 @@ public:
 		explicit Iterator(TileIndex tile);
 
 		bool operator==(const Iterator &rhs) const { return this->current == rhs.current; }
-		bool operator==(const std::default_sentinel_t &) const { return this->current == nullptr; }
+		bool operator==(const std::default_sentinel_t &) const { return this->current == RTTD_HASH_NONE; }
 
-		Vehicle *operator*() const { return this->current; }
+		Vehicle *operator*() const { return static_cast<Vehicle *>(rttd_vehicle_tile_hash.nodes[this->current].veh); }
 
 		Iterator &operator++()
 		{
@@ -85,7 +86,7 @@ public:
 		}
 	private:
 		TileIndex tile;
-		Vehicle *current;
+		uint32_t current; ///< Index of the current vehicle in the hash, or #RTTD_HASH_NONE.
 
 		void Increment();
 		void SkipFalseMatches();
@@ -135,9 +136,9 @@ public:
 		explicit Iterator(int32_t x, int32_t y, uint max_dist);
 
 		bool operator==(const Iterator &rhs) const { return this->current_veh == rhs.current_veh; }
-		bool operator==(const std::default_sentinel_t &) const { return this->current_veh == nullptr; }
+		bool operator==(const std::default_sentinel_t &) const { return this->current_veh == RTTD_HASH_NONE; }
 
-		Vehicle *operator*() const { return this->current_veh; }
+		Vehicle *operator*() const { return static_cast<Vehicle *>(rttd_vehicle_tile_hash.nodes[this->current_veh].veh); }
 
 		Iterator &operator++()
 		{
@@ -156,7 +157,7 @@ public:
 		Rect pos_rect;
 		uint hxmin, hxmax, hymin, hymax;
 		uint hx, hy;
-		Vehicle *current_veh;
+		uint32_t current_veh; ///< Index of the current vehicle in the hash, or #RTTD_HASH_NONE.
 
 		void Increment();
 		void SkipEmptyBuckets();

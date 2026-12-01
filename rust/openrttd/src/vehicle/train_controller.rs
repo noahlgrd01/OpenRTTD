@@ -52,8 +52,6 @@ pub struct TrainHost {
     pub is_moving_front: unsafe extern "C" fn(v: Veh) -> bool,
     pub moving_direction: unsafe extern "C" fn(v: Veh) -> u8,
     pub set_moving_direction: unsafe extern "C" fn(v: Veh, dir: u8),
-    pub motion: unsafe extern "C" fn(v: Veh) -> *mut VehicleMotion,
-    pub train_motion: unsafe extern "C" fn(v: Veh) -> *mut TrainMotion,
     /// `TrainCheckIfLineEnds(v, reverse)`.
     pub line_ends: unsafe extern "C" fn(v: Veh, reverse: bool) -> bool,
     /// `VehicleEnterTile`, as `VehicleEnterTileStates` bits.
@@ -78,13 +76,8 @@ pub struct TrainHost {
     /// `GetOtherTunnelBridgeEnd`.
     pub other_end: unsafe extern "C" fn(tile: u32) -> u32,
     pub update_position: unsafe extern "C" fn(v: Veh),
-    pub update_delta_xy: unsafe extern "C" fn(v: Veh),
-    /// `UpdateInclination(new_tile, false)`: returns the old z.
-    pub update_inclination: unsafe extern "C" fn(v: Veh, new_tile: bool) -> i32,
     /// `Vehicle::UpdateViewport(true)` when not hidden.
     pub update_viewport: unsafe extern "C" fn(v: Veh),
-    /// `AffectSpeedByZChange(first, dz)`.
-    pub affect_speed_by_z: unsafe extern "C" fn(first: Veh, dz: i32),
     /// Signals and level crossings after a part changed tile.
     pub signals_after_move: unsafe extern "C" fn(v: Veh, first: Veh, new_tile: u32, old_tile: u32, enterdir: u8),
     /// The periodic look ahead of the moving front.

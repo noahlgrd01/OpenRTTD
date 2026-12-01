@@ -396,21 +396,9 @@ Vehicle::Vehicle(VehicleID index, VehicleType type) : RustOpaquePoolItem<Vehicle
 	this->last_loading_station = StationID::Invalid();
 }
 
-/** @{
- * Size of the hash, 6 = 64 x 64, 7 = 128 x 128.
- * Larger sizes will (in theory) reduce hash lookup times at the expense of memory usage.
- */
-constexpr uint TILE_HASH_BITS = 7;
-constexpr uint TILE_HASH_SIZE = 1 << TILE_HASH_BITS;
-constexpr uint TILE_HASH_MASK = TILE_HASH_SIZE - 1;
-constexpr uint TOTAL_TILE_HASH_SIZE = 1 << (TILE_HASH_BITS * 2);
-/** @} */
-
-/**
- * Resolution of the hash, 0 = 1*1 tile, 1 = 2*2 tiles, 2 = 4*4 tiles, etc.
- * Profiling results show that 0 is fastest.
- */
-constexpr uint TILE_HASH_RES = 0;
+/* The tile location hash of vehicles is owned by Rust (rust/openrttd/src/vehicle/tile_hash.rs). */
+static_assert(sizeof(RttdVehicleHashNode) == 32);
+static_assert(offsetof(RttdVehicleTileHash, nodes) == sizeof(uint32_t) << (RTTD_TILE_HASH_BITS * 2));
 
 /**
  * Compute hash for 1D tile coordinate.
@@ -419,17 +407,7 @@ constexpr uint TILE_HASH_RES = 0;
  */
 static inline uint GetTileHash1D(uint p)
 {
-	return GB(p, TILE_HASH_RES, TILE_HASH_BITS);
-}
-
-/**
- * Increment 1D hash to next bucket.
- * @param h The value to increment the hash for.
- * @return The incremented value.
- */
-static inline uint IncTileHash1D(uint h)
-{
-	return (h + 1) & TILE_HASH_MASK;
+	return p & RTTD_TILE_HASH_MASK;
 }
 
 /**
@@ -440,21 +418,20 @@ static inline uint IncTileHash1D(uint h)
  */
 static inline uint ComposeTileHash(uint hx, uint hy)
 {
-	return hx | hy << TILE_HASH_BITS;
+	return hx | hy << RTTD_TILE_HASH_BITS;
 }
 
-/**
- * Compute hash for tile coordinate.
- * @param x The X-coordinate.
- * @param y The Y-coordinate.
- * @return The hash of the tile coordinates.
- */
-static inline uint GetTileHash(uint x, uint y)
+/** The next vehicle in the bucket of vehicle \a id. */
+static inline uint32_t NextInTileHash(uint32_t id)
 {
-	return ComposeTileHash(GetTileHash1D(x), GetTileHash1D(y));
+	return rttd_vehicle_tile_hash.nodes[id].next;
 }
 
-static std::array<Vehicle *, TOTAL_TILE_HASH_SIZE> _vehicle_tile_hash{};
+/** The motion fields of vehicle \a id. */
+static inline const RttdVehicleMotion &HashedMotion(uint32_t id)
+{
+	return *rttd_vehicle_tile_hash.nodes[id].motion;
+}
 
 /**
  * Iterator constructor.
@@ -471,7 +448,7 @@ VehiclesNearTileXY::Iterator::Iterator(int32_t x, int32_t y, uint max_dist)
 	this->pos_rect.top = std::max<int>(0, y - max_dist);
 	this->pos_rect.bottom = std::max<int>(0, y + max_dist);
 
-	if (2 * max_dist < TILE_HASH_MASK * TILE_SIZE) {
+	if (2 * max_dist < RTTD_TILE_HASH_MASK * TILE_SIZE) {
 		/* Hash area to scan */
 		this->hxmin = this->hx = GetTileHash1D(this->pos_rect.left / TILE_SIZE);
 		this->hxmax = GetTileHash1D(this->pos_rect.right / TILE_SIZE);
@@ -480,12 +457,12 @@ VehiclesNearTileXY::Iterator::Iterator(int32_t x, int32_t y, uint max_dist)
 	} else {
 		/* Scan all */
 		this->hxmin = this->hx = 0;
-		this->hxmax = TILE_HASH_MASK;
+		this->hxmax = RTTD_TILE_HASH_MASK;
 		this->hymin = this->hy = 0;
-		this->hymax = TILE_HASH_MASK;
+		this->hymax = RTTD_TILE_HASH_MASK;
 	}
 
-	this->current_veh = _vehicle_tile_hash[ComposeTileHash(this->hx, this->hy)];
+	this->current_veh = rttd_vehicle_tile_hash.heads[ComposeTileHash(this->hx, this->hy)];
 	this->SkipEmptyBuckets();
 	this->SkipFalseMatches();
 }
@@ -495,8 +472,8 @@ VehiclesNearTileXY::Iterator::Iterator(int32_t x, int32_t y, uint max_dist)
  */
 void VehiclesNearTileXY::Iterator::Increment()
 {
-	assert(this->current_veh != nullptr);
-	this->current_veh = this->current_veh->hash_tile_next;
+	assert(this->current_veh != RTTD_HASH_NONE);
+	this->current_veh = NextInTileHash(this->current_veh);
 	this->SkipEmptyBuckets();
 }
 
@@ -505,16 +482,16 @@ void VehiclesNearTileXY::Iterator::Increment()
  */
 void VehiclesNearTileXY::Iterator::SkipEmptyBuckets()
 {
-	while (this->current_veh == nullptr) {
+	while (this->current_veh == RTTD_HASH_NONE) {
 		if (this->hx != this->hxmax) {
-			this->hx = IncTileHash1D(this->hx);
+			this->hx = (this->hx + 1) & RTTD_TILE_HASH_MASK;
 		} else if (this->hy != this->hymax) {
 			this->hx = this->hxmin;
-			this->hy = IncTileHash1D(this->hy);
+			this->hy = (this->hy + 1) & RTTD_TILE_HASH_MASK;
 		} else {
 			return;
 		}
-		this->current_veh = _vehicle_tile_hash[ComposeTileHash(this->hx, this->hy)];
+		this->current_veh = rttd_vehicle_tile_hash.heads[ComposeTileHash(this->hx, this->hy)];
 	}
 }
 
@@ -523,7 +500,11 @@ void VehiclesNearTileXY::Iterator::SkipEmptyBuckets()
  */
 void VehiclesNearTileXY::Iterator::SkipFalseMatches()
 {
-	while (this->current_veh != nullptr && !this->pos_rect.Contains({this->current_veh->x_pos, this->current_veh->y_pos})) this->Increment();
+	while (this->current_veh != RTTD_HASH_NONE) {
+		const RttdVehicleMotion &m = HashedMotion(this->current_veh);
+		if (this->pos_rect.Contains({m.x_pos, m.y_pos})) break;
+		this->Increment();
+	}
 }
 
 /**
@@ -533,7 +514,7 @@ void VehiclesNearTileXY::Iterator::SkipFalseMatches()
  */
 VehiclesOnTile::Iterator::Iterator(TileIndex tile) : tile(tile)
 {
-	this->current = _vehicle_tile_hash[GetTileHash(TileX(tile), TileY(tile))];
+	this->current = rttd_vehicle_tile_hash.heads[ComposeTileHash(GetTileHash1D(TileX(tile)), GetTileHash1D(TileY(tile)))];
 	this->SkipFalseMatches();
 }
 
@@ -543,7 +524,7 @@ VehiclesOnTile::Iterator::Iterator(TileIndex tile) : tile(tile)
  */
 void VehiclesOnTile::Iterator::Increment()
 {
-	this->current = this->current->hash_tile_next;
+	this->current = NextInTileHash(this->current);
 }
 
 /**
@@ -551,7 +532,7 @@ void VehiclesOnTile::Iterator::Increment()
  */
 void VehiclesOnTile::Iterator::SkipFalseMatches()
 {
-	while (this->current != nullptr && this->current->tile != this->tile) this->Increment();
+	while (this->current != RTTD_HASH_NONE && HashedMotion(this->current).tile != this->tile) this->Increment();
 }
 
 /**
@@ -624,35 +605,25 @@ CommandCost EnsureNoTrainOnTrackBits(TileIndex tile, TrackBits track_bits)
 	return CommandCost();
 }
 
+/**
+ * Offset of #first in a Vehicle, for the Rust code walking the tile hash.
+ * @return The offset in bytes.
+ */
+intptr_t Vehicle::RttdFirstOffset()
+{
+#if defined(__GNUC__)
+#	pragma GCC diagnostic push
+#	pragma GCC diagnostic ignored "-Winvalid-offsetof"
+#endif
+	return offsetof(Vehicle, first);
+#if defined(__GNUC__)
+#	pragma GCC diagnostic pop
+#endif
+}
+
 static void UpdateVehicleTileHash(Vehicle *v, bool remove)
 {
-	Vehicle **old_hash = v->hash_tile_current;
-	Vehicle **new_hash;
-
-	if (remove) {
-		new_hash = nullptr;
-	} else {
-		new_hash = &_vehicle_tile_hash[GetTileHash(TileX(v->tile), TileY(v->tile))];
-	}
-
-	if (old_hash == new_hash) return;
-
-	/* Remove from the old position in the hash table */
-	if (old_hash != nullptr) {
-		if (v->hash_tile_next != nullptr) v->hash_tile_next->hash_tile_prev = v->hash_tile_prev;
-		*v->hash_tile_prev = v->hash_tile_next;
-	}
-
-	/* Insert vehicle at beginning of the new position in the hash table */
-	if (new_hash != nullptr) {
-		v->hash_tile_next = *new_hash;
-		if (v->hash_tile_next != nullptr) v->hash_tile_next->hash_tile_prev = &v->hash_tile_next;
-		v->hash_tile_prev = new_hash;
-		*new_hash = v;
-	}
-
-	/* Remember current hash position */
-	v->hash_tile_current = new_hash;
+	rttd_vehicle_tile_hash_update(v->index.base(), v, static_cast<RttdVehicleMotion *>(v), to_underlying(v->type), remove ? 0 : TileX(v->tile), remove ? 0 : TileY(v->tile), remove);
 }
 
 static std::array<Vehicle *, 1 << (GEN_HASHX_BITS + GEN_HASHY_BITS)> _vehicle_viewport_hash{};
@@ -683,9 +654,8 @@ static void UpdateVehicleViewportHash(Vehicle *v, int x, int y, int old_x, int o
 
 void ResetVehicleHash()
 {
-	for (Vehicle *v : Vehicle::Iterate()) { v->hash_tile_current = nullptr; }
 	_vehicle_viewport_hash.fill(nullptr);
-	_vehicle_tile_hash.fill(nullptr);
+	rttd_vehicle_tile_hash_reset();
 }
 
 void ResetVehicleColourMap()

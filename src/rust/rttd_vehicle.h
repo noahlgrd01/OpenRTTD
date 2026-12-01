@@ -54,27 +54,6 @@ struct RttdFlyingVehicle {
 	uint16_t cached_max_speed; ///< Maximum speed.
 };
 
-/** Vehicle seen by the road vehicle blocking search (vehicle::road::Candidate). */
-struct RttdRoadVehCandidate {
-	int32_t x_pos; ///< X position.
-	int32_t y_pos; ///< Y position.
-	int32_t z_pos; ///< Z position.
-	uint32_t index; ///< VehicleID.
-	uint32_t first; ///< VehicleID of the first vehicle of the chain.
-	uint8_t direction; ///< Direction.
-	bool is_road; ///< A road vehicle.
-	bool in_depot; ///< Vehicle::IsInDepot().
-};
-
-/** Searching vehicle of the road vehicle blocking search (vehicle::road::Query). */
-struct RttdRoadVehQuery {
-	int32_t x; ///< X position to move to.
-	int32_t y; ///< Y position to move to.
-	int32_t z_pos; ///< Z position of the searching vehicle.
-	uint32_t first; ///< VehicleID of the first vehicle of the searching chain.
-	uint8_t direction; ///< Direction to move in.
-};
-
 /** One part of a road vehicle for its current maximum speed (vehicle::road::SpeedPart). */
 struct RttdRoadVehSpeedPart {
 	uint8_t direction; ///< Direction.
@@ -175,15 +154,13 @@ struct RttdRoadParams {
 /** The C++ side of the Rust road vehicle controller; layout identical to `RoadHost` in vehicle/road_controller.rs. */
 struct RttdRoadHost {
 	const void * const *drive_data[2];
-	void *(*find_close_to)(void *v, int32_t x, int32_t y, uint8_t dir);
-	uint16_t (*first_cur_speed)(void *u);
+	uint32_t (*other_tunnel_bridge_end)(uint32_t tile);
 	void (*blocked_in_front)(void *v, void *u);
 	uint8_t (*enter_tile)(void *v, uint32_t tile, int32_t x, int32_t y);
 	void (*update_position)(void *v);
 	int32_t (*update_inclination)(void *v, bool new_tile, bool update_delta);
 	void (*update_viewport)(void *v, bool full);
 	bool (*is_hidden)(void *v);
-	void (*z_pos_affect_speed)(void *v, int32_t old_z);
 	uint8_t (*find_path)(void *v, uint32_t tile, uint8_t enterdir);
 	uint8_t (*follow_previous)(void *v, void *prev, uint32_t tile, uint8_t enterdir, bool already_reversed);
 	bool (*has_compatible_road)(void *v, uint32_t tile);
@@ -199,14 +176,13 @@ struct RttdRoadHost {
 	void (*disconnected)(void *v);
 	int32_t (*update_speed)(void *v);
 	void *(*next)(void *v);
-	struct RttdVehicleMotion *(*motion)(void *v);
-	struct RttdRoadVehicleMotion *(*road_motion)(void *v);
 	RttdRoadParams (*params)(void *v);
 	bool (*check_train_crash)(void *v);
 	void (*finish_move)(void *v);
 	void (*step_to)(void *v, bool new_tile);
 	intptr_t motion_offset; ///< Offset of the RttdVehicleMotion base in a RoadVehicle.
 	intptr_t road_motion_offset; ///< Offset of the RttdRoadVehicleMotion base in a RoadVehicle.
+	intptr_t first_offset; ///< Offset of Vehicle::first in a Vehicle.
 };
 
 static constexpr uint8_t RTTD_TRAM_REVERSE_BIG = 0;
@@ -224,8 +200,6 @@ struct RttdTrainHost {
 	bool (*is_moving_front)(void *v);
 	uint8_t (*moving_direction)(void *v);
 	void (*set_moving_direction)(void *v, uint8_t dir);
-	struct RttdVehicleMotion *(*motion)(void *v);
-	struct RttdTrainMotion *(*train_motion)(void *v);
 	bool (*line_ends)(void *v, bool reverse);
 	uint8_t (*enter_tile)(void *v, uint32_t tile, int32_t x, int32_t y);
 	void (*enter_station)(void *first, uint32_t tile);
@@ -238,10 +212,7 @@ struct RttdTrainHost {
 	void (*tunnel_exit)(void *first, uint32_t tile);
 	uint32_t (*other_end)(uint32_t tile);
 	void (*update_position)(void *v);
-	void (*update_delta_xy)(void *v);
-	int32_t (*update_inclination)(void *v, bool new_tile);
 	void (*update_viewport)(void *v);
-	void (*affect_speed_by_z)(void *first, int32_t dz);
 	void (*signals_after_move)(void *v, void *first, uint32_t new_tile, uint32_t old_tile, uint8_t enterdir);
 	void (*periodic_lookahead)(void *v, void *first);
 	void (*curve_speed)(void *first);
@@ -295,6 +266,7 @@ enum class RttdAirportMoveResult : uint8_t { AtHeading, Moved, Blocked, Stuck };
 extern "C" {
 	void rttd_ship_move(const RttdShipHost *h, void *v);
 	bool rttd_train_controller(const RttdTrainHost *h, void *v, void *nomove, bool reverse);
+	void *rttd_roadveh_find_close_to(const RttdRoadHost *h, void *v, int32_t x, int32_t y, uint8_t dir, bool update_blocked_ctr);
 	void rttd_roadveh_advance(const RttdRoadHost *h, void *v);
 	bool rttd_roadveh_individual_controller(const RttdRoadHost *h, void *v, void *prev, struct RttdVehicleMotion *m, struct RttdRoadVehicleMotion *r, RttdRoadParams p);
 
@@ -320,7 +292,6 @@ extern "C" {
 	int32_t rttd_aircraft_landing_z(int32_t z, int32_t airport_z, uint32_t dist);
 	int32_t rttd_aircraft_brake_z(int32_t z, int32_t airport_z);
 	int32_t rttd_aircraft_step_towards(int32_t pos, int32_t target);
-	intptr_t rttd_roadveh_find_blocking(const RttdRoadVehQuery *q, const RttdRoadVehCandidate *candidates, size_t count);
 	uint8_t rttd_roadveh_new_direction(int32_t x_pos, int32_t y_pos, uint8_t direction, int32_t x, int32_t y);
 	uint8_t rttd_roadveh_sliding_direction(int32_t x_pos, int32_t y_pos, uint8_t direction, int32_t x, int32_t y);
 	void rttd_roadveh_delta_xy(uint8_t direction, uint8_t cached_veh_length, struct SpriteBounds *out);

@@ -13,7 +13,8 @@
 //! updates are C++ callbacks.
 
 use super::motion::{RoadVehicleMotion, VehicleMotion};
-use super::road::sliding_direction;
+use super::road::{Candidate, Query, find_blocking_in, sliding_direction};
+use super::tile_hash::{self, Node};
 use crate::map::MapState;
 use crate::map::tile::TileType;
 use std::ffi::c_void;
@@ -87,10 +88,8 @@ pub struct RoadDriveEntry {
 pub struct RoadHost {
     /// `_road_drive_data`: for road and tram, the frames of each trackdir (with the drive side bit).
     pub drive_data: [*const *const RoadDriveEntry; 2],
-    /// `RoadVehFindCloseTo(v, x, y, dir)`: the blocking vehicle or null.
-    pub find_close_to: unsafe extern "C" fn(v: Veh, x: i32, y: i32, dir: u8) -> Veh,
-    /// `u->First()->cur_speed`.
-    pub first_cur_speed: unsafe extern "C" fn(u: Veh) -> u16,
+    /// `GetOtherTunnelBridgeEnd`.
+    pub other_tunnel_bridge_end: unsafe extern "C" fn(tile: u32) -> u32,
     /// A vehicle not in a road stop has `u` in front: overtake, follow, or load when stuck in a drive-through stop.
     pub blocked_in_front: unsafe extern "C" fn(v: Veh, u: Veh),
     /// `VehicleEnterTile`, as `VehicleEnterTileStates` bits.
@@ -103,8 +102,6 @@ pub struct RoadHost {
     pub update_viewport: unsafe extern "C" fn(v: Veh, full: bool),
     /// `VehState::Hidden`.
     pub is_hidden: unsafe extern "C" fn(v: Veh) -> bool,
-    /// `RoadZPosAffectSpeed`.
-    pub z_pos_affect_speed: unsafe extern "C" fn(v: Veh, old_z: i32),
     /// `RoadFindPathToDest`.
     pub find_path: unsafe extern "C" fn(v: Veh, tile: u32, enterdir: u8) -> u8,
     /// `FollowPreviousRoadVehicle`.
@@ -135,10 +132,6 @@ pub struct RoadHost {
     pub update_speed: unsafe extern "C" fn(v: Veh) -> i32,
     /// `Next()`, or null.
     pub next: unsafe extern "C" fn(v: Veh) -> Veh,
-    /// The motion fields of a part.
-    pub motion: unsafe extern "C" fn(v: Veh) -> *mut VehicleMotion,
-    /// The road motion fields of a part.
-    pub road_motion: unsafe extern "C" fn(v: Veh) -> *mut RoadVehicleMotion,
     /// The controller parameters of a part.
     pub params: unsafe extern "C" fn(v: Veh) -> RoadParams,
     /// `RoadVehCheckTrainCrash`.
@@ -150,6 +143,8 @@ pub struct RoadHost {
     /// Offsets of the motion fields in a `RoadVehicle` (the C++ base class subobjects).
     pub motion_offset: isize,
     pub road_motion_offset: isize,
+    /// Offset of `Vehicle::first` in a `Vehicle`.
+    pub first_offset: isize,
 }
 
 impl RoadHost {
@@ -159,6 +154,73 @@ impl RoadHost {
 
     fn road_motion_of(&self, v: Veh) -> *mut RoadVehicleMotion {
         unsafe { (v as *mut u8).offset(self.road_motion_offset) as *mut RoadVehicleMotion }
+    }
+
+    /// `Vehicle::First()` of any vehicle.
+    fn first_of(&self, v: Veh) -> Veh {
+        unsafe { *((v as *const u8).offset(self.first_offset) as *const Veh) }
+    }
+}
+
+const VEH_ROAD: u8 = 1;
+
+/// Blocking vehicles are searched within this distance (`VehiclesNearTileXY(x, y, 8)`).
+const CLOSE_DISTANCE: u32 = 8;
+
+/// `RoadVehFindCloseTo`: the road vehicle blocking the front vehicle `v` moving to `(x, y)` in `dir`, or null.
+/// After being blocked for 1480 checks (with `update_blocked_ctr`), a vehicle drives through.
+///
+/// # Safety
+/// `v` must be a valid front `RoadVehicle *`; the tile hash must be up to date.
+pub unsafe fn find_close_to(h: &RoadHost, v: Veh, x: i32, y: i32, dir: u8, update_blocked_ctr: bool) -> Veh {
+    let m = h.motion_of(v);
+    let r = h.road_motion_of(v);
+    unsafe {
+        if (*r).reverse_ctr != 0 {
+            return std::ptr::null_mut();
+        }
+
+        let candidate = |(index, n): (u32, &Node)| {
+            let um = &*n.motion;
+            let is_road = n.vtype == VEH_ROAD;
+            let c = Candidate {
+                x_pos: um.x_pos,
+                y_pos: um.y_pos,
+                z_pos: um.z_pos,
+                index,
+                first: h.first_of(n.veh) as usize,
+                direction: um.direction,
+                is_road,
+                in_depot: is_road && (*h.road_motion_of(n.veh)).state == RVSB_IN_DEPOT,
+            };
+            (c, n.veh)
+        };
+        let q = Query { x, y, z_pos: (*m).z_pos, first: v as usize, dir };
+        let hash = tile_hash::hash();
+        let best = if (*r).state == RVSB_WORMHOLE {
+            let tile = (*m).tile;
+            let other = (h.other_tunnel_bridge_end)(tile);
+            let on = |t: u32| hash.on_tile(t, map().tile_x(t), map().tile_y(t));
+            find_blocking_in(&q, on(tile).chain(on(other)).map(candidate))
+        } else {
+            find_blocking_in(&q, hash.near(x, y, CLOSE_DISTANCE).map(candidate))
+        };
+
+        match best {
+            None => {
+                (*r).blocked_ctr = 0;
+                std::ptr::null_mut()
+            }
+            Some(u) => {
+                if update_blocked_ctr {
+                    (*r).blocked_ctr = (*r).blocked_ctr.wrapping_add(1);
+                    if (*r).blocked_ctr > 1480 {
+                        return std::ptr::null_mut();
+                    }
+                }
+                u
+            }
+        }
     }
 }
 
@@ -285,11 +347,11 @@ impl Ctl<'_> {
         if !self.p.front {
             return false;
         }
-        let u = unsafe { (self.h.find_close_to)(self.v, x, y, dir) };
+        let u = unsafe { find_close_to(self.h, self.v, x, y, dir, true) };
         if u.is_null() {
             return false;
         }
-        self.m().cur_speed = unsafe { (self.h.first_cur_speed)(u) };
+        self.m().cur_speed = unsafe { (*self.h.motion_of(self.h.first_of(u))).cur_speed };
         if let Some((dir, tile)) = path {
             /* We might be blocked, prevent pathfinding rerun as we already know where we are heading to. */
             unsafe { (self.h.push_path)(self.v, dir, tile) };
@@ -366,7 +428,7 @@ impl Ctl<'_> {
 
         if self.p.front && !inside(self.r().state, RVSB_IN_ROAD_STOP, RVSB_IN_ROAD_STOP_END) {
             /* Not in a road stop: check for a vehicle to overtake. */
-            let u = unsafe { (h.find_close_to)(v, x, y, new_dir) };
+            let u = unsafe { find_close_to(h, v, x, y, new_dir, true) };
             if !u.is_null() {
                 unsafe { (h.blocked_in_front)(v, u) };
                 return false;
@@ -611,5 +673,12 @@ pub mod ffi {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_roadveh_advance(h: *const RoadHost, v: Veh) {
         unsafe { advance(&*h, v) }
+    }
+
+    /// # Safety
+    /// See [`find_close_to`].
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_roadveh_find_close_to(h: *const RoadHost, v: Veh, x: i32, y: i32, dir: u8, update_blocked_ctr: bool) -> Veh {
+        unsafe { find_close_to(&*h, v, x, y, dir, update_blocked_ctr) }
     }
 }

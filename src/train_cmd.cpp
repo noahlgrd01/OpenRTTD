@@ -3373,8 +3373,6 @@ static void *TcMovingNext(void *v) { return TR(v)->GetMovingNext(); }
 static bool TcIsMovingFront(void *v) { return TR(v)->IsMovingFront(); }
 static uint8_t TcMovingDirection(void *v) { return to_underlying(TR(v)->GetMovingDirection()); }
 static void TcSetMovingDirection(void *v, uint8_t dir) { TR(v)->SetMovingDirection(static_cast<Direction>(dir)); }
-static RttdVehicleMotion *TcMotion(void *v) { return TR(v); }
-static RttdTrainMotion *TcTrainMotion(void *v) { return TR(v); }
 static bool TcLineEnds(void *v, bool reverse) { return TrainCheckIfLineEnds(TR(v), reverse); }
 static uint8_t TcEnterTile(void *v, uint32_t tile, int32_t x, int32_t y) { return VehicleEnterTile(TR(v), TileIndex{tile}, x, y).base(); }
 static void TcEnterStation(void *first, uint32_t tile) { TrainEnterStation(TR(first), GetStationIndex(TileIndex{tile})); }
@@ -3555,15 +3553,12 @@ static void TcTunnelExit(void *first, uint32_t t)
 
 static uint32_t TcOtherEnd(uint32_t tile) { return GetOtherTunnelBridgeEnd(TileIndex{tile}).base(); }
 static void TcUpdatePosition(void *v) { TR(v)->UpdatePosition(); }
-static void TcUpdateDeltaXY(void *v) { TR(v)->UpdateDeltaXY(); }
-static int32_t TcUpdateInclination(void *v, bool new_tile) { return TR(v)->UpdateInclination(new_tile, false); }
 
 static void TcUpdateViewport(void *v)
 {
 	if (!TR(v)->vehstatus.Test(VehState::Hidden)) TR(v)->Vehicle::UpdateViewport(true);
 }
 
-static void TcAffectSpeedByZ(void *first, int32_t dz) { AffectSpeedByZChange(TR(first), dz); }
 
 static void TcSignalsAfterMove(void *vp, void *fp, uint32_t new_t, uint32_t old_t, uint8_t enter)
 {
@@ -3616,10 +3611,10 @@ static void TcStepTo(void *vp, void *first, int32_t x, int32_t y, bool new_tile,
 }
 
 static const RttdTrainHost _train_host = {
-	TcFirst, TcMovingPrev, TcMovingNext, TcIsMovingFront, TcMovingDirection, TcSetMovingDirection, TcMotion, TcTrainMotion,
+	TcFirst, TcMovingPrev, TcMovingNext, TcIsMovingFront, TcMovingDirection, TcSetMovingDirection,
 	TcLineEnds, TcEnterTile, TcEnterStation, TcNewTileTracks, TcFrontChooseTrack, TcEnterCoordinates, TcEnteredNewTile,
-	TcTurnSlowdown, TcFrontEntered, TcTunnelExit, TcOtherEnd, TcUpdatePosition, TcUpdateDeltaXY, TcUpdateInclination,
-	TcUpdateViewport, TcAffectSpeedByZ, TcSignalsAfterMove, TcPeriodicLookahead, TcCurveSpeed, TcReverse, TcDisconnected,
+	TcTurnSlowdown, TcFrontEntered, TcTunnelExit, TcOtherEnd, TcUpdatePosition,
+	TcUpdateViewport, TcSignalsAfterMove, TcPeriodicLookahead, TcCurveSpeed, TcReverse, TcDisconnected,
 	TcStepTo, BaseOffset<Train, RttdVehicleMotion>(), BaseOffset<Train, RttdTrainMotion>(),
 };
 

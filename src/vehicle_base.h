@@ -238,10 +238,6 @@ public:
 	Vehicle *hash_viewport_next = nullptr; ///< NOSAVE: Next vehicle in the visual location hash.
 	Vehicle **hash_viewport_prev = nullptr; ///< NOSAVE: Previous vehicle in the visual location hash.
 
-	Vehicle *hash_tile_next = nullptr; ///< NOSAVE: Next vehicle in the tile location hash.
-	Vehicle **hash_tile_prev = nullptr; ///< NOSAVE: Previous vehicle in the tile location hash.
-	Vehicle **hash_tile_current = nullptr; ///< NOSAVE: Cache of the current hash chain.
-
 	SpriteID colourmap{}; ///< NOSAVE: cached colour mapping
 
 	/* Related to age and service time */
@@ -638,6 +634,8 @@ public:
 	 * @return the first vehicle of the chain.
 	 */
 	inline Vehicle *First() const { return this->first; }
+
+	static intptr_t RttdFirstOffset();
 
 	/**
 	 * Get the last vehicle of this vehicle chain.
