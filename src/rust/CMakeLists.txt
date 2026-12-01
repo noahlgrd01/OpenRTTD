@@ -2,7 +2,9 @@ add_files(
     rttd_ffi.h
     rttd_map.h
     rttd_motion.h
+    rttd_pathfinder.h
     rttd_vehicle.h
+    rttd_vehicle_hash.h
     rust_pool.cpp
     rust_pool.h
 )
