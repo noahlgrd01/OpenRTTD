@@ -9,455 +9,147 @@
 
 #include "../../stdafx.h"
 #include "yapf.hpp"
-#include "yapf_node_road.hpp"
 #include "../../roadstop_base.h"
+#include "../../bridge.h"
+#include "../../road.h"
+#include "../../landscape.h"
+#include "../../rust/rttd_pathfinder.h"
 
 #include "../../safeguards.h"
 
+/* The road vehicle pathfinder is in Rust (rust/openrttd/src/pathfinder/yapf_road.rs). */
 
-template <class Types>
-class CYapfCostRoadT {
-public:
-	typedef typename Types::Tpf Tpf; ///< pathfinder (derived from THIS class)
-	typedef typename Types::TrackFollower TrackFollower; ///< track follower helper
-	typedef typename Types::NodeList::Item Node; ///< this will be our node type
-	typedef typename Node::Key Key; ///< key to hash tables
+static int32_t PfRoadStopCost(uint32_t t, uint8_t td)
+{
+	const TileIndex tile{t};
+	const Trackdir trackdir = static_cast<Trackdir>(td);
+	int cost = 0;
+	if (IsRoadWaypoint(tile)) return cost;
 
-protected:
-	int max_cost;
-
-	CYapfCostRoadT() : max_cost(0) {};
-
-	/** @copydoc CYapfBaseT::Yapf */
-	Tpf &Yapf()
-	{
-		return *static_cast<Tpf *>(this);
-	}
-
-	int SlopeCost(TileIndex tile, TileIndex next_tile, Trackdir)
-	{
-		/* height of the center of the current tile */
-		int x1 = TileX(tile) * TILE_SIZE;
-		int y1 = TileY(tile) * TILE_SIZE;
-		int z1 = GetSlopePixelZ(x1 + TILE_SIZE / 2, y1 + TILE_SIZE / 2, true);
-
-		/* height of the center of the next tile */
-		int x2 = TileX(next_tile) * TILE_SIZE;
-		int y2 = TileY(next_tile) * TILE_SIZE;
-		int z2 = GetSlopePixelZ(x2 + TILE_SIZE / 2, y2 + TILE_SIZE / 2, true);
-
-		if (z2 - z1 > 1) {
-			/* Slope up */
-			return Yapf().PfGetSettings().road_slope_penalty;
+	const YAPFSettings &settings = _settings_game.pf.yapf;
+	const RoadStop *rs = RoadStop::GetByTile(tile, GetRoadStopType(tile));
+	if (IsDriveThroughStopTile(tile)) {
+		/* Increase the cost for drive-through road stops */
+		cost += settings.road_stop_penalty;
+		DiagDirection dir = TrackdirToExitdir(trackdir);
+		if (!RoadStop::IsDriveThroughRoadStopContinuation(tile, tile - TileOffsByDiagDir(dir))) {
+			/* When we're the first road stop in a 'queue' of them we increase
+			 * cost based on the fill percentage of the whole queue. */
+			const RoadStop::Entry &entry = rs->GetEntry(dir);
+			cost += entry.GetOccupied() * settings.road_stop_occupied_penalty / entry.GetLength();
 		}
-		return 0;
+	} else {
+		/* Increase cost for filled road stops */
+		cost += settings.road_stop_bay_occupied_penalty * (!rs->IsFreeBay(0) + !rs->IsFreeBay(1)) / 2;
 	}
+	return cost;
+}
 
-	/**
-	 * Return one tile cost.
-	 * @param tile The tile to consider.
-	 * @param trackdir The direction of travel.
-	 * @return The cost.
-	 */
-	inline int OneTileCost(TileIndex tile, Trackdir trackdir)
+static int32_t PfCenterZ(uint32_t t)
+{
+	/* height of the center of the tile */
+	const TileIndex tile{t};
+	return GetSlopePixelZ(TileX(tile) * TILE_SIZE + TILE_SIZE / 2, TileY(tile) * TILE_SIZE + TILE_SIZE / 2, true);
+}
+
+static const RttdRoadPfHost _road_pf_host = {PfRoadStopCost, PfCenterZ};
+
+/** The speed tables and the query of a road vehicle. */
+struct RoadPfQuery {
+	std::array<uint16_t, MAX_BRIDGES> bridge_speeds;
+	std::array<uint16_t, ROADTYPE_END> roadtype_speeds;
+	RttdRoadPfQuery q{};
+
+	explicit RoadPfQuery(const RoadVehicle *v)
 	{
-		int cost = 0;
-		/* set base cost */
-		if (IsDiagonalTrackdir(trackdir)) {
-			cost += YAPF_TILE_LENGTH;
-			switch (GetTileType(tile)) {
-				case TileType::Road:
-					/* Increase the cost for level crossings */
-					if (IsLevelCrossing(tile)) {
-						cost += Yapf().PfGetSettings().road_crossing_penalty;
-					}
-					break;
+		for (uint i = 0; i < MAX_BRIDGES; i++) this->bridge_speeds[i] = GetBridgeSpec(i)->speed;
+		for (uint rt = 0; rt < ROADTYPE_END; rt++) this->roadtype_speeds[rt] = GetRoadTypeInfo(static_cast<RoadType>(rt))->max_speed;
 
-				case TileType::Station: {
-					if (IsRoadWaypoint(tile)) break;
-
-					const RoadStop *rs = RoadStop::GetByTile(tile, GetRoadStopType(tile));
-					if (IsDriveThroughStopTile(tile)) {
-						/* Increase the cost for drive-through road stops */
-						cost += Yapf().PfGetSettings().road_stop_penalty;
-						DiagDirection dir = TrackdirToExitdir(trackdir);
-						if (!RoadStop::IsDriveThroughRoadStopContinuation(tile, tile - TileOffsByDiagDir(dir))) {
-							/* When we're the first road stop in a 'queue' of them we increase
-							 * cost based on the fill percentage of the whole queue. */
-							const RoadStop::Entry &entry = rs->GetEntry(dir);
-							cost += entry.GetOccupied() * Yapf().PfGetSettings().road_stop_occupied_penalty / entry.GetLength();
-						}
-					} else {
-						/* Increase cost for filled road stops */
-						cost += Yapf().PfGetSettings().road_stop_bay_occupied_penalty * (!rs->IsFreeBay(0) + !rs->IsFreeBay(1)) / 2;
-					}
-					break;
-				}
-
-				default:
-					break;
-			}
-		} else {
-			/* non-diagonal trackdir */
-			cost = YAPF_TILE_CORNER_LENGTH + Yapf().PfGetSettings().road_curve_penalty;
-		}
-		return cost;
+		const YAPFSettings &settings = _settings_game.pf.yapf;
+		this->q.rtt = to_underlying(GetRoadTramType(v->roadtype));
+		this->q.owner = v->owner.base();
+		this->q.compatible_roadtypes = v->compatible_roadtypes.base();
+		this->q.max_veh_speed = std::min<int>(v->GetDisplayMaxSpeed(), v->current_order.GetMaxSpeed() * 2);
+		this->q.max_search_nodes = settings.max_search_nodes;
+		this->q.road_slope_penalty = settings.road_slope_penalty;
+		this->q.road_curve_penalty = settings.road_curve_penalty;
+		this->q.road_crossing_penalty = settings.road_crossing_penalty;
+		this->q.bridge_speeds = this->bridge_speeds.data();
+		this->q.bridge_speeds_count = MAX_BRIDGES;
+		this->q.roadtype_speeds = this->roadtype_speeds.data();
 	}
 
-public:
-	inline void SetMaxCost(int max_cost)
-	{
-		this->max_cost = max_cost;
-	}
-
-	/** @copydoc CYapfBaseT::PfCalcCostFunc */
-	inline bool PfCalcCost(Node &n, [[maybe_unused]] const TrackFollower *follower)
-	{
-		int segment_cost = 0;
-		uint tiles = 0;
-		/* start at n.key.tile / n.key.td and walk to the end of segment */
-		TileIndex tile = n.key.tile;
-		Trackdir trackdir = n.key.td;
-		int parent_cost = (n.parent != nullptr) ? n.parent->cost : 0;
-
-		for (;;) {
-			/* base tile cost depending on distance between edges */
-			segment_cost += Yapf().OneTileCost(tile, trackdir);
-
-			const RoadVehicle *v = Yapf().GetVehicle();
-			/* we have reached the vehicle's destination - segment should end here to avoid target skipping */
-			if (Yapf().PfDetectDestinationTile(tile, trackdir)) break;
-
-			/* Finish if we already exceeded the maximum path cost (i.e. when
-			 * searching for the nearest depot). */
-			if (this->max_cost > 0 && (parent_cost + segment_cost) > this->max_cost) {
-				return false;
-			}
-
-			/* stop if we have just entered the depot */
-			if (IsRoadDepotTile(tile) && trackdir == DiagDirToDiagTrackdir(ReverseDiagDir(GetRoadDepotDirection(tile)))) {
-				/* next time we will reverse and leave the depot */
-				break;
-			}
-
-			/* if there are no reachable trackdirs on new tile, we have end of road */
-			TrackFollower follower_local{Yapf().GetVehicle()};
-			if (!follower_local.Follow(tile, trackdir)) break;
-
-			/* if there are more trackdirs available & reachable, we are at the end of segment */
-			if (follower_local.new_td_bits.Count() > 1) break;
-
-			Trackdir new_td = follower_local.new_td_bits.GetNthSetBit(0).value();
-
-			/* stop if RV is on simple loop with no junctions */
-			if (follower_local.new_tile == n.key.tile && new_td == n.key.td) return false;
-
-			/* if we skipped some tunnel tiles, add their cost */
-			segment_cost += follower_local.tiles_skipped * YAPF_TILE_LENGTH;
-			tiles += follower_local.tiles_skipped + 1;
-
-			/* add hilly terrain penalty */
-			segment_cost += Yapf().SlopeCost(tile, follower_local.new_tile, trackdir);
-
-			/* add min/max speed penalties */
-			int min_speed = 0;
-			int max_veh_speed = std::min<int>(v->GetDisplayMaxSpeed(), v->current_order.GetMaxSpeed() * 2);
-			int max_speed = follower_local.GetSpeedLimit(&min_speed);
-			if (max_speed < max_veh_speed) segment_cost += YAPF_TILE_LENGTH * (max_veh_speed - max_speed) * (4 + follower_local.tiles_skipped) / max_veh_speed;
-			if (min_speed > max_veh_speed) segment_cost += YAPF_TILE_LENGTH * (min_speed - max_veh_speed);
-
-			/* move to the next tile */
-			tile = follower_local.new_tile;
-			trackdir = new_td;
-			if (tiles > MAX_MAP_SIZE) break;
-		}
-
-		/* save end of segment back to the node */
-		n.segment_last_tile = tile;
-		n.segment_last_td = trackdir;
-
-		/* save also tile cost */
-		n.cost = parent_cost + segment_cost;
-		return true;
-	}
-};
-
-
-template <class Types>
-class CYapfDestinationAnyDepotRoadT {
-public:
-	typedef typename Types::Tpf Tpf; ///< the pathfinder class (derived from THIS class)
-	typedef typename Types::TrackFollower TrackFollower;
-	typedef typename Types::NodeList::Item Node; ///< this will be our node type
-	typedef typename Node::Key Key; ///< key to hash tables
-
-	/** @copydoc CYapfBaseT::Yapf */
-	Tpf &Yapf()
-	{
-		return *static_cast<Tpf *>(this);
-	}
-
-	/** @copydoc CYapfBaseT::PfDetectDestinationFunc */
-	inline bool PfDetectDestination(Node &n)
-	{
-		return IsRoadDepotTile(n.segment_last_tile);
-	}
-
-	/** @copydoc CYapfBaseT::PfDetectDestinationTileFunc */
-	inline bool PfDetectDestinationTile(TileIndex tile, [[maybe_unused]] Trackdir td)
-	{
-		return IsRoadDepotTile(tile);
-	}
-
-	/** @copydoc CYapfBaseT::PfCalcEstimateFunc */
-	inline bool PfCalcEstimate(Node &n)
-	{
-		n.estimate = n.cost;
-		return true;
-	}
-};
-
-
-template <class Types>
-class CYapfDestinationTileRoadT {
-public:
-	typedef typename Types::Tpf Tpf; ///< the pathfinder class (derived from THIS class)
-	typedef typename Types::TrackFollower TrackFollower;
-	typedef typename Types::NodeList::Item Node; ///< this will be our node type
-	typedef typename Node::Key Key; ///< key to hash tables
-
-protected:
-	TileIndex dest_tile;
-	TrackdirBits dest_trackdirs;
-	StationID dest_station;
-	StationType station_type;
-	bool non_artic;
-
-public:
+	/** Set the destination of the vehicle (CYapfDestinationTileRoadT::SetDestination). */
 	void SetDestination(const RoadVehicle *v)
 	{
-		if (v->current_order.IsType(OT_GOTO_STATION)) {
-			this->dest_station = v->current_order.GetDestination().ToStationID();
-			this->station_type = v->IsBus() ? StationType::Bus : StationType::Truck;
-			this->dest_tile = CalcClosestStationTile(this->dest_station, v->tile, this->station_type);
-			this->non_artic = !v->HasArticulatedPart();
-			this->dest_trackdirs = INVALID_TRACKDIR_BIT;
-		} else if (v->current_order.IsType(OT_GOTO_WAYPOINT)) {
-			this->dest_station = v->current_order.GetDestination().ToStationID();
-			this->station_type = StationType::RoadWaypoint;
-			this->dest_tile = CalcClosestStationTile(this->dest_station, v->tile, this->station_type);
-			this->non_artic = !v->HasArticulatedPart();
-			this->dest_trackdirs = INVALID_TRACKDIR_BIT;
+		if (v->current_order.IsType(OT_GOTO_STATION) || v->current_order.IsType(OT_GOTO_WAYPOINT)) {
+			const StationID dest_station = v->current_order.GetDestination().ToStationID();
+			const StationType station_type = v->current_order.IsType(OT_GOTO_WAYPOINT) ? StationType::RoadWaypoint : (v->IsBus() ? StationType::Bus : StationType::Truck);
+			this->q.to_station = true;
+			this->q.dest_station = dest_station.base();
+			this->q.station_type = to_underlying(station_type);
+			this->q.dest_tile = CalcClosestStationTile(dest_station, v->tile, station_type).base();
+			this->q.non_artic = !v->HasArticulatedPart();
 		} else {
-			this->dest_station = StationID::Invalid();
-			this->dest_tile = v->dest_tile == INVALID_TILE ? TileIndex{} : v->dest_tile;
-			this->dest_trackdirs = GetTileTrackStatus(this->dest_tile, TransportType::Road, GetRoadTramType(v->roadtype)).trackdirs;
+			this->q.to_station = false;
+			this->q.dest_tile = (v->dest_tile == INVALID_TILE ? TileIndex{} : v->dest_tile).base();
 		}
-	}
-
-	const Station *GetDestinationStation() const
-	{
-		return this->dest_station != StationID::Invalid() ? Station::GetIfValid(this->dest_station) : nullptr;
-	}
-
-protected:
-	/** @copydoc CYapfBaseT::Yapf */
-	Tpf &Yapf()
-	{
-		return *static_cast<Tpf *>(this);
-	}
-
-public:
-	/** @copydoc CYapfBaseT::PfDetectDestinationFunc */
-	inline bool PfDetectDestination(Node &n)
-	{
-		return this->PfDetectDestinationTile(n.segment_last_tile, n.segment_last_td);
-	}
-
-	/** @copydoc CYapfBaseT::PfDetectDestinationTileFunc */
-	inline bool PfDetectDestinationTile(TileIndex tile, Trackdir td)
-	{
-		if (this->dest_station != StationID::Invalid()) {
-			return IsTileType(tile, TileType::Station) &&
-				GetStationIndex(tile) == this->dest_station &&
-				(this->station_type == GetStationType(tile)) &&
-				(this->non_artic || IsDriveThroughStopTile(tile));
-		}
-
-		return tile == this->dest_tile && this->dest_trackdirs.Test(td);
-	}
-
-	/** @copydoc CYapfBaseT::PfCalcEstimateFunc */
-	inline bool PfCalcEstimate(Node &n)
-	{
-		if (this->PfDetectDestination(n)) {
-			n.estimate = n.cost;
-			return true;
-		}
-
-		n.estimate = n.cost + OctileDistanceCost(n.segment_last_tile, n.segment_last_td, this->dest_tile);
-		assert(n.estimate >= n.parent->estimate);
-		return true;
 	}
 };
 
+static void AppendRoadPath(void *ctx, const RttdRoadPathElement *elements, size_t len)
+{
+	RoadVehPathCache &path_cache = *static_cast<RoadVehPathCache *>(ctx);
+	for (size_t i = 0; i < len; i++) path_cache.emplace_back(static_cast<Trackdir>(elements[i].trackdir), TileIndex{elements[i].tile});
+}
 
-
-template <class Types>
-class CYapfFollowRoadT {
-public:
-	typedef typename Types::Tpf Tpf; ///< the pathfinder class (derived from THIS class)
-	typedef typename Types::TrackFollower TrackFollower;
-	typedef typename Types::NodeList::Item Node; ///< this will be our node type
-	typedef typename Node::Key Key; ///< key to hash tables
-
-protected:
-	/** @copydoc CYapfBaseT::Yapf */
-	inline Tpf &Yapf()
-	{
-		return *static_cast<Tpf *>(this);
+/**
+ * Choose the trackdir of a road vehicle at a junction (CYapfFollowRoadT::ChooseRoadTrack).
+ * @param v The vehicle.
+ * @param tile The tile the vehicle is about to enter.
+ * @param enterdir The direction it enters the tile in.
+ * @param[out] path_found Whether a path to the destination was found.
+ * @param[out] path_cache The choices to cache.
+ * @return The trackdir to take, or Trackdir::Invalid without any suggestion.
+ */
+static Trackdir ChooseRoadTrack(const RoadVehicle *v, TileIndex tile, DiagDirection enterdir, bool &path_found, RoadVehPathCache &path_cache)
+{
+	/* Handle special case - when next tile is destination tile.
+	 * However, when going to a station the (initial) destination
+	 * tile might not be a station, but a junction, in which case
+	 * this method forces the vehicle to jump in circles. */
+	if (tile == v->dest_tile && !v->current_order.IsType(OT_GOTO_STATION)) {
+		/* choose diagonal trackdir reachable from enterdir */
+		return DiagDirToDiagTrackdir(enterdir);
 	}
 
-public:
+	RoadPfQuery pq(v);
+	pq.SetDestination(v);
+	const Trackdir next_trackdir = static_cast<Trackdir>(rttd_road_choose_track(&_road_pf_host, &pq.q, tile.base(), to_underlying(enterdir), &path_found, AppendRoadPath, &path_cache));
+	if (next_trackdir == Trackdir::Invalid) return next_trackdir;
 
-	/** @copydoc CYapfBaseT::PfFollowNodeFunc */
-	inline void PfFollowNode(Node &old_node)
-	{
-		TrackFollower follower{Yapf().GetVehicle()};
-		if (follower.Follow(old_node.segment_last_tile, old_node.segment_last_td)) {
-			Yapf().AddMultipleNodes(&old_node, follower);
+	/* Check if target is a station, and cached path leads to within YAPF_ROADVEH_PATH_CACHE_DESTINATION_LIMIT
+	 * tiles of the dest tile */
+	const Station *st = pq.q.to_station ? Station::GetIfValid(StationID{pq.q.dest_station}) : nullptr;
+	if (st != nullptr) {
+		const RoadStop *stop = st->GetPrimaryRoadStop(v);
+		if (stop != nullptr && (IsDriveThroughStopTile(stop->xy) || stop->GetNextRoadStop(v) != nullptr)) {
+			/* Destination station has at least 2 usable road stops, or first is a drive-through stop,
+			 * trim end of path cache within a number of tiles of road stop tile area */
+			TileArea non_cached_area = v->IsBus() ? st->bus_station : st->truck_station;
+			non_cached_area.Expand(YAPF_ROADVEH_PATH_CACHE_DESTINATION_LIMIT);
+
+			/* Find the first tile not contained by the non-cacheable area, and remove from the cache. */
+			auto it = std::find_if(std::begin(path_cache), std::end(path_cache), [&non_cached_area](const auto &pc) { return !non_cached_area.Contains(pc.tile); });
+			path_cache.erase(std::begin(path_cache), it);
 		}
 	}
-
-	/** @copydoc CYapfBaseT::TransportTypeCharFunc */
-	inline char TransportTypeChar() const
-	{
-		return 'r';
-	}
-
-	static Trackdir stChooseRoadTrack(const RoadVehicle *v, TileIndex tile, DiagDirection enterdir, bool &path_found, RoadVehPathCache &path_cache)
-	{
-		Tpf pf;
-		return pf.ChooseRoadTrack(v, tile, enterdir, path_found, path_cache);
-	}
-
-	inline Trackdir ChooseRoadTrack(const RoadVehicle *v, TileIndex tile, DiagDirection enterdir, bool &path_found, RoadVehPathCache &path_cache)
-	{
-		/* Handle special case - when next tile is destination tile.
-		 * However, when going to a station the (initial) destination
-		 * tile might not be a station, but a junction, in which case
-		 * this method forces the vehicle to jump in circles. */
-		if (tile == v->dest_tile && !v->current_order.IsType(OT_GOTO_STATION)) {
-			/* choose diagonal trackdir reachable from enterdir */
-			return DiagDirToDiagTrackdir(enterdir);
-		}
-		/* our source tile will be the next vehicle tile (should be the given one) */
-		TileIndex src_tile = tile;
-		/* get available trackdirs on the start tile */
-		TrackdirBits src_trackdirs = GetTrackdirBitsForRoad(tile, GetRoadTramType(v->roadtype));
-		/* select reachable trackdirs only */
-		src_trackdirs &= DiagdirReachesTrackdirs(enterdir);
-
-		/* set origin and destination nodes */
-		Yapf().SetOrigin(src_tile, src_trackdirs);
-		Yapf().SetDestination(v);
-
-		/* find the best path */
-		path_found = Yapf().FindPath(v);
-
-		/* if path not found - return Trackdir::Invalid */
-		Trackdir next_trackdir = Trackdir::Invalid;
-		Node *node = Yapf().GetBestNode();
-		if (node != nullptr) {
-			uint steps = 0;
-			for (Node *n = node; n->parent != nullptr; n = n->parent) steps++;
-
-			/* path was found or at least suggested
-			 * walk through the path back to its origin */
-			while (node->parent != nullptr) {
-				steps--;
-				if (node->GetIsChoice() && steps < YAPF_ROADVEH_PATH_CACHE_SEGMENTS) {
-					path_cache.emplace_back(node->GetTrackdir(), node->GetTile());
-				}
-				node = node->parent;
-			}
-			/* return trackdir from the best origin node (one of start nodes) */
-			Node &best_next_node = *node;
-			assert(best_next_node.GetTile() == tile);
-			next_trackdir = best_next_node.GetTrackdir();
-
-			/* Check if target is a station, and cached path leads to within YAPF_ROADVEH_PATH_CACHE_DESTINATION_LIMIT
-			 * tiles of the dest tile */
-			const Station *st = Yapf().GetDestinationStation();
-			if (st) {
-				const RoadStop *stop = st->GetPrimaryRoadStop(v);
-				if (stop != nullptr && (IsDriveThroughStopTile(stop->xy) || stop->GetNextRoadStop(v) != nullptr)) {
-					/* Destination station has at least 2 usable road stops, or first is a drive-through stop,
-					 * trim end of path cache within a number of tiles of road stop tile area */
-					TileArea non_cached_area = v->IsBus() ? st->bus_station : st->truck_station;
-					non_cached_area.Expand(YAPF_ROADVEH_PATH_CACHE_DESTINATION_LIMIT);
-
-					/* Find the first tile not contained by the non-cacheable area, and remove from the cache. */
-					auto it = std::find_if(std::begin(path_cache), std::end(path_cache), [&non_cached_area](const auto &pc) { return !non_cached_area.Contains(pc.tile); });
-					path_cache.erase(std::begin(path_cache), it);
-				}
-			}
-		}
-		return next_trackdir;
-	}
-
-	static FindDepotData stFindNearestDepot(const RoadVehicle *v, TileIndex tile, Trackdir td, int max_distance)
-	{
-		Tpf pf;
-		return pf.FindNearestDepot(v, tile, td, max_distance);
-	}
-
-	/**
-	 * Find the best depot for a road vehicle.
-	 * @param v Vehicle
-	 * @param tile Tile of the vehicle.
-	 * @param td Trackdir of the vehicle.
-	 * @param max_distance max length (penalty) for paths.
-	 * @return Information about the result of the search.
-	 */
-	inline FindDepotData FindNearestDepot(const RoadVehicle *v, TileIndex tile, Trackdir td, int max_distance)
-	{
-		/* Set origin. */
-		Yapf().SetOrigin(tile, TrackdirToTrackdirBits(td));
-		Yapf().SetMaxCost(max_distance);
-
-		/* Find the best path and return if no depot is found. */
-		if (!Yapf().FindPath(v)) return FindDepotData();
-
-		/* Return the cost of the best path and its depot. */
-		Node *n = Yapf().GetBestNode();
-		return FindDepotData(n->segment_last_tile, n->cost);
-	}
-};
-
-template <class Tpf_, template <class Types> class Tdestination>
-struct CYapfRoad_TypesT {
-	typedef CYapfRoad_TypesT<Tpf_, Tdestination>  Types;
-
-	typedef Tpf_                              Tpf;
-	typedef CFollowTrackRoad                  TrackFollower;
-	typedef CRoadNodeList                     NodeList;
-	typedef RoadVehicle                       VehicleType;
-	typedef CYapfBaseT<Types>                 PfBase;
-	typedef CYapfFollowRoadT<Types>           PfFollow;
-	typedef CYapfOriginTileT<Types>           PfOrigin;
-	typedef Tdestination<Types>               PfDestination;
-	typedef CYapfSegmentCostCacheNoneT<Types> PfCache;
-	typedef CYapfCostRoadT<Types>             PfCost;
-};
-
-struct CYapfRoad : CYapfT<CYapfRoad_TypesT<CYapfRoad, CYapfDestinationTileRoadT>> {};
-
-struct CYapfRoadAnyDepot : CYapfT<CYapfRoad_TypesT<CYapfRoadAnyDepot, CYapfDestinationAnyDepotRoadT>> {};
+	return next_trackdir;
+}
 
 Trackdir YapfRoadVehicleChooseTrack(const RoadVehicle *v, TileIndex tile, DiagDirection enterdir, TrackdirBits trackdirs, bool &path_found, RoadVehPathCache &path_cache)
 {
-	Trackdir td_ret = CYapfRoad::stChooseRoadTrack(v, tile, enterdir, path_found, path_cache);
+	Trackdir td_ret = ChooseRoadTrack(v, tile, enterdir, path_found, path_cache);
 
 	return (td_ret != Trackdir::Invalid) ? td_ret : trackdirs.GetNthSetBit(0).value();
 }
@@ -471,5 +163,9 @@ FindDepotData YapfRoadVehicleFindNearestDepot(const RoadVehicle *v, int max_dist
 		return FindDepotData();
 	}
 
-	return CYapfRoadAnyDepot::stFindNearestDepot(v, tile, trackdir, max_distance);
+	RoadPfQuery pq(v);
+	uint32_t depot;
+	int32_t cost;
+	if (!rttd_road_find_nearest_depot(&_road_pf_host, &pq.q, tile.base(), to_underlying(trackdir), max_distance, &depot, &cost)) return FindDepotData();
+	return FindDepotData(TileIndex{depot}, cost);
 }
