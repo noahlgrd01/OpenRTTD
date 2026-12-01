@@ -39,6 +39,24 @@ pub const TRACKDIR_TO_EXITDIR: [u8; 14] = [0, 1, 0, 1, 2, 1, 0, 0, 2, 3, 3, 2, 3
 /// `DiagdirReachesTrackdirs`: the trackdirs that can be used when entering a tile in each direction.
 pub const EXITDIR_REACHES_TRACKDIRS: [u16; 4] = [1 << 0 | 1 << 3 | 1 << 12, 1 << 1 | 1 << 4 | 1 << 2, 1 << 8 | 1 << 10 | 1 << 5, 1 << 9 | 1 << 13 | 1 << 11];
 
+/// `_track_crosses_trackdirs` by track.
+const TRACK_CROSSES_TRACKDIRS: [u16; 6] = [
+    1 << 1 | 1 << 9,
+    1 << 0 | 1 << 8,
+    1 << 13 | 1 << 5 | 1 << 12 | 1 << 4,
+    1 << 13 | 1 << 5 | 1 << 12 | 1 << 4,
+    1 << 10 | 1 << 2 | 1 << 11 | 1 << 3,
+    1 << 10 | 1 << 2 | 1 << 11 | 1 << 3,
+];
+
+/// `NextTrackdir`.
+pub const NEXT_TRACKDIR: [u8; 14] = [0, 1, 3, 2, 5, 4, 0xFF, 0xFF, 8, 9, 11, 10, 13, 12];
+
+/// `TrackdirCrossesTrackdirs`: the trackdirs making a 90 degree turn with `td`.
+pub fn crosses_trackdirs(td: u8) -> u16 {
+    TRACK_CROSSES_TRACKDIRS[(td & 7) as usize]
+}
+
 /// `TrackBitsToTrackdirBits`.
 #[inline]
 pub fn track_bits_to_trackdir_bits(bits: u8) -> u16 {

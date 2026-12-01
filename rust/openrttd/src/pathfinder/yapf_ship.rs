@@ -11,7 +11,7 @@
 //! over the patches of water regions gives a corridor and an intermediate destination, then a search over tiles and
 //! trackdirs gives the path of the ship. Station, vehicle and random number queries are C++ callbacks.
 
-use super::track::{TRACKDIR_TO_EXITDIR, trackdirs};
+use super::track::{NEXT_TRACKDIR, TRACKDIR_TO_EXITDIR, crosses_trackdirs as crosses, trackdirs};
 use super::water::follow;
 use super::water_regions::{EDGE_LENGTH, INVALID_PATCH, NUMBER_OF_TILES, PatchDesc, regions};
 use super::yapf::{Node, Search, Yapf};
@@ -33,23 +33,6 @@ const SHIP_LOST_PATH_LENGTH: usize = 8;
 const NODES_PER_REGION: u32 = 4;
 const MAX_NUMBER_OF_NODES: u32 = 65536;
 const DIRECT_NEIGHBOUR_COST: i32 = 100;
-
-/// `_track_crosses_trackdirs` by track.
-const TRACK_CROSSES_TRACKDIRS: [u16; 6] = [
-    1 << 1 | 1 << 9,
-    1 << 0 | 1 << 8,
-    1 << 13 | 1 << 5 | 1 << 12 | 1 << 4,
-    1 << 13 | 1 << 5 | 1 << 12 | 1 << 4,
-    1 << 10 | 1 << 2 | 1 << 11 | 1 << 3,
-    1 << 10 | 1 << 2 | 1 << 11 | 1 << 3,
-];
-/// `_next_trackdir`.
-const NEXT_TRACKDIR: [u8; 14] = [0, 1, 3, 2, 5, 4, 0xFF, 0xFF, 8, 9, 11, 10, 13, 12];
-
-/// `TrackdirCrossesTrackdirs`.
-fn crosses(td: u8) -> u16 {
-    TRACK_CROSSES_TRACKDIRS[(td & 7) as usize]
-}
 
 /// The C++ side of the ship pathfinder.
 #[repr(C)]

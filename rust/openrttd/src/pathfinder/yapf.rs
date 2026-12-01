@@ -253,6 +253,15 @@ impl<D: Copy> Yapf<D> {
         self.best_dest_node.is_some()
     }
 
+    /// The node closest to the destination when none was reached.
+    pub fn best_intermediate_node(&self) -> Option<u32> {
+        self.best_intermediate_node
+    }
+
+    pub fn set_best_intermediate_node(&mut self, n: Option<u32>) {
+        self.best_intermediate_node = n;
+    }
+
     /// `GetBestNode`.
     pub fn best_node(&self) -> Option<u32> {
         self.best_dest_node.or(self.best_intermediate_node)

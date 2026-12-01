@@ -79,7 +79,61 @@ struct RttdRoadPathElement {
 	uint32_t tile; ///< Tile.
 };
 
+/** C++ side of the train pathfinder (yapf_rail::RailPfHost); ctx is the Train. */
+struct RttdRailPfHost {
+	void *ctx; ///< The train.
+	bool (*is_safe_waiting_position)(void *ctx, uint32_t tile, uint8_t td, bool include_line_end, bool forbid_90deg); ///< IsSafeWaitingPosition.
+	bool (*is_waiting_position_free)(void *ctx, uint32_t tile, uint8_t td, bool forbid_90deg); ///< IsWaitingPositionFree.
+	bool (*bridge_flat_ramp)(uint32_t tile); ///< HasBridgeFlatRamp of a bridge head.
+	bool (*reserve_station_platform)(uint32_t *tile, uint8_t dir, uint32_t origin); ///< Reserve a platform.
+	bool (*try_reserve_rail_track)(uint32_t tile, uint8_t track); ///< TryReserveRailTrack.
+	void (*turn_signal_red)(uint32_t tile, uint8_t td); ///< Turn a path signal red.
+	void (*set_signal_green)(uint32_t tile, uint8_t td); ///< Turn a signal green again.
+	void (*trigger_waypoint)(uint32_t tile); ///< Path reservation triggers of a waypoint.
+	void (*unreserve_station_tile)(uint32_t tile); ///< SetRailStationReservation(tile, false).
+	void (*unreserve_rail_track)(uint32_t tile, uint8_t track); ///< UnreserveRailTrack.
+};
+
+/** A train, its destination, the settings and the tables (yapf_rail::RailPfQuery). */
+struct RttdRailPfQuery {
+	uint8_t owner; ///< Owner of the train.
+	bool allow_90deg; ///< !forbid_90_deg.
+	uint64_t veh_railtypes; ///< Train::compatible_railtypes.
+	uint64_t pf_railtypes; ///< Rail types of the search.
+	uint8_t dest_kind; ///< 0 tile, 1 rail station or waypoint, 2 any depot.
+	uint16_t dest_station; ///< Destination station.
+	uint32_t dest_tile; ///< Destination tile.
+	bool complex_waypoint; ///< Going to a waypoint of more than one tile.
+	int32_t max_veh_speed; ///< Maximum speed with the order.
+	int32_t length_tiles; ///< Length of the train in tiles.
+	uint32_t max_search_nodes; ///< YAPF settings.
+	bool firstred_twoway_eol;
+	uint32_t firstred_penalty, firstred_exit_penalty, lastred_penalty, lastred_exit_penalty, station_penalty, slope_penalty, curve45_penalty, curve90_penalty,
+		depot_reverse_penalty, crossing_penalty, look_ahead_max_signals;
+	int32_t look_ahead_signal_p0, look_ahead_signal_p1, look_ahead_signal_p2;
+	uint32_t pbs_cross_penalty, pbs_station_penalty, pbs_signal_back_penalty, doubleslip_penalty, longer_platform_penalty, longer_platform_per_tile_penalty,
+		shorter_platform_penalty, shorter_platform_per_tile_penalty;
+	bool forbid_90_deg; ///< _settings_game.pf.forbid_90_deg.
+	const std::array<uint64_t, 64> *rail_compatible; ///< Compatible rail types by rail type.
+	const std::array<uint8_t, 64> *rail_flags_90deg; ///< 90 degree flags by rail type.
+	const std::array<uint16_t, 64> *rail_speeds; ///< Speed by rail type.
+	const uint16_t *bridge_speeds; ///< Speed by bridge type.
+	uint32_t bridge_speeds_count; ///< Number of bridge types.
+};
+
+/** PBSTileInfo (yapf_rail::PbsTileInfo). */
+struct RttdPbsTileInfo {
+	uint32_t tile; ///< Tile.
+	uint8_t trackdir; ///< Trackdir.
+	bool okay; ///< Safe waiting position.
+};
+
 extern "C" {
+	uint8_t rttd_rail_choose_track(const RttdRailPfHost *h, const RttdRailPfQuery *q, uint32_t origin_tile, uint8_t origin_td, bool reserve_track, bool *path_found, RttdPbsTileInfo *target, uint32_t *dest);
+	bool rttd_rail_check_reverse(const RttdRailPfHost *h, const RttdRailPfQuery *q, uint32_t t1, uint8_t td1, uint32_t t2, uint8_t td2, int32_t reverse_penalty);
+	bool rttd_rail_find_nearest_depot(const RttdRailPfHost *h, const RttdRailPfQuery *q, uint32_t t1, uint8_t td1, uint32_t t2, uint8_t td2, int32_t max_penalty, int32_t reverse_penalty, uint32_t *depot, int32_t *cost, bool *reverse);
+	bool rttd_rail_find_nearest_safe_tile(const RttdRailPfHost *h, const RttdRailPfQuery *q, uint32_t tile, uint8_t td);
+	void rttd_yapf_notify_track_layout_change();
 	uint8_t rttd_road_choose_track(const RttdRoadPfHost *h, const RttdRoadPfQuery *q, uint32_t tile, uint8_t enterdir, bool *path_found, void (*set_path)(void *ctx, const RttdRoadPathElement *elements, size_t len), void *ctx);
 	bool rttd_road_find_nearest_depot(const RttdRoadPfHost *h, const RttdRoadPfQuery *q, uint32_t tile, uint8_t td, int32_t max_distance, uint32_t *depot, int32_t *cost);
 	RttdShipPfResult rttd_ship_choose_track(const RttdShipPfHost *h, const RttdShipPfQuery *q, uint32_t tile, uint16_t forward_dirs, uint16_t reverse_dirs, void (*set_path)(void *ctx, const uint8_t *trackdirs, size_t len), void *ctx);

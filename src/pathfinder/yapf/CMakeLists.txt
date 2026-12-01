@@ -7,10 +7,7 @@ add_files(
     yapf_common.hpp
     yapf_costbase.hpp
     yapf_costcache.hpp
-    yapf_costrail.hpp
-    yapf_destrail.hpp
     yapf_node.hpp
-    yapf_node_rail.hpp
     yapf_rail.cpp
     yapf_river_builder.h
     yapf_river_builder.cpp

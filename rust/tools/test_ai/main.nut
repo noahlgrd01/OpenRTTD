@@ -268,10 +268,12 @@ function TestAI::IsFree(t)
 	return AIMap.IsValidTile(t) && AITile.IsBuildable(t) && AITile.GetSlope(t) == AITile.SLOPE_FLAT;
 }
 
-/** Whether a station of 3 tiles in x direction at t, with the tiles before and after it, can be built. */
+/** Whether a station of two platforms of 3 tiles in x direction at t, with two tiles before and after it, can be built. */
 function TestAI::StationSpot(t)
 {
-	for (local i = -1; i <= 3; i++) if (!IsFree(t + AIMap.GetTileIndex(i, 0))) return false;
+	for (local j = 0; j <= 1; j++) {
+		for (local i = -2; i <= 4; i++) if (!IsFree(t + AIMap.GetTileIndex(i, j))) return false;
+	}
 	return true;
 }
 
@@ -373,33 +375,42 @@ function TestAI::BuildRailLine(i, j, cargo)
 	local dst = IndustryStation(j, cargo, true, src);
 	if (dst == null) return false;
 
-	/* The tracks leave each station at the end facing the other station; the producer's other end gets the depot. */
-	local dx = AIMap.GetTileIndex(1, 0);
+	/* The tracks leave each station at the end facing the other station; the producer's other end gets the depot.
+	 * Both platforms join on the exit tile, and a path signal before it protects the entry. */
+	local dx = AIMap.GetTileIndex(1, 0), dy = AIMap.GetTileIndex(0, 1);
 	local src_east = AIMap.GetTileX(dst) > AIMap.GetTileX(src);
+	local out = src_east ? dx : -dx;
+	/* Platform ends facing the line, exit tiles of the two platforms, first tile of the line. */
 	local src_end = src_east ? src + 2 * dx : src;
-	local src_exit = src_east ? src + 3 * dx : src - dx;
 	local depot = src_east ? src - dx : src + 3 * dx;
 	local depot_front = src_east ? src : src + 2 * dx;
 	local dst_end = src_east ? dst : dst + 2 * dx;
-	local dst_exit = src_east ? dst - dx : dst + 3 * dx;
 
-	local path = FindPath(src_exit, dst_exit);
+	local path = FindPath(src_end + 2 * out, dst_end - 2 * out);
 	if (path == null) { Log("no rail path " + AIIndustry.GetName(i) + " - " + AIIndustry.GetName(j)); return false; }
 
-	if (!AIRail.BuildRailStation(src, AIRail.RAILTRACK_NE_SW, 1, 3, AIStation.STATION_NEW)) { Log("station failed: " + AIError.GetLastErrorString()); return false; }
-	if (!AIRail.BuildRailStation(dst, AIRail.RAILTRACK_NE_SW, 1, 3, AIStation.STATION_NEW)) { Log("station failed: " + AIError.GetLastErrorString()); return false; }
+	if (!AIRail.BuildRailStation(src, AIRail.RAILTRACK_NE_SW, 2, 3, AIStation.STATION_NEW)) { Log("station failed: " + AIError.GetLastErrorString()); return false; }
+	if (!AIRail.BuildRailStation(dst, AIRail.RAILTRACK_NE_SW, 2, 3, AIStation.STATION_NEW)) { Log("station failed: " + AIError.GetLastErrorString()); return false; }
 	if (!AIRail.BuildRailDepot(depot, depot_front)) { Log("depot failed: " + AIError.GetLastErrorString()); return false; }
-	local full = [src_end];
+	local full = [src_end, src_end + out];
 	full.extend(path);
+	full.append(dst_end - out);
 	full.append(dst_end);
 	for (local k = 1; k < full.len() - 1; k++) {
 		if (!AIRail.BuildRail(full[k - 1], full[k], full[k + 1])) { Log("rail failed at " + full[k] + ": " + AIError.GetLastErrorString()); return false; }
+	}
+	/* The second platforms join the line on the exit tiles. */
+	foreach (e in [[src_end, out, path[0]], [dst_end, -out, path[path.len() - 1]]]) {
+		local end = e[0], o = e[1], next = e[2];
+		if (!AIRail.BuildRail(end + dy, end + dy + o, end + o)) { Log("junction failed: " + AIError.GetLastErrorString()); return false; }
+		if (!AIRail.BuildRail(end + dy + o, end + o, next)) { Log("junction failed: " + AIError.GetLastErrorString()); return false; }
+		if (!AIRail.BuildSignal(next, end + o, AIRail.SIGNALTYPE_PBS)) Log("signal failed: " + AIError.GetLastErrorString());
 	}
 
 	local line = NewLine("rail", depot, src, dst, AIOrder.OF_FULL_LOAD_ANY, AIOrder.OF_UNLOAD | AIOrder.OF_NO_LOAD, trains[0]);
 	line.wagon = trains[1];
 	line.cargo = cargo;
-	line.max = 1;
+	line.max = 2;
 	line.refit_a = AICargo.CT_AUTO_REFIT;
 	rail_lines++;
 	Log("rail line " + AIIndustry.GetName(i) + " - " + AIIndustry.GetName(j) + " cargo " + AICargo.GetCargoLabel(cargo) + ": " + src + " " + dst + " depot " + depot + " length " + path.len());
