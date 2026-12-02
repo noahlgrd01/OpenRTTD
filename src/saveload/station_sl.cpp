@@ -330,16 +330,16 @@ public:
 
 		size_t num_flows = 0;
 		for (const auto &it : ge->GetData().flows) {
-			num_flows += it.second.GetShares()->size();
+			num_flows += it.second.GetShares().size();
 		}
 		SlSetStructListLength(num_flows);
 
 		for (const auto &outer_it : ge->GetData().flows) {
-			const FlowStat::SharesMap *shares = outer_it.second.GetShares();
+			FlowStat::SharesMap shares = outer_it.second.GetShares();
 			uint32_t sum_shares = 0;
 			FlowSaveLoad flow{};
 			flow.source = outer_it.first;
-			for (auto &inner_it : *shares) {
+			for (auto &inner_it : shares) {
 				flow.via = inner_it.second;
 				flow.share = inner_it.first - sum_shares;
 				flow.restricted = inner_it.first > outer_it.second.GetUnrestricted();
@@ -362,7 +362,7 @@ public:
 		for (uint32_t j = 0; j < num_flows; ++j) {
 			SlObject(&flow, this->GetLoadDescription());
 			if (fs == nullptr || prev_source != flow.source) {
-				fs = &(data.flows.emplace(flow.source, FlowStat(flow.via, flow.share, flow.restricted))).first->second;
+				fs = &data.flows.Emplace(flow.source, flow.via, flow.share, flow.restricted);
 			} else {
 				fs->AppendShare(flow.via, flow.share, flow.restricted);
 			}

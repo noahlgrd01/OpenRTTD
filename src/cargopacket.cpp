@@ -255,35 +255,35 @@ struct StageFlowContext {
 		case 0: {
 			/* We cannot send the cargo to any of the possible next hops and
 			 * also not to the current station. */
-			FlowStatMap::const_iterator flow_it(flows.find(cp->GetFirstStation()));
-			if (flow_it == flows.end()) return StationID::Invalid().base();
-			FlowStat new_shares = flow_it->second;
-			new_shares.ChangeShare(c.current_station, INT_MIN);
+			const FlowStat *flow = flows.find(cp->GetFirstStation());
+			if (flow == nullptr) return StationID::Invalid().base();
+			FlowStatCopy new_shares(*flow);
+			new_shares->ChangeShare(c.current_station, INT_MIN);
 			for (auto station_it = c.next_station.rbegin(); station_it != c.next_station.rend(); ++station_it) {
-				if (new_shares.GetShares()->empty()) break;
-				new_shares.ChangeShare(*station_it, INT_MIN);
+				if (new_shares->GetShares().empty()) break;
+				new_shares->ChangeShare(*station_it, INT_MIN);
 			}
-			if (new_shares.GetShares()->empty()) return StationID::Invalid().base();
-			return new_shares.GetVia().base();
+			if (new_shares->GetShares().empty()) return StationID::Invalid().base();
+			return new_shares->GetVia().base();
 		}
 
 		case 1: {
 			/* Rewrite an invalid source station to some random other one to
 			 * avoid keeping the cargo in the vehicle forever. */
 			if (cp->GetFirstStation() == StationID::Invalid() && !flows.empty()) {
-				cp->first_station = flows.begin()->first;
+				cp->first_station = (*flows.begin()).first;
 			}
 			*restricted = false;
-			FlowStatMap::const_iterator flow_it(flows.find(cp->GetFirstStation()));
-			if (flow_it == flows.end()) return StationID::Invalid().base();
-			return flow_it->second.GetViaWithRestricted(*restricted).base();
+			const FlowStat *flow = flows.find(cp->GetFirstStation());
+			if (flow == nullptr) return StationID::Invalid().base();
+			return flow->GetViaWithRestricted(*restricted).base();
 		}
 
 		default: {
 			/* If the flow is restricted we can't transfer to it. Choose an unrestricted one instead. */
-			FlowStatMap::const_iterator flow_it(flows.find(cp->GetFirstStation()));
-			assert(flow_it != flows.end());
-			return flow_it->second.GetVia().base();
+			const FlowStat *flow = flows.find(cp->GetFirstStation());
+			assert(flow != nullptr);
+			return flow->GetVia().base();
 		}
 	}
 }

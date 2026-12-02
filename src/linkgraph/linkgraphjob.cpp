@@ -149,28 +149,27 @@ LinkGraphJob::~LinkGraphJob()
 		 * really delete them as we could then end up with unroutable cargo
 		 * somewhere. Do delete them and also reroute relevant cargo if
 		 * automatic distribution has been turned off for that cargo. */
-		for (FlowStatMap::iterator it(geflows.begin()); it != geflows.end();) {
-			FlowStatMap::iterator new_it = flows.find(it->first);
-			if (new_it == flows.end()) {
+		for (size_t i = 0; i < geflows.size();) {
+			auto [origin, old_flows] = *FlowStatMap::Iterator(geflows.Rust(), i);
+			FlowStat *new_flows = flows.find(origin);
+			if (new_flows == nullptr) {
 				if (_settings_game.linkgraph.GetDistributionType(this->Cargo()) != DistributionType::Manual) {
-					it->second.Invalidate();
-					++it;
+					old_flows.Invalidate();
+					++i;
 				} else {
-					FlowStat shares(StationID::Invalid(), 1);
-					it->second.SwapShares(shares);
-					geflows.erase(it++);
-					for (FlowStat::SharesMap::const_iterator shares_it(shares.GetShares()->begin());
-							shares_it != shares.GetShares()->end(); ++shares_it) {
-						RerouteCargo(st, this->Cargo(), shares_it->second, st->index);
+					FlowStatCopy shares(old_flows);
+					geflows.erase(origin);
+					for (const FlowShare &share : shares->GetShares()) {
+						RerouteCargo(st, this->Cargo(), share.second, st->index);
 					}
 				}
 			} else {
-				it->second.SwapShares(new_it->second);
-				flows.erase(new_it);
-				++it;
+				old_flows.SwapShares(*new_flows);
+				flows.erase(origin);
+				++i;
 			}
 		}
-		geflows.insert(flows.begin(), flows.end());
+		geflows.InsertMissing(flows);
 		if (ge.GetData().IsEmpty()) ge.ClearData();
 		InvalidateWindowData(WindowClass::StationView, st->index, this->Cargo());
 	}
@@ -197,13 +196,11 @@ static void JobEdgeFlow(void *ctx, uint16_t node, uint32_t edge, uint32_t flow)
 	job[node].edges[edge].flow = flow;
 }
 
-/** Write a planned flow statistic from the Rust calculation. */
-static void JobFlowStat(void *ctx, uint16_t node, uint16_t origin, uint32_t unrestricted, const uint32_t *keys, const uint16_t *vias, uint32_t count)
+/** The flows of a node, replaced by the planned ones of the Rust calculation. */
+static RttdFlowStatMap *JobNodeFlows(void *ctx, uint16_t node)
 {
 	LinkGraphJob &job = *static_cast<LinkGraphJob *>(ctx);
-	FlowStat::SharesMap shares;
-	for (uint32_t i = 0; i < count; ++i) shares.emplace_hint(shares.end(), keys[i], StationID{vias[i]});
-	job[node].flows.insert_or_assign(StationID{origin}, FlowStat(std::move(shares), unrestricted));
+	return job[node].flows.Rust();
 }
 
 /**
@@ -230,6 +227,6 @@ void LinkGraphJob::RunCalculation()
 	RttdLgJobInput input{nodes.data(), edges.data(), this->Size(), this->settings.accuracy, this->settings.demand_size,
 			this->settings.demand_distance, this->settings.short_path_saturation, to_underlying(this->settings.GetDistributionType(cargo)),
 			express, static_cast<uint32_t>(runtime.base()), &this->job_aborted};
-	RttdLgJobOutput output{this, JobEdgeFlow, JobFlowStat};
+	RttdLgJobOutput output{this, JobEdgeFlow, JobNodeFlows};
 	rttd_linkgraph_run_job(&input, &output);
 }

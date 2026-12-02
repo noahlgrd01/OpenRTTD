@@ -13,6 +13,7 @@
 #include "rttd_map.h"
 
 struct Randomizer;
+struct RttdFlowStatMap; ///< The flows of a station (station::flows::FlowStatMap).
 
 struct Dimension;
 struct Rect;
@@ -260,7 +261,7 @@ struct RttdLgJobInput {
 struct RttdLgJobOutput {
 	void *ctx;
 	void (*edge_flow)(void *ctx, uint16_t node, uint32_t edge, uint32_t flow);
-	void (*flow_stat)(void *ctx, uint16_t node, uint16_t origin, uint32_t unrestricted, const uint32_t *keys, const uint16_t *vias, uint32_t count);
+	RttdFlowStatMap *(*node_flows)(void *ctx, uint16_t node);
 };
 
 /** A part of a consist whose links are refreshed (linkgraph::refresh::RefreshPart). */
@@ -320,6 +321,56 @@ extern "C" {
 	void rttd_lg_edge_update(RttdLgGraphEdge *e, uint32_t capacity, uint32_t usage, uint32_t travel_time, uint8_t modes, int32_t date);
 	void rttd_linkgraph_refresh(const RttdRefreshHost *host, uint8_t cur_implicit_order_index, bool has_cargo);
 	bool rttd_linkgraph_run_job(const RttdLgJobInput *input, const RttdLgJobOutput *output);
+}
+
+/* rust/openrttd/src/station/flows.rs */
+struct RttdFlowStat;
+struct RttdFlowStatMap;
+/** A flow share (station::flows::Share). */
+struct RttdFlowShare {
+	uint32_t key;
+	uint16_t via;
+};
+
+extern "C" {
+	void rttd_flows_init(Randomizer *random);
+	RttdFlowStat *rttd_fs_clone(const RttdFlowStat *fs);
+	void rttd_fs_free(RttdFlowStat *fs);
+	const RttdFlowShare *rttd_fs_shares(const RttdFlowStat *fs, size_t *len);
+	uint32_t rttd_fs_unrestricted(const RttdFlowStat *fs);
+	uint32_t rttd_fs_get_share(const RttdFlowStat *fs, uint16_t st);
+	void rttd_fs_append_share(RttdFlowStat *fs, uint16_t st, uint32_t flow, bool restricted);
+	void rttd_fs_change_share(RttdFlowStat *fs, uint16_t st, int32_t flow);
+	void rttd_fs_restrict_share(RttdFlowStat *fs, uint16_t st);
+	void rttd_fs_release_share(RttdFlowStat *fs, uint16_t st);
+	void rttd_fs_scale_to_monthly(RttdFlowStat *fs, uint32_t runtime);
+	void rttd_fs_invalidate(RttdFlowStat *fs);
+	void rttd_fs_swap_shares(RttdFlowStat *a, RttdFlowStat *b);
+	uint16_t rttd_fs_get_via(const RttdFlowStat *fs);
+	uint16_t rttd_fs_get_via_with_restricted(const RttdFlowStat *fs, bool *restricted);
+	uint16_t rttd_fs_get_via_excluding(const RttdFlowStat *fs, uint16_t excluded, uint16_t excluded2);
+	RttdFlowStatMap *rttd_fsm_new();
+	RttdFlowStatMap *rttd_fsm_clone(const RttdFlowStatMap *m);
+	void rttd_fsm_free(RttdFlowStatMap *m);
+	void rttd_fsm_assign(RttdFlowStatMap *m, const RttdFlowStatMap *other);
+	size_t rttd_fsm_size(const RttdFlowStatMap *m);
+	RttdFlowStat *rttd_fsm_at(RttdFlowStatMap *m, size_t i, uint16_t *origin);
+	RttdFlowStat *rttd_fsm_find(RttdFlowStatMap *m, uint16_t origin);
+	RttdFlowStat *rttd_fsm_emplace(RttdFlowStatMap *m, uint16_t origin, uint16_t via, uint32_t flow, bool restricted);
+	void rttd_fsm_assign_shares(RttdFlowStatMap *m, uint16_t origin, uint32_t unrestricted, const uint32_t *keys, const uint16_t *vias, size_t count);
+	void rttd_fsm_erase(RttdFlowStatMap *m, uint16_t origin);
+	void rttd_fsm_clear(RttdFlowStatMap *m);
+	void rttd_fsm_add_flow(RttdFlowStatMap *m, uint16_t origin, uint16_t via, uint32_t flow);
+	void rttd_fsm_pass_on_flow(RttdFlowStatMap *m, uint16_t origin, uint16_t via, uint32_t flow);
+	void rttd_fsm_finalize_local_consumption(RttdFlowStatMap *m, uint16_t self_station);
+	void rttd_fsm_delete_flows(RttdFlowStatMap *m, uint16_t via, void *ctx, void (*erased)(void *ctx, uint16_t origin));
+	void rttd_fsm_restrict_flows(RttdFlowStatMap *m, uint16_t via);
+	void rttd_fsm_release_flows(RttdFlowStatMap *m, uint16_t via);
+	uint32_t rttd_fsm_get_flow(const RttdFlowStatMap *m);
+	uint32_t rttd_fsm_get_flow_via(const RttdFlowStatMap *m, uint16_t via);
+	uint32_t rttd_fsm_get_flow_from(const RttdFlowStatMap *m, uint16_t from);
+	uint32_t rttd_fsm_get_flow_from_via(const RttdFlowStatMap *m, uint16_t from, uint16_t via);
+	void rttd_fsm_insert_missing(RttdFlowStatMap *m, RttdFlowStatMap *other);
 }
 
 #endif /* RTTD_FFI_H */

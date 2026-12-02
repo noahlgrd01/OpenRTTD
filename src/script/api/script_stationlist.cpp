@@ -194,15 +194,11 @@ void ScriptStationList_CargoPlanned::Add(StationID station_id, CargoType cargo, 
 	if (collector.GE() == nullptr) return;
 	if (!collector.GE()->HasData()) return;
 
-	FlowStatMap::const_iterator iter = collector.GE()->GetData().flows.begin();
-	FlowStatMap::const_iterator end = collector.GE()->GetData().flows.end();
-	for (; iter != end; ++iter) {
-		const FlowStat::SharesMap *shares = iter->second.GetShares();
+	for (const auto &it : collector.GE()->GetData().flows) {
 		uint prev = 0;
-		for (FlowStat::SharesMap::const_iterator flow_iter = shares->begin();
-				flow_iter != shares->end(); ++flow_iter) {
-			collector.Update<Tselector>(iter->first, flow_iter->second, flow_iter->first - prev);
-			prev = flow_iter->first;
+		for (const FlowShare &share : it.second.GetShares()) {
+			collector.Update<Tselector>(it.first, share.second, share.first - prev);
+			prev = share.first;
 		}
 	}
 }
@@ -265,13 +261,11 @@ ScriptStationList_CargoPlannedFromByVia::ScriptStationList_CargoPlannedFromByVia
 	if (collector.GE() == nullptr) return;
 	if (!collector.GE()->HasData()) return;
 
-	FlowStatMap::const_iterator iter = collector.GE()->GetData().flows.find(from);
-	if (iter == collector.GE()->GetData().flows.end()) return;
-	const FlowStat::SharesMap *shares = iter->second.GetShares();
+	const FlowStat *flows = collector.GE()->GetData().flows.find(from);
+	if (flows == nullptr) return;
 	uint prev = 0;
-	for (FlowStat::SharesMap::const_iterator flow_iter = shares->begin();
-			flow_iter != shares->end(); ++flow_iter) {
-		collector.Update<CS_FROM_BY_VIA>(iter->first, flow_iter->second, flow_iter->first - prev);
-		prev = flow_iter->first;
+	for (const FlowShare &share : flows->GetShares()) {
+		collector.Update<CS_FROM_BY_VIA>(from, share.second, share.first - prev);
+		prev = share.first;
 	}
 }

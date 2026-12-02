@@ -24,141 +24,106 @@
 static const uint8_t INITIAL_STATION_RATING = 175;
 static const uint8_t MAX_STATION_RATING = 255;
 
+struct RttdFlowStat; ///< A flow statistic in Rust (station::flows::FlowStat).
+struct RttdFlowStatMap; ///< The flows of a station in Rust (station::flows::FlowStatMap).
+
+/** A flow share: the flows up to the cumulative key \c first are sent via station \c second. Same layout as station::flows::Share. */
+struct FlowShare {
+	uint32_t first; ///< Cumulative key: this share is the difference to the previous key.
+	StationID second; ///< Next hop; StationID::Invalid() for local consumption while planning.
+};
+
 /**
  * Flow statistics telling how much flow should be sent along a link. This is
- * done by creating "flow shares" and using std::map's upper_bound() method to
- * look them up with a random number. A flow share is the difference between a
- * key in a map and the previous key. So one key in the map doesn't actually
- * mean anything by itself.
+ * done by creating "flow shares" and looking them up with a random number. A
+ * flow share is the difference between a key and the previous key. So one key
+ * doesn't actually mean anything by itself.
+ * The statistics are stored in Rust (rust/openrttd/src/station/flows.rs); a FlowStat is only seen through
+ * references, which stay valid until its origin is erased from its map.
  */
 class FlowStat {
 public:
-	typedef std::map<uint32_t, StationID> SharesMap;
+	/** The shares, sorted by key. */
+	using SharesMap = std::span<const FlowShare>;
 
-	static const SharesMap empty_sharesmap;
+	FlowStat() = delete;
+	FlowStat(const FlowStat &) = delete;
+	FlowStat &operator=(const FlowStat &) = delete;
 
-	/**
-	 * Invalid constructor. This can't be called as a FlowStat must not be
-	 * empty. However, the constructor must be defined and reachable for
-	 * FlowStat to be used in a std::map.
-	 */
-	inline FlowStat() {NOT_REACHED();}
-
-	/**
-	 * Create a FlowStat with an initial entry.
-	 * @param st Station the initial entry refers to.
-	 * @param flow Amount of flow for the initial entry.
-	 * @param restricted If the flow to be added is restricted.
-	 */
-	inline FlowStat(StationID st, uint flow, bool restricted = false)
-	{
-		assert(flow > 0);
-		this->shares[flow] = st;
-		this->unrestricted = restricted ? 0 : flow;
-	}
-
-	/**
-	 * Add some flow to the end of the shares map. Only do that if you know
-	 * that the station isn't in the map yet. Anything else may lead to
-	 * inconsistencies.
-	 * @param st Remote station.
-	 * @param flow Amount of flow to be added.
-	 * @param restricted If the flow to be added is restricted.
-	 */
-	/**
-	 * Create a FlowStat from complete shares, as planned by the link graph job calculation.
-	 * @param shares Shares with cumulative keys, not empty.
-	 * @param unrestricted Limit of the unrestricted shares.
-	 */
-	inline FlowStat(SharesMap &&shares, uint unrestricted) : shares(std::move(shares)), unrestricted(unrestricted)
-	{
-		assert(!this->shares.empty());
-	}
-
-	inline void AppendShare(StationID st, uint flow, bool restricted = false)
-	{
-		assert(flow > 0);
-		this->shares[(--this->shares.end())->first + flow] = st;
-		if (!restricted) this->unrestricted += flow;
-	}
-
+	SharesMap GetShares() const;
+	uint GetUnrestricted() const;
 	uint GetShare(StationID st) const;
 
+	void AppendShare(StationID st, uint flow, bool restricted = false);
 	void ChangeShare(StationID st, int flow);
-
 	void RestrictShare(StationID st);
-
 	void ReleaseShare(StationID st);
-
 	void ScaleToMonthly(uint runtime);
-
-	/**
-	 * Get the actual shares as a const pointer so that they can be iterated
-	 * over.
-	 * @return Actual shares.
-	 */
-	inline const SharesMap *GetShares() const { return &this->shares; }
-
-	/**
-	 * Return total amount of unrestricted shares.
-	 * @return Amount of unrestricted shares.
-	 */
-	inline uint GetUnrestricted() const { return this->unrestricted; }
-
-	/**
-	 * Swap the shares maps, and thus the content of this FlowStat with the
-	 * other one.
-	 * @param other FlowStat to swap with.
-	 */
-	inline void SwapShares(FlowStat &other)
-	{
-		this->shares.swap(other.shares);
-		std::swap(this->unrestricted, other.unrestricted);
-	}
-
-	/**
-	 * Get a station a package can be routed to. This done by drawing a
-	 * random number between 0 and sum_shares and then looking that up in
-	 * the map with lower_bound. So each share gets selected with a
-	 * probability dependent on its flow. Do include restricted flows here.
-	 * @param is_restricted Output if a restricted flow was chosen.
-	 * @return A station ID from the shares map.
-	 */
-	inline StationID GetViaWithRestricted(bool &is_restricted) const
-	{
-		assert(!this->shares.empty());
-		uint rand = RandomRange((--this->shares.end())->first);
-		is_restricted = rand >= this->unrestricted;
-		return this->shares.upper_bound(rand)->second;
-	}
-
-	/**
-	 * Get a station a package can be routed to. This done by drawing a
-	 * random number between 0 and sum_shares and then looking that up in
-	 * the map with lower_bound. So each share gets selected with a
-	 * probability dependent on its flow. Don't include restricted flows.
-	 * @return A station ID from the shares map.
-	 */
-	inline StationID GetVia() const
-	{
-		assert(!this->shares.empty());
-		return this->unrestricted > 0 ?
-				this->shares.upper_bound(RandomRange(this->unrestricted))->second :
-				StationID::Invalid();
-	}
-
-	StationID GetVia(StationID excluded, StationID excluded2 = StationID::Invalid()) const;
-
 	void Invalidate();
+	void SwapShares(FlowStat &other);
 
-private:
-	SharesMap shares{}; ///< Shares of flow to be sent via specified station (or consumed locally).
-	uint unrestricted = 0; ///< Limit for unrestricted shares.
+	StationID GetViaWithRestricted(bool &is_restricted) const;
+	StationID GetVia() const;
+	StationID GetVia(StationID excluded, StationID excluded2 = StationID::Invalid()) const;
 };
 
-/** Flow descriptions by origin stations. */
-class FlowStatMap : public std::map<StationID, FlowStat> {
+/** An owned copy of a flow statistic, to change without changing the original. */
+class FlowStatCopy {
+	RttdFlowStat *fs;
 public:
+	explicit FlowStatCopy(const FlowStat &original);
+	FlowStatCopy(const FlowStatCopy &) = delete;
+	FlowStatCopy &operator=(const FlowStatCopy &) = delete;
+	~FlowStatCopy();
+	FlowStat &operator*() const { return *reinterpret_cast<FlowStat *>(this->fs); }
+	FlowStat *operator->() const { return reinterpret_cast<FlowStat *>(this->fs); }
+};
+
+/**
+ * Flow descriptions by origin stations, sorted by origin. Stored in Rust; this is a handle owning the flows.
+ * Iterating yields entries with the origin as \c first and the statistic as \c second.
+ */
+class FlowStatMap {
+	RttdFlowStatMap *map;
+public:
+	/** An entry seen while iterating. */
+	struct Entry {
+		StationID first; ///< Origin station.
+		FlowStat &second; ///< Flows from the origin.
+	};
+
+	/** Iterator over the entries by index; erasing or adding origins invalidates it. */
+	class Iterator {
+		RttdFlowStatMap *map;
+		size_t index;
+	public:
+		Iterator(RttdFlowStatMap *map, size_t index) : map(map), index(index) {}
+		Entry operator*() const;
+		Iterator &operator++() { ++this->index; return *this; }
+		bool operator==(const Iterator &other) const { return this->index == other.index; }
+	};
+
+	FlowStatMap();
+	FlowStatMap(const FlowStatMap &other);
+	FlowStatMap(FlowStatMap &&other) noexcept;
+	FlowStatMap &operator=(const FlowStatMap &other);
+	FlowStatMap &operator=(FlowStatMap &&other) noexcept;
+	~FlowStatMap();
+
+	RttdFlowStatMap *Rust() { return this->map; }
+
+	Iterator begin() const { return Iterator(this->map, 0); }
+	Iterator end() const { return Iterator(this->map, this->size()); }
+	size_t size() const;
+	bool empty() const { return this->size() == 0; }
+	void clear();
+
+	FlowStat *find(StationID origin);
+	const FlowStat *find(StationID origin) const;
+	void erase(StationID origin);
+	FlowStat &Emplace(StationID origin, StationID via, uint flow, bool restricted = false);
+	void InsertMissing(FlowStatMap &other);
+
 	uint GetFlow() const;
 	uint GetFlowVia(StationID via) const;
 	uint GetFlowFrom(StationID from) const;
@@ -312,8 +277,8 @@ struct GoodsEntry {
 	{
 		if (!this->HasData()) return StationID::Invalid();
 
-		FlowStatMap::const_iterator flow_it(this->GetData().flows.find(source));
-		return flow_it != this->GetData().flows.end() ? flow_it->second.GetVia() : StationID::Invalid();
+		const FlowStat *flows = this->GetData().flows.find(source);
+		return flows != nullptr ? flows->GetVia() : StationID::Invalid();
 	}
 
 	/**
@@ -328,8 +293,8 @@ struct GoodsEntry {
 	{
 		if (!this->HasData()) return StationID::Invalid();
 
-		FlowStatMap::const_iterator flow_it(this->GetData().flows.find(source));
-		return flow_it != this->GetData().flows.end() ? flow_it->second.GetVia(excluded, excluded2) : StationID::Invalid();
+		const FlowStat *flows = this->GetData().flows.find(source);
+		return flows != nullptr ? flows->GetVia(excluded, excluded2) : StationID::Invalid();
 	}
 
 	/**

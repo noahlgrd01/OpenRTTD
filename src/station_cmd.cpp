@@ -107,6 +107,8 @@ extern "C" void rttd_station_update_rating(const RttdStationRatingInput *input, 
 
 #include <bitset>
 
+#include "rust/rttd_ffi.h"
+
 #include "safeguards.h"
 
 /**
@@ -114,7 +116,6 @@ extern "C" void rttd_station_update_rating(const RttdStationRatingInput *input, 
  * Note: This instance is created on task start.
  *       Lazy creation on first usage results in a data race between the CDist threads.
  */
-/* static */ const FlowStat::SharesMap FlowStat::empty_sharesmap;
 
 /**
  * Check whether the given tile is a hangar.
@@ -5003,6 +5004,37 @@ static CommandCost TerraformTile_Station(TileIndex tile, DoCommandFlags flags, i
 	return Command<Commands::LandscapeClear>::Do(flags, tile);
 }
 
+/* The flows are stored and computed in Rust (rust/openrttd/src/station/flows.rs). */
+
+static RttdFlowStat *RF(const FlowStat *fs) { return reinterpret_cast<RttdFlowStat *>(const_cast<FlowStat *>(fs)); }
+static FlowStat *CF(RttdFlowStat *fs) { return reinterpret_cast<FlowStat *>(fs); }
+static_assert(sizeof(FlowShare) == 8 && offsetof(FlowShare, second) == 4);
+
+/** Give the Rust flows the game random generator, before the game runs. */
+static const struct FlowsInit {
+	FlowsInit() { rttd_flows_init(&_random); }
+} _flows_init;
+
+/**
+ * Get the shares of this statistic.
+ * @return The shares sorted by key, valid until this statistic changes.
+ */
+FlowStat::SharesMap FlowStat::GetShares() const
+{
+	size_t len;
+	const FlowShare *shares = reinterpret_cast<const FlowShare *>(rttd_fs_shares(RF(this), &len));
+	return {shares, len};
+}
+
+/**
+ * Return total amount of unrestricted shares.
+ * @return Amount of unrestricted shares.
+ */
+uint FlowStat::GetUnrestricted() const
+{
+	return rttd_fs_unrestricted(RF(this));
+}
+
 /**
  * Get flow for a station.
  * @param st Station to get flow for.
@@ -5010,87 +5042,20 @@ static CommandCost TerraformTile_Station(TileIndex tile, DoCommandFlags flags, i
  */
 uint FlowStat::GetShare(StationID st) const
 {
-	uint32_t prev = 0;
-	for (const auto &it : this->shares) {
-		if (it.second == st) {
-			return it.first - prev;
-		} else {
-			prev = it.first;
-		}
-	}
-	return 0;
+	return rttd_fs_get_share(RF(this), st.base());
 }
 
 /**
- * Get a station a package can be routed to, but exclude the given ones.
- * @param excluded StationID not to be selected.
- * @param excluded2 Another StationID not to be selected.
- * @return A station ID from the shares map.
+ * Add some flow to the end of the shares map. Only do that if you know
+ * that the station isn't in the map yet. Anything else may lead to
+ * inconsistencies.
+ * @param st Remote station.
+ * @param flow Amount of flow to be added.
+ * @param restricted If the flow to be added is restricted.
  */
-StationID FlowStat::GetVia(StationID excluded, StationID excluded2) const
+void FlowStat::AppendShare(StationID st, uint flow, bool restricted)
 {
-	if (this->unrestricted == 0) return StationID::Invalid();
-	assert(!this->shares.empty());
-	SharesMap::const_iterator it = this->shares.upper_bound(RandomRange(this->unrestricted));
-	assert(it != this->shares.end() && it->first <= this->unrestricted);
-	if (it->second != excluded && it->second != excluded2) return it->second;
-
-	/* We've hit one of the excluded stations.
-	 * Draw another share, from outside its range. */
-
-	uint end = it->first;
-	uint begin = (it == this->shares.begin() ? 0 : (--it)->first);
-	uint interval = end - begin;
-	if (interval >= this->unrestricted) return StationID::Invalid(); // Only one station in the map.
-	uint new_max = this->unrestricted - interval;
-	uint rand = RandomRange(new_max);
-	SharesMap::const_iterator it2 = (rand < begin) ? this->shares.upper_bound(rand) :
-			this->shares.upper_bound(rand + interval);
-	assert(it2 != this->shares.end() && it2->first <= this->unrestricted);
-	if (it2->second != excluded && it2->second != excluded2) return it2->second;
-
-	/* We've hit the second excluded station.
-	 * Same as before, only a bit more complicated. */
-
-	uint end2 = it2->first;
-	uint begin2 = (it2 == this->shares.begin() ? 0 : (--it2)->first);
-	uint interval2 = end2 - begin2;
-	if (interval2 >= new_max) return StationID::Invalid(); // Only the two excluded stations in the map.
-	new_max -= interval2;
-	if (begin > begin2) {
-		std::swap(begin, begin2);
-		std::swap(end, end2);
-		std::swap(interval, interval2);
-	}
-	rand = RandomRange(new_max);
-	SharesMap::const_iterator it3 = this->shares.upper_bound(this->unrestricted);
-	if (rand < begin) {
-		it3 = this->shares.upper_bound(rand);
-	} else if (rand < begin2 - interval) {
-		it3 = this->shares.upper_bound(rand + interval);
-	} else {
-		it3 = this->shares.upper_bound(rand + interval + interval2);
-	}
-	assert(it3 != this->shares.end() && it3->first <= this->unrestricted);
-	return it3->second;
-}
-
-/**
- * Reduce all flows to minimum capacity so that they don't get in the way of
- * link usage statistics too much. Keep them around, though, to continue
- * routing any remaining cargo.
- */
-void FlowStat::Invalidate()
-{
-	assert(!this->shares.empty());
-	SharesMap new_shares;
-	uint i = 0;
-	for (const auto &it : this->shares) {
-		new_shares[++i] = it.second;
-		if (it.first == this->unrestricted) this->unrestricted = i;
-	}
-	this->shares.swap(new_shares);
-	assert(!this->shares.empty() && this->unrestricted <= (--this->shares.end())->first);
+	rttd_fs_append_share(RF(this), st.base(), flow, restricted);
 }
 
 /**
@@ -5101,47 +5066,7 @@ void FlowStat::Invalidate()
  */
 void FlowStat::ChangeShare(StationID st, int flow)
 {
-	/* We assert only before changing as afterwards the shares can actually
-	 * be empty. In that case the whole flow stat must be deleted then. */
-	assert(!this->shares.empty());
-
-	uint removed_shares = 0;
-	uint added_shares = 0;
-	uint last_share = 0;
-	SharesMap new_shares;
-	for (const auto &it : this->shares) {
-		if (it.second == st) {
-			if (flow < 0) {
-				uint share = it.first - last_share;
-				if (flow == INT_MIN || (uint)(-flow) >= share) {
-					removed_shares += share;
-					if (it.first <= this->unrestricted) this->unrestricted -= share;
-					if (flow != INT_MIN) flow += share;
-					last_share = it.first;
-					continue; // remove the whole share
-				}
-				removed_shares += (uint)(-flow);
-			} else {
-				added_shares += (uint)(flow);
-			}
-			if (it.first <= this->unrestricted) this->unrestricted += flow;
-
-			/* If we don't continue above the whole flow has been added or
-			 * removed. */
-			flow = 0;
-		}
-		new_shares[it.first + added_shares - removed_shares] = it.second;
-		last_share = it.first;
-	}
-	if (flow > 0) {
-		new_shares[last_share + (uint)flow] = st;
-		if (this->unrestricted < last_share) {
-			this->ReleaseShare(st);
-		} else {
-			this->unrestricted += flow;
-		}
-	}
-	this->shares.swap(new_shares);
+	rttd_fs_change_share(RF(this), st.base(), flow);
 }
 
 /**
@@ -5151,28 +5076,7 @@ void FlowStat::ChangeShare(StationID st, int flow)
  */
 void FlowStat::RestrictShare(StationID st)
 {
-	assert(!this->shares.empty());
-	uint flow = 0;
-	uint last_share = 0;
-	SharesMap new_shares;
-	for (auto &it : this->shares) {
-		if (flow == 0) {
-			if (it.first > this->unrestricted) return; // Not present or already restricted.
-			if (it.second == st) {
-				flow = it.first - last_share;
-				this->unrestricted -= flow;
-			} else {
-				new_shares[it.first] = it.second;
-			}
-		} else {
-			new_shares[it.first - flow] = it.second;
-		}
-		last_share = it.first;
-	}
-	if (flow == 0) return;
-	new_shares[last_share + flow] = st;
-	this->shares.swap(new_shares);
-	assert(!this->shares.empty());
+	rttd_fs_restrict_share(RF(this), st.base());
 }
 
 /**
@@ -5182,52 +5086,161 @@ void FlowStat::RestrictShare(StationID st)
  */
 void FlowStat::ReleaseShare(StationID st)
 {
-	assert(!this->shares.empty());
-	uint flow = 0;
-	uint next_share = 0;
-	bool found = false;
-	for (SharesMap::reverse_iterator it(this->shares.rbegin()); it != this->shares.rend(); ++it) {
-		if (it->first < this->unrestricted) return; // Note: not <= as the share may hit the limit.
-		if (found) {
-			flow = next_share - it->first;
-			this->unrestricted += flow;
-			break;
-		} else {
-			if (it->first == this->unrestricted) return; // !found -> Limit not hit.
-			if (it->second == st) found = true;
-		}
-		next_share = it->first;
-	}
-	if (flow == 0) return;
-	SharesMap new_shares;
-	new_shares[flow] = st;
-	for (SharesMap::iterator it(this->shares.begin()); it != this->shares.end(); ++it) {
-		if (it->second != st) {
-			new_shares[flow + it->first] = it->second;
-		} else {
-			flow = 0;
-		}
-	}
-	this->shares.swap(new_shares);
-	assert(!this->shares.empty());
+	rttd_fs_release_share(RF(this), st.base());
 }
 
 /**
  * Scale all shares from link graph's runtime to monthly values.
- * @param runtime Time the link graph has been running without compression.
- * @pre runtime must be greater than 0 as we don't want infinite flow values.
+ * @param runtime Time the link graph has been running without compression, in scaled days.
  */
 void FlowStat::ScaleToMonthly(uint runtime)
 {
-	assert(runtime > 0);
-	SharesMap new_shares;
-	uint share = 0;
-	for (auto i : this->shares) {
-		share = std::max(share + 1, i.first * 30 / runtime);
-		new_shares[share] = i.second;
-		if (this->unrestricted == i.first) this->unrestricted = share;
-	}
-	this->shares.swap(new_shares);
+	rttd_fs_scale_to_monthly(RF(this), runtime);
+}
+
+/**
+ * Reduce all flows to minimum capacity so that they don't get in the way of
+ * link usage statistics too much. Keep them around, though, to continue
+ * routing any remaining cargo.
+ */
+void FlowStat::Invalidate()
+{
+	rttd_fs_invalidate(RF(this));
+}
+
+/**
+ * Swap the shares maps, and thus the content of this FlowStat with the other one.
+ * @param other FlowStat to swap with.
+ */
+void FlowStat::SwapShares(FlowStat &other)
+{
+	rttd_fs_swap_shares(RF(this), RF(&other));
+}
+
+/**
+ * Get a station a package can be routed to. This done by drawing a
+ * random number between 0 and sum_shares and then looking that up in
+ * the map with lower_bound. So each share gets selected with a
+ * probability dependent on its flow. Do include restricted flows here.
+ * @param is_restricted Output if a restricted flow was chosen.
+ * @return A station ID from the shares map.
+ */
+StationID FlowStat::GetViaWithRestricted(bool &is_restricted) const
+{
+	return StationID{rttd_fs_get_via_with_restricted(RF(this), &is_restricted)};
+}
+
+/**
+ * Get a station a package can be routed to. This done by drawing a
+ * random number between 0 and sum_shares and then looking that up in
+ * the map with lower_bound. So each share gets selected with a
+ * probability dependent on its flow. Don't include restricted flows.
+ * @return A station ID from the shares map.
+ */
+StationID FlowStat::GetVia() const
+{
+	return StationID{rttd_fs_get_via(RF(this))};
+}
+
+/**
+ * Get a station a package can be routed to, but exclude the given ones.
+ * @param excluded StationID not to be selected.
+ * @param excluded2 Another StationID not to be selected.
+ * @return A station ID from the shares map.
+ */
+StationID FlowStat::GetVia(StationID excluded, StationID excluded2) const
+{
+	return StationID{rttd_fs_get_via_excluding(RF(this), excluded.base(), excluded2.base())};
+}
+
+FlowStatCopy::FlowStatCopy(const FlowStat &original) : fs(rttd_fs_clone(RF(&original))) {}
+FlowStatCopy::~FlowStatCopy() { rttd_fs_free(this->fs); }
+
+FlowStatMap::FlowStatMap() : map(rttd_fsm_new()) {}
+FlowStatMap::FlowStatMap(const FlowStatMap &other) : map(rttd_fsm_clone(other.map)) {}
+FlowStatMap::FlowStatMap(FlowStatMap &&other) noexcept : map(other.map) { other.map = rttd_fsm_new(); }
+FlowStatMap::~FlowStatMap() { rttd_fsm_free(this->map); }
+
+FlowStatMap &FlowStatMap::operator=(const FlowStatMap &other)
+{
+	if (this != &other) rttd_fsm_assign(this->map, other.map);
+	return *this;
+}
+
+FlowStatMap &FlowStatMap::operator=(FlowStatMap &&other) noexcept
+{
+	std::swap(this->map, other.map);
+	return *this;
+}
+
+FlowStatMap::Entry FlowStatMap::Iterator::operator*() const
+{
+	uint16_t origin;
+	FlowStat *fs = CF(rttd_fsm_at(this->map, this->index, &origin));
+	return {StationID{origin}, *fs};
+}
+
+/** @return The number of origins with flows. */
+size_t FlowStatMap::size() const
+{
+	return rttd_fsm_size(this->map);
+}
+
+/** Remove all flows. */
+void FlowStatMap::clear()
+{
+	rttd_fsm_clear(this->map);
+}
+
+/**
+ * Get the flows from an origin.
+ * @param origin Origin station.
+ * @return The flows, or nullptr if there are none.
+ */
+FlowStat *FlowStatMap::find(StationID origin)
+{
+	return CF(rttd_fsm_find(this->map, origin.base()));
+}
+
+/**
+ * Get the flows from an origin.
+ * @param origin Origin station.
+ * @return The flows, or nullptr if there are none.
+ */
+const FlowStat *FlowStatMap::find(StationID origin) const
+{
+	return CF(rttd_fsm_find(this->map, origin.base()));
+}
+
+/**
+ * Remove the flows from an origin, if any.
+ * @param origin Origin station.
+ */
+void FlowStatMap::erase(StationID origin)
+{
+	rttd_fsm_erase(this->map, origin.base());
+}
+
+/**
+ * Add a flow statistic for an origin without one (like std::map::emplace).
+ * @param origin Origin station.
+ * @param via Next hop of the first share.
+ * @param flow Size of the first share.
+ * @param restricted If the first share is restricted.
+ * @return The (new or existing) flows from the origin.
+ */
+FlowStat &FlowStatMap::Emplace(StationID origin, StationID via, uint flow, bool restricted)
+{
+	return *CF(rttd_fsm_emplace(this->map, origin.base(), via.base(), flow, restricted));
+}
+
+/**
+ * Add the flows of origins not present yet from another map, taking them from it (it is left empty).
+ * @param other The flows to take.
+ */
+void FlowStatMap::InsertMissing(FlowStatMap &other)
+{
+	rttd_fsm_insert_missing(this->map, other.map);
 }
 
 /**
@@ -5238,13 +5251,7 @@ void FlowStat::ScaleToMonthly(uint runtime)
  */
 void FlowStatMap::AddFlow(StationID origin, StationID via, uint flow)
 {
-	FlowStatMap::iterator origin_it = this->find(origin);
-	if (origin_it == this->end()) {
-		this->emplace(origin, FlowStat(via, flow));
-	} else {
-		origin_it->second.ChangeShare(via, flow);
-		assert(!origin_it->second.GetShares()->empty());
-	}
+	rttd_fsm_add_flow(this->map, origin.base(), via.base(), flow);
 }
 
 /**
@@ -5257,16 +5264,7 @@ void FlowStatMap::AddFlow(StationID origin, StationID via, uint flow)
  */
 void FlowStatMap::PassOnFlow(StationID origin, StationID via, uint flow)
 {
-	FlowStatMap::iterator prev_it = this->find(origin);
-	if (prev_it == this->end()) {
-		FlowStat fs(via, flow);
-		fs.AppendShare(StationID::Invalid(), flow);
-		this->emplace(origin, fs);
-	} else {
-		prev_it->second.ChangeShare(via, flow);
-		prev_it->second.ChangeShare(StationID::Invalid(), flow);
-		assert(!prev_it->second.GetShares()->empty());
-	}
+	rttd_fsm_pass_on_flow(this->map, origin.base(), via.base(), flow);
 }
 
 /**
@@ -5275,21 +5273,7 @@ void FlowStatMap::PassOnFlow(StationID origin, StationID via, uint flow)
  */
 void FlowStatMap::FinalizeLocalConsumption(StationID self)
 {
-	for (auto &i : *this) {
-		FlowStat &fs = i.second;
-		uint local = fs.GetShare(StationID::Invalid());
-		if (local > INT_MAX) { // make sure it fits in an int
-			fs.ChangeShare(self, -INT_MAX);
-			fs.ChangeShare(StationID::Invalid(), -INT_MAX);
-			local -= INT_MAX;
-		}
-		fs.ChangeShare(self, -(int)local);
-		fs.ChangeShare(StationID::Invalid(), -(int)local);
-
-		/* If the local share is used up there must be a share for some
-		 * remote station. */
-		assert(!fs.GetShares()->empty());
-	}
+	rttd_fsm_finalize_local_consumption(this->map, self.base());
 }
 
 /**
@@ -5301,16 +5285,9 @@ void FlowStatMap::FinalizeLocalConsumption(StationID self)
 std::vector<StationID> FlowStatMap::DeleteFlows(StationID via)
 {
 	std::vector<StationID> ret;
-	for (FlowStatMap::iterator f_it = this->begin(); f_it != this->end();) {
-		FlowStat &s_flows = f_it->second;
-		s_flows.ChangeShare(via, INT_MIN);
-		if (s_flows.GetShares()->empty()) {
-			ret.push_back(f_it->first);
-			this->erase(f_it++);
-		} else {
-			++f_it;
-		}
-	}
+	rttd_fsm_delete_flows(this->map, via.base(), &ret, [](void *ctx, uint16_t origin) {
+		static_cast<std::vector<StationID> *>(ctx)->push_back(StationID{origin});
+	});
 	return ret;
 }
 
@@ -5320,9 +5297,7 @@ std::vector<StationID> FlowStatMap::DeleteFlows(StationID via)
  */
 void FlowStatMap::RestrictFlows(StationID via)
 {
-	for (auto &it : *this) {
-		it.second.RestrictShare(via);
-	}
+	rttd_fsm_restrict_flows(this->map, via.base());
 }
 
 /**
@@ -5331,9 +5306,7 @@ void FlowStatMap::RestrictFlows(StationID via)
  */
 void FlowStatMap::ReleaseFlows(StationID via)
 {
-	for (auto &it : *this) {
-		it.second.ReleaseShare(via);
-	}
+	rttd_fsm_release_flows(this->map, via.base());
 }
 
 /**
@@ -5342,11 +5315,7 @@ void FlowStatMap::ReleaseFlows(StationID via)
  */
 uint FlowStatMap::GetFlow() const
 {
-	uint ret = 0;
-	for (const auto &it : *this) {
-		ret += (--(it.second.GetShares()->end()))->first;
-	}
-	return ret;
+	return rttd_fsm_get_flow(this->map);
 }
 
 /**
@@ -5356,11 +5325,7 @@ uint FlowStatMap::GetFlow() const
  */
 uint FlowStatMap::GetFlowVia(StationID via) const
 {
-	uint ret = 0;
-	for (const auto &it : *this) {
-		ret += it.second.GetShare(via);
-	}
-	return ret;
+	return rttd_fsm_get_flow_via(this->map, via.base());
 }
 
 /**
@@ -5370,9 +5335,7 @@ uint FlowStatMap::GetFlowVia(StationID via) const
  */
 uint FlowStatMap::GetFlowFrom(StationID from) const
 {
-	FlowStatMap::const_iterator i = this->find(from);
-	if (i == this->end()) return 0;
-	return (--(i->second.GetShares()->end()))->first;
+	return rttd_fsm_get_flow_from(this->map, from.base());
 }
 
 /**
@@ -5383,9 +5346,7 @@ uint FlowStatMap::GetFlowFrom(StationID from) const
  */
 uint FlowStatMap::GetFlowFromVia(StationID from, StationID via) const
 {
-	FlowStatMap::const_iterator i = this->find(from);
-	if (i == this->end()) return 0;
-	return i->second.GetShare(via);
+	return rttd_fsm_get_flow_from_via(this->map, from.base(), via.base());
 }
 
 /** @copydoc CheckBuildAboveProc */

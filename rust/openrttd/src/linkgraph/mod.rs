@@ -13,7 +13,6 @@
 //! into a job, runs it in a thread and merges the planned flows into the stations when the job is joined; the
 //! calculation in between is done here on a flat copy.
 
-pub mod flowstat;
 pub mod graph;
 pub mod job;
 pub mod refresh;

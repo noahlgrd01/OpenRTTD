@@ -10,7 +10,7 @@
 //! The calculation of a link graph job: demands, the two passes of the multi-commodity flow solver and the flow
 //! mapper, in the order of `LinkGraphSchedule`'s handlers.
 
-use super::flowstat::{FlowStatMap, add_flow, finalize_local_consumption, pass_on_flow};
+use crate::station::flows::FlowStatMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -75,8 +75,8 @@ pub struct LgJobOutput {
     pub ctx: *mut std::ffi::c_void,
     /// The planned flow over edge `edge` (index among the node's edges) of `node`.
     pub edge_flow: unsafe extern "C" fn(ctx: *mut std::ffi::c_void, node: u16, edge: u32, flow: u32),
-    /// A flow statistic of `node`: cargo from `origin`, shares with cumulative keys.
-    pub flow_stat: unsafe extern "C" fn(ctx: *mut std::ffi::c_void, node: u16, origin: u16, unrestricted: u32, keys: *const u32, vias: *const u16, count: u32),
+    /// The flow statistics of `node` (`NodeAnnotation::flows`), replaced by the planned ones.
+    pub node_flows: unsafe extern "C" fn(ctx: *mut std::ffi::c_void, node: u16) -> *mut FlowStatMap,
 }
 
 /// `Path`: a leg of a path, in an arena; parents are arena indices.
@@ -328,8 +328,8 @@ impl Job {
         let n = &self.nodes[node as usize];
         match kind {
             Annotation::Distance => n.edge_dest.clone(),
-            Annotation::Capacity => match n.flows.get(&self.nodes[source as usize].station) {
-                Some(fs) => fs.shares.values().map(|&st| station_to_node[st as usize]).collect(),
+            Annotation::Capacity => match n.flows.get(self.nodes[source as usize].station) {
+                Some(fs) => fs.shares.iter().map(|s| station_to_node[s.via as usize]).collect(),
                 None => Vec::new(),
             },
         }
@@ -637,19 +637,19 @@ impl Job {
                 let origin = self.nodes[p.origin as usize].station;
                 debug_assert!(prev != via && via != origin);
                 // All of the flow is marked for local consumption at the node.
-                add_flow(&mut self.nodes[p.node as usize].flows, origin, via, p.flow);
+                self.nodes[p.node as usize].flows.add_flow(origin, via, p.flow);
                 if prev != origin {
                     // Pass some of the flow marked for local consumption at prev on.
-                    pass_on_flow(&mut self.nodes[node_id].flows, origin, via, p.flow);
+                    self.nodes[node_id].flows.pass_on_flow(origin, via, p.flow);
                 } else {
                     // Prev is the origin: simply add the flow.
-                    add_flow(&mut self.nodes[node_id].flows, origin, via, p.flow);
+                    self.nodes[node_id].flows.add_flow(origin, via, p.flow);
                 }
             }
         }
         for node in &mut self.nodes {
             // Remove the local consumption shares marked as invalid.
-            finalize_local_consumption(&mut node.flows, node.station);
+            node.flows.finalize_local_consumption(node.station);
             if let Some(runtime) = scale_runtime {
                 // Scale by the time the graph has been running without being compressed.
                 for fs in node.flows.values_mut() {
@@ -805,7 +805,7 @@ pub fn run_job(input: &LgJobInput, output: &LgJobOutput) -> bool {
                 station: x.station,
                 undelivered_supply: x.supply,
                 paths: VecDeque::new(),
-                flows: FlowStatMap::new(),
+                flows: FlowStatMap::default(),
                 edge_dest: edges.iter().map(|e| e.dest).collect(),
                 edge_capacity: edges.iter().map(|e| e.capacity).collect(),
                 edge_travel_time_sum: edges.iter().map(|e| e.travel_time_sum).collect(),
@@ -850,20 +850,13 @@ pub fn run_job(input: &LgJobInput, output: &LgJobOutput) -> bool {
     }
     job.map_flows(Some(input.scale_runtime));
 
-    let mut keys = Vec::new();
-    let mut vias = Vec::new();
-    for (i, node) in job.nodes.iter().enumerate() {
+    for (i, node) in job.nodes.iter_mut().enumerate() {
         for (e, &flow) in node.edge_flow.iter().enumerate() {
-            // SAFETY: the callback and its context are given by C++ for this call.
+            // SAFETY: the callbacks and their context are given by C++ for this call.
             unsafe { (output.edge_flow)(output.ctx, i as u16, e as u32, flow) };
         }
-        for (&origin, fs) in &node.flows {
-            keys.clear();
-            vias.clear();
-            keys.extend(fs.shares.keys().copied());
-            vias.extend(fs.shares.values().copied());
-            unsafe { (output.flow_stat)(output.ctx, i as u16, origin, fs.unrestricted, keys.as_ptr(), vias.as_ptr(), keys.len() as u32) };
-        }
+        let flows = unsafe { &mut *(output.node_flows)(output.ctx, i as u16) };
+        *flows = std::mem::take(&mut node.flows);
     }
     true
 }

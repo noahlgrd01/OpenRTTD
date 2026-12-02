@@ -1540,7 +1540,7 @@ struct StationViewWindow : public Window {
 			StationID from = it.first;
 			CargoDataEntry &source_entry = entry.InsertOrRetrieve(from);
 			uint32_t prev_count = 0;
-			for (const auto &flow_it : *it.second.GetShares()) {
+			for (const auto &flow_it : it.second.GetShares()) {
 				StationID via = flow_it.second;
 				CargoDataEntry &via_entry = source_entry.InsertOrRetrieve(via);
 				if (via == this->window_number) {
@@ -1570,13 +1570,12 @@ struct StationViewWindow : public Window {
 
 			CargoDataEntry tmp;
 			const FlowStatMap &flowmap = ge.GetData().flows;
-			FlowStatMap::const_iterator map_it = flowmap.find(source);
-			if (map_it != flowmap.end()) {
-				const FlowStat::SharesMap *shares = map_it->second.GetShares();
+			const FlowStat *flows = flowmap.find(source);
+			if (flows != nullptr) {
 				uint32_t prev_count = 0;
-				for (FlowStat::SharesMap::const_iterator i = shares->begin(); i != shares->end(); ++i) {
-					tmp.InsertOrRetrieve(i->second).Update(i->first - prev_count);
-					prev_count = i->first;
+				for (const FlowShare &share : flows->GetShares()) {
+					tmp.InsertOrRetrieve(share.second).Update(share.first - prev_count);
+					prev_count = share.first;
 				}
 			}
 
@@ -1621,11 +1620,11 @@ struct StationViewWindow : public Window {
 	void BuildFlowList(CargoType cargo, const FlowStatMap &flows, CargoDataEntry *entry)
 	{
 		const CargoDataEntry *source_dest = this->cached_destinations.Retrieve(cargo);
-		for (FlowStatMap::const_iterator it = flows.begin(); it != flows.end(); ++it) {
-			StationID from = it->first;
+		for (const auto &it : flows) {
+			StationID from = it.first;
 			const CargoDataEntry *source_entry = source_dest->Retrieve(from);
-			const FlowStat::SharesMap *shares = it->second.GetShares();
-			for (FlowStat::SharesMap::const_iterator flow_it = shares->begin(); flow_it != shares->end(); ++flow_it) {
+			for (const FlowShare &flow : it.second.GetShares()) {
+				const FlowShare *flow_it = &flow;
 				const CargoDataEntry *via_entry = source_entry->Retrieve(flow_it->second);
 				for (CargoDataSet::iterator dest_it = via_entry->Begin(); dest_it != via_entry->End(); ++dest_it) {
 					CargoDataEntry &dest_entry = **dest_it;
