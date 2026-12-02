@@ -239,6 +239,12 @@ public:
 	inline TimerGameEconomy::Date LastCompression() const { return this->last_compression; }
 
 	/**
+	 * Get the Rust storage of the nodes and edges.
+	 * @return The graph.
+	 */
+	inline RttdLinkGraph *Rust() { return this->nodes; }
+
+	/**
 	 * Get the cargo type this component's link graph refers to.
 	 * @return Cargo type.
 	 */

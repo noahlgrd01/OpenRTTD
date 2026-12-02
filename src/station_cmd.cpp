@@ -3933,6 +3933,100 @@ static bool StationHandleBigTick(BaseStation *st)
 	return true;
 }
 
+/* RerouteCargo, DeleteStaleLinks, IncreaseStats, MoveGoodsToStation and UpdateStationWaiting are in Rust:
+ * rust/openrttd/src/station/links.rs. */
+
+static RttdGoods *RG(GoodsEntry &ge) { return reinterpret_cast<RttdGoods *>(&ge); }
+static GoodsEntry &GG(RttdGoods *ge) { return *reinterpret_cast<GoodsEntry *>(ge); }
+
+static const struct StationLinksInit {
+	StationLinksInit()
+	{
+		rttd_station_links_init({
+			[](uint16_t station, uint8_t cargo) { return RG(Station::Get(station)->goods[cargo]); },
+			[](uint16_t station) { return Station::Get(station)->xy.base(); },
+			[](RttdGoods *ge) { return GG(ge).GetOrCreateData().cargo.Raw(); },
+			[](RttdGoods *ge) { return GG(ge).GetData().flows.Rust(); },
+			[](uint8_t cargo) -> uint16_t {
+				if (!LinkGraph::CanAllocateItem()) {
+					Debug(Facility::Misc, Severity::Critical, "Can't allocate link graph");
+					return LinkGraphID::Invalid().base();
+				}
+				LinkGraph *lg = LinkGraph::Create(static_cast<CargoType>(cargo));
+				LinkGraphSchedule::instance.Queue(lg);
+				return lg->index.base();
+			},
+			[](uint16_t id) -> RttdLinkGraph * {
+				LinkGraph *lg = LinkGraph::GetIfValid(id);
+				return lg == nullptr ? nullptr : lg->Rust();
+			},
+			[](uint16_t lg, uint16_t station) -> uint16_t { return LinkGraph::Get(lg)->AddNode(Station::Get(station)); },
+			[](uint16_t lg, uint16_t other) {
+				LinkGraph *lg2 = LinkGraph::Get(other);
+				LinkGraphSchedule::instance.Dequeue(lg2);
+				LinkGraph::Get(lg)->Merge(lg2); // Updates GoodsEntries of lg2
+			},
+			[](uint16_t lg) { return LinkGraph::Get(lg)->LastCompression().base(); },
+			[](uint16_t lg) { LinkGraph::Get(lg)->Compress(); },
+			[](uint8_t cargo) { return _settings_game.linkgraph.GetDistributionType(static_cast<CargoType>(cargo)) == DistributionType::Manual; },
+			[](uint16_t from, uint16_t to, void *ctx, void (*push)(void *, void *)) {
+				for (const OrderList *l : OrderList::Iterate()) {
+					bool found_from = false;
+					bool found_to = false;
+					for (const Order &order : l->GetOrders()) {
+						if (!order.IsType(OT_GOTO_STATION) && !order.IsType(OT_IMPLICIT)) continue;
+						if (order.GetDestination() == from) {
+							found_from = true;
+							if (found_to) break;
+						} else if (order.GetDestination() == to) {
+							found_to = true;
+							if (found_from) break;
+						}
+					}
+					if (!found_to || !found_from) continue;
+					push(ctx, l->GetFirstSharedVehicle());
+				}
+			},
+			[](void *veh) {
+				Vehicle *v = static_cast<Vehicle *>(veh);
+				/* Do not refresh links of vehicles that have been stopped in depot for a long time. */
+				if (!v->IsStoppedInDepot() || TimerGameEconomy::date - v->date_of_last_service <= LinkGraph::STALE_LINK_DEPOT_TIMEOUT) {
+					LinkRefresher::Run(v, false); // Don't allow merging. Otherwise lg might get deleted.
+				}
+			},
+			[](void *v) -> void * { return static_cast<Vehicle *>(v)->NextShared(); },
+			[](uint16_t station, uint8_t cargo, uint16_t avoid, uint16_t avoid2, const RttdGoods *ge) {
+				for (Vehicle *v : Station::Get(station)->loading_vehicles) {
+					for (Vehicle *u = v; u != nullptr; u = u->Next()) {
+						if (u->cargo_type != cargo) continue;
+						u->cargo.Reroute(UINT_MAX, &u->cargo, StationID{avoid}, StationID{avoid2}, reinterpret_cast<const GoodsEntry *>(ge));
+					}
+				}
+			},
+			[]() { return CargoPacket::CanAllocateItem(); },
+			[](uint16_t station, uint16_t amount, uint16_t source_id, uint8_t source_type) {
+				return CargoPacket::Create(StationID{station}, amount, Source{source_id, static_cast<SourceType>(source_type)});
+			},
+			[](void *s, uint8_t c, bool first_rating) {
+				CargoType cargo = static_cast<CargoType>(c);
+				Station *st = static_cast<Station *>(s);
+				if (first_rating) InvalidateWindowData(WindowClass::StationList, st->owner);
+
+				TriggerStationRandomisation(st, st->xy, StationRandomTrigger::NewCargo, cargo);
+				TriggerStationAnimation(st, st->xy, StationAnimationTrigger::NewCargo, cargo);
+				TriggerAirportAnimation(st, AirportAnimationTrigger::NewCargo, cargo);
+				TriggerRoadStopRandomisation(st, st->xy, StationRandomTrigger::NewCargo, cargo);
+				TriggerRoadStopAnimation(st, st->xy, StationAnimationTrigger::NewCargo, cargo);
+
+				SetWindowDirty(WindowClass::StationView, st->index);
+				st->MarkTilesDirty(true);
+			},
+			reinterpret_cast<const int32_t *>(&TimerGameEconomy::date),
+			&_settings_game.order.selectgoods,
+		});
+	}
+} _station_links_init;
+
 /**
  * Reroute cargo of type c at station st or in any vehicles unloading there.
  * Make sure the cargo's new next hop is neither "avoid" nor "avoid2".
@@ -3943,115 +4037,18 @@ static bool StationHandleBigTick(BaseStation *st)
  */
 void RerouteCargo(Station *st, CargoType cargo, StationID avoid, StationID avoid2)
 {
-	GoodsEntry &ge = st->goods[cargo];
-
-	/* Reroute cargo in station. */
-	if (ge.HasData()) ge.GetData().cargo.Reroute(UINT_MAX, &ge.GetData().cargo, avoid, avoid2, &ge);
-
-	/* Reroute cargo staged to be transferred. */
-	for (Vehicle *v : st->loading_vehicles) {
-		for (Vehicle *u = v; u != nullptr; u = u->Next()) {
-			if (u->cargo_type != cargo) continue;
-			u->cargo.Reroute(UINT_MAX, &u->cargo, avoid, avoid2, &ge);
-		}
-	}
+	rttd_station_reroute_cargo(st->index.base(), cargo, avoid.base(), avoid2.base());
 }
 
 /**
  * Check all next hops of cargo packets in this station for existence of a
  * a valid link they may use to travel on. Reroute any cargo not having a valid
- * link and remove timed out links found like this from the linkgraph. We're
- * not all links here as that is expensive and useless. A link no one is using
- * doesn't hurt either.
+ * link and remove timed out links found like this from the linkgraph.
  * @param from Station to check.
  */
 void DeleteStaleLinks(Station *from)
 {
-	for (CargoType cargo : EnumRange(NUM_CARGO)) {
-		const bool auto_distributed = (_settings_game.linkgraph.GetDistributionType(cargo) != DistributionType::Manual);
-		GoodsEntry &ge = from->goods[cargo];
-		LinkGraph *lg = LinkGraph::GetIfValid(ge.link_graph);
-		if (lg == nullptr) continue;
-		std::vector<NodeID> to_remove{};
-		/* Refreshing links below can insert edges into this node: the edges are visited by index, up to the count
-		 * at the start. */
-		const size_t num_edges = (*lg)[ge.node].Edges().size();
-		for (size_t edge_index = 0; edge_index < num_edges; ++edge_index) {
-			auto edge_ref = [&]() -> Edge & { return (*lg)[ge.node].Edges()[edge_index]; };
-			Station *to = Station::Get((*lg)[edge_ref().dest_node].station);
-			assert(to->goods[cargo].node == edge_ref().dest_node);
-			assert(TimerGameEconomy::date >= edge_ref().LastUpdate());
-			auto timeout = TimerGameEconomy::Date(LinkGraph::MIN_TIMEOUT_DISTANCE + (DistanceManhattan(from->xy, to->xy) >> 3));
-			if (TimerGameEconomy::date - edge_ref().LastUpdate() > timeout) {
-				bool updated = false;
-
-				if (auto_distributed) {
-					/* Have all vehicles refresh their next hops before deciding to
-					 * remove the node. */
-					std::vector<Vehicle *> vehicles;
-					for (const OrderList *l : OrderList::Iterate()) {
-						bool found_from = false;
-						bool found_to = false;
-						for (const Order &order : l->GetOrders()) {
-							if (!order.IsType(OT_GOTO_STATION) && !order.IsType(OT_IMPLICIT)) continue;
-							if (order.GetDestination() == from->index) {
-								found_from = true;
-								if (found_to) break;
-							} else if (order.GetDestination() == to->index) {
-								found_to = true;
-								if (found_from) break;
-							}
-						}
-						if (!found_to || !found_from) continue;
-						vehicles.push_back(l->GetFirstSharedVehicle());
-					}
-
-					auto iter = vehicles.begin();
-					while (iter != vehicles.end()) {
-						Vehicle *v = *iter;
-						/* Do not refresh links of vehicles that have been stopped in depot for a long time. */
-						if (!v->IsStoppedInDepot() || TimerGameEconomy::date - v->date_of_last_service <= LinkGraph::STALE_LINK_DEPOT_TIMEOUT) {
-							LinkRefresher::Run(v, false); // Don't allow merging. Otherwise lg might get deleted.
-						}
-						if (edge_ref().LastUpdate() == TimerGameEconomy::date) {
-							updated = true;
-							break;
-						}
-
-						Vehicle *next_shared = v->NextShared();
-						if (next_shared) {
-							*iter = next_shared;
-							++iter;
-						} else {
-							iter = vehicles.erase(iter);
-						}
-
-						if (iter == vehicles.end()) iter = vehicles.begin();
-					}
-				}
-
-				if (!updated) {
-					/* If it's still considered dead remove it. */
-					to_remove.emplace_back(to->goods[cargo].node);
-					if (ge.HasData()) ge.GetData().flows.DeleteFlows(to->index);
-					RerouteCargo(from, cargo, to->index, from->index);
-				}
-			} else if (edge_ref().last_unrestricted_update != EconomyTime::INVALID_DATE && TimerGameEconomy::date - edge_ref().last_unrestricted_update > timeout) {
-				edge_ref().Restrict();
-				if (ge.HasData()) ge.GetData().flows.RestrictFlows(to->index);
-				RerouteCargo(from, cargo, to->index, from->index);
-			} else if (edge_ref().last_restricted_update != EconomyTime::INVALID_DATE && TimerGameEconomy::date - edge_ref().last_restricted_update > timeout) {
-				edge_ref().Release();
-			}
-		}
-		/* Remove dead edges. */
-		for (NodeID r : to_remove) (*lg)[ge.node].RemoveEdge(r);
-
-		assert(TimerGameEconomy::date >= lg->LastCompression());
-		if (TimerGameEconomy::date - lg->LastCompression() > LinkGraph::COMPRESSION_INTERVAL) {
-			lg->Compress();
-		}
-	}
+	rttd_station_delete_stale_links(from->index.base());
 }
 
 /**
@@ -4066,48 +4063,7 @@ void DeleteStaleLinks(Station *from)
  */
 void IncreaseStats(Station *st, CargoType cargo, StationID next_station_id, uint capacity, uint usage, uint32_t time, EdgeUpdateModes modes)
 {
-	GoodsEntry &ge1 = st->goods[cargo];
-	Station *st2 = Station::Get(next_station_id);
-	GoodsEntry &ge2 = st2->goods[cargo];
-	LinkGraph *lg = nullptr;
-	if (ge1.link_graph == LinkGraphID::Invalid()) {
-		if (ge2.link_graph == LinkGraphID::Invalid()) {
-			if (LinkGraph::CanAllocateItem()) {
-				lg = LinkGraph::Create(cargo);
-				LinkGraphSchedule::instance.Queue(lg);
-				ge2.link_graph = lg->index;
-				ge2.node = lg->AddNode(st2);
-			} else {
-				Debug(Facility::Misc, Severity::Critical, "Can't allocate link graph");
-			}
-		} else {
-			lg = LinkGraph::Get(ge2.link_graph);
-		}
-		if (lg) {
-			ge1.link_graph = lg->index;
-			ge1.node = lg->AddNode(st);
-		}
-	} else if (ge2.link_graph == LinkGraphID::Invalid()) {
-		lg = LinkGraph::Get(ge1.link_graph);
-		ge2.link_graph = lg->index;
-		ge2.node = lg->AddNode(st2);
-	} else {
-		lg = LinkGraph::Get(ge1.link_graph);
-		if (ge1.link_graph != ge2.link_graph) {
-			LinkGraph *lg2 = LinkGraph::Get(ge2.link_graph);
-			if (lg->Size() < lg2->Size()) {
-				LinkGraphSchedule::instance.Dequeue(lg);
-				lg2->Merge(lg); // Updates GoodsEntries of lg
-				lg = lg2;
-			} else {
-				LinkGraphSchedule::instance.Dequeue(lg2);
-				lg->Merge(lg2); // Updates GoodsEntries of lg2
-			}
-		}
-	}
-	if (lg != nullptr) {
-		(*lg)[ge1.node].UpdateEdge(ge2.node, capacity, usage, time, modes);
-	}
+	rttd_station_increase_stats(st->index.base(), cargo, next_station_id.base(), capacity, usage, time, modes.base());
 }
 
 /**
@@ -4300,57 +4256,6 @@ void ModifyStationRatingAround(TileIndex tile, Owner owner, int amount, uint rad
 	});
 }
 
-static uint UpdateStationWaiting(Station *st, CargoType cargo, uint amount, Source source)
-{
-	/* We can't allocate a CargoPacket? Then don't do anything
-	 * at all; i.e. just discard the incoming cargo. */
-	if (!CargoPacket::CanAllocateItem()) return 0;
-
-	GoodsEntry &ge = st->goods[cargo];
-	amount += ge.amount_fract;
-	ge.amount_fract = GB(amount, 0, 8);
-
-	amount >>= 8;
-	/* No new "real" cargo item yet. */
-	if (amount == 0) return 0;
-
-	/* Track amount supplied to the station. */
-	ge.GetOrCreateHistory().supply += amount;
-
-	StationID next = ge.GetVia(st->index);
-	ge.GetOrCreateData().cargo.Append(CargoPacket::Create(st->index, amount, source), next);
-	LinkGraph *lg = nullptr;
-	if (ge.link_graph == LinkGraphID::Invalid()) {
-		if (LinkGraph::CanAllocateItem()) {
-			lg = LinkGraph::Create(cargo);
-			LinkGraphSchedule::instance.Queue(lg);
-			ge.link_graph = lg->index;
-			ge.node = lg->AddNode(st);
-		} else {
-			Debug(Facility::Misc, Severity::Critical, "Can't allocate link graph");
-		}
-	} else {
-		lg = LinkGraph::Get(ge.link_graph);
-	}
-	if (lg != nullptr) (*lg)[ge.node].UpdateSupply(amount);
-
-	if (!ge.HasRating()) {
-		InvalidateWindowData(WindowClass::StationList, st->owner);
-		ge.status.Set(GoodsEntry::State::Rating);
-	}
-
-	TriggerStationRandomisation(st, st->xy, StationRandomTrigger::NewCargo, cargo);
-	TriggerStationAnimation(st, st->xy, StationAnimationTrigger::NewCargo, cargo);
-	TriggerAirportAnimation(st, AirportAnimationTrigger::NewCargo, cargo);
-	TriggerRoadStopRandomisation(st, st->xy, StationRandomTrigger::NewCargo, cargo);
-	TriggerRoadStopAnimation(st, st->xy, StationAnimationTrigger::NewCargo, cargo);
-
-
-	SetWindowDirty(WindowClass::StationView, st->index);
-	st->MarkTilesDirty(true);
-	return amount;
-}
-
 static bool IsUniqueStationName(const std::string &name)
 {
 	for (const Station *st : Station::Iterate()) {
@@ -4480,110 +4385,18 @@ const StationList &StationFinder::GetStations()
 }
 
 
-static bool CanMoveGoodsToStation(const Station *st, CargoType cargo)
-{
-	/* Is the station reserved exclusively for somebody else? */
-	if (st->owner != OWNER_NONE && st->town->exclusive_counter > 0 && st->town->exclusivity != st->owner) return false;
-
-	/* Lowest possible rating, better not to give cargo anymore. */
-	if (st->goods[cargo].rating == 0) return false;
-
-	/* Selectively servicing stations, and not this one. */
-	if (_settings_game.order.selectgoods && !st->goods[cargo].HasVehicleEverTriedLoading()) return false;
-
-	if (IsCargoInClass(cargo, CargoClass::Passengers)) {
-		/* Passengers are never served by just a truck stop. */
-		if (st->facilities == StationFacility::TruckStop) return false;
-	} else {
-		/* Non-passengers are never served by just a bus stop. */
-		if (st->facilities == StationFacility::BusStop) return false;
-	}
-	return true;
-}
-
 uint MoveGoodsToStation(CargoType cargo, uint amount, Source source, const StationList &all_stations, Owner exclusivity)
 {
-	/* Return if nothing to do. Also the rounding below fails for 0. */
-	if (all_stations.empty()) return 0;
-	if (amount == 0) return 0;
-
-	Station *first_station = nullptr;
-	typedef std::pair<Station *, uint> StationInfo;
-	std::vector<StationInfo> used_stations;
-
+	/* The choice of the stations and the split of the cargo are in Rust: rust/openrttd/src/station/links.rs. */
+	std::vector<RttdMoveStation> stations;
+	stations.reserve(all_stations.size());
 	for (Station *st : all_stations) {
-		if (exclusivity != INVALID_OWNER && exclusivity != st->owner) continue;
-		if (!CanMoveGoodsToStation(st, cargo)) continue;
-
-		/* Avoid allocating a vector if there is only one station to significantly
-		 * improve performance in this common case. */
-		if (first_station == nullptr) {
-			first_station = st;
-			continue;
-		}
-		if (used_stations.empty()) {
-			used_stations.reserve(2);
-			used_stations.emplace_back(first_station, 0);
-		}
-		used_stations.emplace_back(st, 0);
-	}
-
-	/* no stations around at all? */
-	if (first_station == nullptr) return 0;
-
-	if (used_stations.empty()) {
-		/* only one station around */
-		amount *= first_station->goods[cargo].rating + 1;
-		return UpdateStationWaiting(first_station, cargo, amount, source);
-	}
-
-	TypedIndexContainer<std::array<uint32_t, OWNER_END.base()>, Owner> company_best = {};  // best rating for each company, including OWNER_NONE
-	TypedIndexContainer<std::array<uint32_t, OWNER_END.base()>, Owner> company_sum = {};   // sum of ratings for each company
-	uint best_rating = 0;
-	uint best_sum = 0;  // sum of best ratings for each company
-
-	for (auto &p : used_stations) {
-		auto owner = p.first->owner;
-		auto rating = p.first->goods[cargo].rating;
-		if (rating > company_best[owner]) {
-			best_sum += rating - company_best[owner];  // it's usually faster than iterating companies later
-			company_best[owner] = rating;
-			if (rating > best_rating) best_rating = rating;
-		}
-		company_sum[owner] += rating;
-	}
-
-	/* From now we'll calculate with fractional cargo amounts.
-	 * First determine how much cargo we really have. */
-	amount *= best_rating + 1;
-
-	uint moving = 0;
-	for (auto &p : used_stations) {
-		Owner owner = p.first->owner;
-		/* Multiply the amount by (company best / sum of best for each company) to get cargo allocated to a company
-		 * and by (station rating / sum of ratings in a company) to get the result for a single station. */
-		p.second = amount * company_best[owner] * p.first->goods[cargo].rating / best_sum / company_sum[owner];
-		moving += p.second;
-	}
-
-	/* If there is some cargo left due to rounding issues distribute it among the best rated stations. */
-	if (amount > moving) {
-		std::stable_sort(used_stations.begin(), used_stations.end(), [cargo](const StationInfo &a, const StationInfo &b) {
-			return b.first->goods[cargo].rating < a.first->goods[cargo].rating;
+		stations.push_back({
+			st, RG(st->goods[0]), st->index.base(), st->owner.base(), st->facilities.base(),
+			st->owner != OWNER_NONE && st->town->exclusive_counter > 0 && st->town->exclusivity != st->owner,
 		});
-
-		assert(amount - moving <= used_stations.size());
-		for (uint i = 0; i < amount - moving; i++) {
-			used_stations[i].second++;
-		}
 	}
-
-	uint moved = 0;
-	for (auto &p : used_stations) {
-		moved += UpdateStationWaiting(p.first, cargo, p.second, source);
-	}
-
-	return moved;
+	return rttd_station_move_goods(cargo, amount, source.id, to_underlying(source.type), stations.data(), stations.size(), exclusivity.base(), IsCargoInClass(cargo, CargoClass::Passengers));
 }
 
 void UpdateStationDockingTiles(Station *st)

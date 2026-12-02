@@ -616,4 +616,50 @@ extern "C" {
 	void rttd_station_tick(const RttdTickStation *st);
 }
 
+
+/* Station cargo and link handling (rust/openrttd/src/station/links.rs). */
+struct RttdFlowStatMap;
+struct RttdStationCargoList;
+struct CargoPacket;
+/** What the station cargo and link handling needs from C++ (station::links::LinksHost). */
+struct RttdLinksHost {
+	RttdGoods *(*station_goods)(uint16_t station, uint8_t cargo);
+	uint32_t (*station_xy)(uint16_t station);
+	RttdStationCargoList *(*create_data)(RttdGoods *ge);
+	RttdFlowStatMap *(*goods_flows)(RttdGoods *ge);
+	uint16_t (*lg_create)(uint8_t cargo);
+	RttdLinkGraph *(*lg_graph)(uint16_t lg);
+	uint16_t (*lg_add_node)(uint16_t lg, uint16_t station);
+	void (*lg_merge)(uint16_t lg, uint16_t other);
+	int32_t (*lg_last_compression)(uint16_t lg);
+	void (*lg_compress)(uint16_t lg);
+	bool (*manual_distribution)(uint8_t cargo);
+	void (*stale_link_vehicles)(uint16_t from, uint16_t to, void *ctx, void (*push)(void *ctx, void *v));
+	void (*refresh_vehicle)(void *v);
+	void *(*next_shared)(void *v);
+	void (*reroute_loading)(uint16_t station, uint8_t cargo, uint16_t avoid, uint16_t avoid2, const RttdGoods *ge);
+	bool (*can_allocate_packet)();
+	CargoPacket *(*create_packet)(uint16_t station, uint16_t amount, uint16_t source_id, uint8_t source_type);
+	void (*new_cargo)(void *st, uint8_t cargo, bool first_rating);
+	const int32_t *date;
+	const bool *selectgoods;
+};
+/** A station that may receive cargo (station::links::MoveStation). */
+struct RttdMoveStation {
+	void *st;
+	RttdGoods *goods;
+	uint16_t index;
+	uint8_t owner;
+	uint8_t facilities;
+	bool exclusive_other;
+};
+
+extern "C" {
+	void rttd_station_links_init(RttdLinksHost h);
+	void rttd_station_reroute_cargo(uint16_t station, uint8_t cargo, uint16_t avoid, uint16_t avoid2);
+	void rttd_station_delete_stale_links(uint16_t station);
+	void rttd_station_increase_stats(uint16_t station, uint8_t cargo, uint16_t next, uint32_t capacity, uint32_t usage, uint32_t time, uint8_t modes);
+	uint32_t rttd_station_move_goods(uint8_t cargo, uint32_t amount, uint16_t source_id, uint8_t source_type, const RttdMoveStation *stations, size_t n, uint8_t exclusivity, bool passengers);
+}
+
 #endif /* RTTD_FFI_H */
