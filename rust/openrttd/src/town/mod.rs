@@ -13,3 +13,4 @@
 #![allow(clippy::deref_addrof)]
 
 pub mod growth;
+pub mod houses;

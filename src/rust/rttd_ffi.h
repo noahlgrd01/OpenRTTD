@@ -410,4 +410,47 @@ extern "C" {
 	bool rttd_town_grow(const RttdGrowthTown *t, uint8_t modes);
 }
 
+/* rust/openrttd/src/town/houses.rs */
+/** The properties of a house spec used to choose houses (town::houses::HouseInfo). */
+struct RttdHouseInfo {
+	int32_t min_year;
+	int32_t max_year;
+	uint16_t availability;
+	uint8_t building_flags;
+	uint8_t probability;
+	bool enabled;
+	bool overridden;
+	bool historical;
+	bool allow_construction_callback;
+};
+/** What the house placement needs from C++ (town::houses::HouseHost). */
+struct RttdHouseHost {
+	uint32_t (*num_houses)();
+	RttdHouseInfo (*house_info)(uint16_t house);
+	bool (*counter_full)(void *town, uint16_t house);
+	bool (*allow_construction)(void *town, uint16_t house, uint32_t tile, uint8_t random_bits);
+	void (*build_house)(void *town, uint32_t tile, uint16_t house, uint8_t random_bits);
+	bool (*landscape_clear_test)(uint32_t tile);
+	uint8_t (*highest_snow_line)();
+	const uint8_t *landscape;
+	const int32_t *calendar_year;
+	const bool *generating_world;
+	const uint8_t *game_mode;
+};
+/** The town a house is built for (town::houses::HouseTown). */
+struct RttdHouseTown {
+	void *town;
+	uint8_t *flags;
+	uint32_t squared_town_zone_radius[5];
+	uint32_t xy;
+	uint8_t layout;
+	uint8_t fund_buildings_months;
+};
+
+extern "C" {
+	void rttd_town_houses_init(RttdHouseHost h);
+	bool rttd_town_try_build_house(const RttdHouseTown *t, uint32_t tile, uint8_t modes);
+	uint16_t rttd_town_radius_group(const RttdHouseTown *t, uint32_t tile);
+}
+
 #endif /* RTTD_FFI_H */

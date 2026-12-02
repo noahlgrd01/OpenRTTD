@@ -148,7 +148,7 @@ fn host() -> &'static GrowthHost {
     unsafe { (*(&raw const HOST)).as_ref().expect("town growth host not initialised") }
 }
 
-fn map() -> &'static MapState {
+pub(super) fn map() -> &'static MapState {
     // SAFETY: the map is not resized while towns grow.
     unsafe { crate::map::map() }
 }
@@ -158,16 +158,16 @@ fn map_mut() -> &'static mut MapState {
     unsafe { &mut *(&raw mut crate::map::rttd_map) }
 }
 
-fn random() -> u32 {
+pub(super) fn random() -> u32 {
     // SAFETY: the live C++ generator, used from the game loop only.
     unsafe { (*host().random).next() }
 }
 
-fn random_range(limit: u32) -> u32 {
+pub(super) fn random_range(limit: u32) -> u32 {
     unsafe { (*host().random).next_limit(limit) }
 }
 
-fn chance16(a: u32, b: u32) -> bool {
+pub(super) fn chance16(a: u32, b: u32) -> bool {
     chance16i(a, b, random())
 }
 
@@ -183,7 +183,7 @@ macro_rules! call {
 }
 
 /// `TileAddXY` (no wrap check, as in C++).
-fn tile_add_xy(tile: TileIndex, x: i32, y: i32) -> TileIndex {
+pub(super) fn tile_add_xy(tile: TileIndex, x: i32, y: i32) -> TileIndex {
     let m = map();
     (tile as i32).wrapping_add(y.wrapping_mul(m.size_x as i32)).wrapping_add(x) as u32
 }
@@ -193,7 +193,7 @@ fn diagdir_offset(dir: u8) -> (i32, i32) {
 }
 
 /// `TileAddByDiagDir`.
-fn add_diagdir(tile: TileIndex, dir: u8) -> TileIndex {
+pub(super) fn add_diagdir(tile: TileIndex, dir: u8) -> TileIndex {
     let (x, y) = diagdir_offset(dir);
     tile_add_xy(tile, x, y)
 }
@@ -204,7 +204,7 @@ fn add_dir(tile: TileIndex, dir: usize) -> TileIndex {
     tile_add_xy(tile, x, y)
 }
 
-fn reverse_diagdir(d: u8) -> u8 {
+pub(super) fn reverse_diagdir(d: u8) -> u8 {
     d ^ 2
 }
 
@@ -261,7 +261,7 @@ fn complement_slope(s: u8) -> u8 {
     s ^ SLOPE_ELEVATED
 }
 
-fn tile_slope(tile: TileIndex) -> u8 {
+pub(super) fn tile_slope(tile: TileIndex) -> u8 {
     map().tile_slope_z(tile).0
 }
 
@@ -1041,7 +1041,7 @@ enum Growth {
 }
 
 /// `RoadTypesAllowHouseHere`: whether a surrounding road allows a house here (or there is no road around).
-fn road_types_allow_house_here(t: TileIndex) -> bool {
+pub(super) fn road_types_allow_house_here(t: TileIndex) -> bool {
     const TILES: [(i32, i32); 8] = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)];
     let m = map();
     let mut allow = false;

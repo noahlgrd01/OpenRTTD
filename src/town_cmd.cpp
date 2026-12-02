@@ -987,44 +987,6 @@ bool CheckTownRoadTypes()
 	return false;
 }
 
-/**
- * Checks whether at least one surrounding road allows to build a house here.
- *
- * @param t The tile where the house will be built.
- * @return true if at least one surrounding roadtype allows building houses here.
- */
-static inline bool RoadTypesAllowHouseHere(TileIndex t)
-{
-	static const TileIndexDiffC tiles[] = { {-1, -1}, {-1, 0}, {-1, 1}, {0, -1}, {0, 1}, {1, -1}, {1, 0}, {1, 1} };
-	bool allow = false;
-
-	for (const auto &ptr : tiles) {
-		TileIndex cur_tile = t + ToTileIndexDiff(ptr);
-		if (!IsValidTile(cur_tile)) continue;
-
-		if (!(IsTileType(cur_tile, TileType::Road) || IsAnyRoadStopTile(cur_tile))) continue;
-		allow = true;
-
-		RoadType road_rt = GetRoadTypeRoad(cur_tile);
-		if (road_rt != INVALID_ROADTYPE && !GetRoadTypeInfo(road_rt)->flags.Test(RoadTypeFlag::NoHouses)) return true;
-	}
-
-	/* If no road was found surrounding the tile we can allow building the house since there is
-	 * nothing which forbids it, if a road was found but the execution reached this point, then
-	 * all the found roads don't allow houses to be built */
-	return !allow;
-}
-
-/**
- * Check if the town is allowed to build roads.
- * @param modes The configuration of the town growth.
- * @return true If the town is allowed to build roads.
- */
-static inline bool TownAllowedToBuildRoads(TownExpandModes modes)
-{
-	return modes.Test(TownExpandMode::Roads);
-}
-
 /* Town growth is in Rust (rust/openrttd/src/town/growth.rs); these are its callbacks. */
 
 /** Build a road piece for the Rust town growth: 0 tests, 1 executes without building on water, 2 executes. */
@@ -1708,26 +1670,6 @@ Town *TryGenerateNamedTownAroundTile(TileIndex target_tile, TownSize size, bool 
 }
 
 /**
- * Returns the bit corresponding to the town zone of the specified tile.
- * @param t Town on which town zone is to be found.
- * @param tile TileIndex where town zone needs to be found.
- * @return the bit position of the given zone, as defined in HouseZones.
- */
-HouseZone GetTownRadiusGroup(const Town *t, TileIndex tile)
-{
-	uint dist = DistanceSquare(tile, t->xy);
-
-	if (t->fund_buildings_months != 0 && dist <= 25) return HouseZone::TownCentre;
-
-	HouseZone smallest = HouseZone::TownEdge;
-	for (HouseZone i : HZ_ZONE_ALL) {
-		if (dist < t->cache.squared_town_zone_radius[to_underlying(i)]) smallest = i;
-	}
-
-	return smallest;
-}
-
-/**
  * Clears tile and builds a house or house part.
  * @param tile The tile to build upon.
  * @param t The town which will own the house.
@@ -1779,196 +1721,6 @@ static void MakeTownHouse(TileIndex tile, Town *t, uint8_t counter, uint8_t stag
 
 
 /**
- * Check if a house can be built here, based on slope, whether there's a bridge above, and if we can clear the land.
- * @param tile The tile to check.
- * @param noslope Are foundations prohibited for this house?
- * @return true iff house can be built here.
- */
-static inline bool CanBuildHouseHere(TileIndex tile, bool noslope)
-{
-	/* cannot build on these slopes... */
-	Slope slope = GetTileSlope(tile);
-	if ((noslope && slope != SLOPE_FLAT) || IsSteepSlope(slope)) return false;
-
-	/* at least one RoadTypes allow building the house here? */
-	if (!RoadTypesAllowHouseHere(tile)) return false;
-
-	/* building under a bridge? */
-	if (IsBridgeAbove(tile)) return false;
-
-	/* can we clear the land? */
-	return Command<Commands::LandscapeClear>::Do({DoCommandFlag::Auto, DoCommandFlag::NoWater}, tile).Succeeded();
-}
-
-
-/**
- * Check if a tile where we want to build a multi-tile house has an appropriate max Z.
- * @param tile The tile to check.
- * @param z The max Z level to allow.
- * @param noslope Are foundations disallowed for this house?
- * @return true iff house can be built here.
- * @see CanBuildHouseHere()
- */
-static inline bool CheckBuildHouseSameZ(TileIndex tile, int z, bool noslope)
-{
-	if (!CanBuildHouseHere(tile, noslope)) return false;
-
-	/* if building on slopes is allowed, there will be flattening foundation (to tile max z) */
-	if (GetTileMaxZ(tile) != z) return false;
-
-	return true;
-}
-
-
-/**
- * Checks if a house of size 2x2 can be built at this tile.
- * @param tile The tile of the house's northernmost tile.
- * @param z The maximum tile z, so all tiles are the same height.
- * @param noslope Are foundations disallowed for this house?
- * @return true iff house can be built here.
- * @see CheckBuildHouseSameZ()
- */
-static bool CheckFree2x2Area(TileIndex tile, int z, bool noslope)
-{
-	/* we need to check this tile too because we can be at different tile now */
-	if (!CheckBuildHouseSameZ(tile, z, noslope)) return false;
-
-	for (DiagDirection d : EnumRange(DiagDirection::SE, DiagDirection::End)) {
-		tile += TileOffsByDiagDir(d);
-		if (!CheckBuildHouseSameZ(tile, z, noslope)) return false;
-	}
-
-	return true;
-}
-
-
-/**
- * Checks if the current town layout allows building here.
- * @param t The town.
- * @param tile The tile to check.
- * @param modes The parts of the town that are being grown.
- * @return true iff town layout allows building here.
- * @note see layouts
- */
-static inline bool TownLayoutAllowsHouseHere(Town *t, TileIndex tile, TownExpandModes modes)
-{
-	if (!modes.Test(TownExpandMode::Buildings)) return false;
-
-	/* Allow towns everywhere when we don't build roads */
-	if (!TownAllowedToBuildRoads(modes)) return true;
-
-	TileIndexDiffC grid_pos = TileIndexToTileIndexDiffC(t->xy, tile);
-
-	switch (t->layout) {
-		case TownLayout::Grid2x2:
-			if ((grid_pos.x % 3) == 0 || (grid_pos.y % 3) == 0) return false;
-			break;
-
-		case TownLayout::Grid3x3:
-			if ((grid_pos.x % 4) == 0 || (grid_pos.y % 4) == 0) return false;
-			break;
-
-		default:
-			break;
-	}
-
-	return true;
-}
-
-
-/**
- * Checks if the current town layout allows a 2x2 building here.
- * @param t The town.
- * @param tile The tile to check.
- * @param modes The parts of the town that are being grown.
- * @return true iff town layout allows a 2x2 building here.
- * @note see layouts
- */
-static inline bool TownLayoutAllows2x2HouseHere(Town *t, TileIndex tile, TownExpandModes modes)
-{
-	if (!modes.Test(TownExpandMode::Buildings)) return false;
-
-	/* Allow towns everywhere when we don't build roads */
-	if (!TownAllowedToBuildRoads(modes)) return true;
-
-	/* Compute relative position of tile. (Positive offsets are towards north) */
-	TileIndexDiffC grid_pos = TileIndexToTileIndexDiffC(t->xy, tile);
-
-	switch (t->layout) {
-		case TownLayout::Grid2x2:
-			grid_pos.x %= 3;
-			grid_pos.y %= 3;
-			if ((grid_pos.x != 2 && grid_pos.x != -1) ||
-				(grid_pos.y != 2 && grid_pos.y != -1)) return false;
-			break;
-
-		case TownLayout::Grid3x3:
-			if ((grid_pos.x & 3) < 2 || (grid_pos.y & 3) < 2) return false;
-			break;
-
-		default:
-			break;
-	}
-
-	return true;
-}
-
-
-/**
- * Checks if a 1x2 or 2x1 building is allowed here, accounting for road layout and tile heights.
- * Also, tests both building positions that occupy this tile.
- * @param tile The tile where the building should be built.
- * @param t The town.
- * @param maxz The maximum Z level, since all tiles must have the same height.
- * @param noslope Are foundations disallowed for this house?
- * @param second The diagdir from the first tile to the second tile.
- * @param modes The parts of the town that are being grown.
- * @return \c true iff a 2x1 or 1x2 house can be built.
- */
-static bool CheckTownBuild2House(TileIndex *tile, Town *t, int maxz, bool noslope, DiagDirection second, TownExpandModes modes)
-{
-	/* 'tile' is already checked in BuildTownHouse() - CanBuildHouseHere() and slope test */
-
-	TileIndex tile2 = *tile + TileOffsByDiagDir(second);
-	if (TownLayoutAllowsHouseHere(t, tile2, modes) && CheckBuildHouseSameZ(tile2, maxz, noslope)) return true;
-
-	tile2 = *tile + TileOffsByDiagDir(ReverseDiagDir(second));
-	if (TownLayoutAllowsHouseHere(t, tile2, modes) && CheckBuildHouseSameZ(tile2, maxz, noslope)) {
-		*tile = tile2;
-		return true;
-	}
-
-	return false;
-}
-
-
-/**
- * Checks if a 1x2 or 2x1 building is allowed here, accounting for road layout and tile heights.
- * Also, tests all four building positions that occupy this tile.
- * @param tile The tile where the building should be built.
- * @param t The town.
- * @param maxz The maximum Z level, since all tiles must have the same height.
- * @param noslope Are foundations disallowed for this house?
- * @param modes The parts of the town that are being grown.
- * @return \c true iff a 2x2 house can be built.
- */
-static bool CheckTownBuild2x2House(TileIndex *tile, Town *t, int maxz, bool noslope, TownExpandModes modes)
-{
-	TileIndex tile2 = *tile;
-
-	for (DiagDirection d = DiagDirection::SE;; d++) { // 'd' goes through DiagDirection::SE, DiagDirection::SW, DiagDirection::NW, DiagDirection::End
-		if (TownLayoutAllows2x2HouseHere(t, tile2, modes) && CheckFree2x2Area(tile2, maxz, noslope)) {
-			*tile = tile2;
-			return true;
-		}
-		if (d == DiagDirection::End) break;
-		tile2 += TileOffsByDiagDir(ReverseDiagDir(d)); // go clockwise
-	}
-
-	return false;
-}
-
-/**
  * Build a house at this tile.
  * @param t The town the house will belong to.
  * @param tile The tile to try building on.
@@ -2011,6 +1763,30 @@ static void BuildTownHouse(Town *t, TileIndex tile, const HouseSpec *hs, HouseID
 	if (size.Any(BUILDING_HAS_4_TILES)) TriggerHouseAnimation_ConstructionStageChanged(tile + TileDiffXY(1, 1), true);
 }
 
+/* House placement is in Rust (rust/openrttd/src/town/houses.rs); these are its callbacks. */
+
+/** The town data the Rust house placement uses. */
+static RttdHouseTown HouseTownView(const Town *t)
+{
+	Town *town = const_cast<Town *>(t);
+	static_assert(sizeof(TownFlags) == 1 && NUM_HOUSE_ZONES == 5);
+	RttdHouseTown view{town, reinterpret_cast<uint8_t *>(&town->flags), {}, t->xy.base(), to_underlying(t->layout), t->fund_buildings_months};
+	for (uint i = 0; i < NUM_HOUSE_ZONES; i++) view.squared_town_zone_radius[i] = t->cache.squared_town_zone_radius[i];
+	return view;
+}
+
+/**
+ * Returns the bit corresponding to the town zone of the specified tile.
+ * @param t Town on which town zone is to be found.
+ * @param tile TileIndex where town zone needs to be found.
+ * @return the bit position of the given zone, as defined in HouseZones.
+ */
+HouseZone GetTownRadiusGroup(const Town *t, TileIndex tile)
+{
+	RttdHouseTown view = HouseTownView(t);
+	return static_cast<HouseZone>(rttd_town_radius_group(&view, tile.base()));
+}
+
 /**
  * Tries to build a house at this tile.
  * @param t The town the house will belong to.
@@ -2020,127 +1796,60 @@ static void BuildTownHouse(Town *t, TileIndex tile, const HouseSpec *hs, HouseID
  */
 static bool TryBuildTownHouse(Town *t, TileIndex tile, TownExpandModes modes)
 {
-	/* forbidden building here by town layout */
-	if (!TownLayoutAllowsHouseHere(t, tile, modes)) return false;
-
-	/* no house allowed at all, bail out */
-	if (!CanBuildHouseHere(tile, false)) return false;
-
-	Slope slope = GetTileSlope(tile);
-	int maxz = GetTileMaxZ(tile);
-
-	/* Get the town zone type of the current tile, as well as the climate.
-	 * This will allow to easily compare with the specs of the new house to build */
-	HouseZones zones = GetTownRadiusGroup(t, tile);
-
-	switch (_settings_game.game_creation.landscape) {
-		case LandscapeType::Temperate: zones.Set(HouseZone::ClimateTemperate); break;
-		case LandscapeType::Arctic: zones.Set(maxz > HighestSnowLine() ? HouseZone::ClimateSubarcticAboveSnow : HouseZone::ClimateSubarcticBelowSnow); break;
-		case LandscapeType::Tropic: zones.Set(HouseZone::ClimateSubtropic); break;
-		case LandscapeType::Toyland: zones.Set(HouseZone::ClimateToyland); break;
-	}
-
-	/* bits 0-4 are used
-	 * bits 11-15 are used
-	 * bits 5-10 are not used. */
-	static std::vector<std::pair<HouseID, uint>> probs;
-	probs.clear();
-
-	uint probability_max = 0;
-
-	/* Generate a list of all possible houses that can be built. */
-	for (const auto &hs : HouseSpec::Specs()) {
-		/* Verify that the candidate house spec matches the current tile status */
-		if (!hs.building_availability.All(zones) || !hs.enabled || hs.grf_prop.override_id != INVALID_HOUSE_ID) continue;
-
-		/* Don't let these counters overflow. Global counters are 32bit, there will never be that many houses. */
-		if (hs.class_id != HOUSE_NO_CLASS) {
-			/* id_count is always <= class_count, so it doesn't need to be checked */
-			if (t->cache.building_counts.class_count[hs.class_id] == UINT16_MAX) continue;
-		} else {
-			/* If the house has no class, check id_count instead */
-			if (t->cache.building_counts.id_count[hs.Index()] == UINT16_MAX) continue;
-		}
-
-		uint cur_prob = hs.probability;
-		probability_max += cur_prob;
-		probs.emplace_back(hs.Index(), cur_prob);
-	}
-
-	TileIndex base_tile = tile;
-
-	while (probability_max > 0) {
-		/* Building a multitile building can change the location of tile.
-		 * The building would still be built partially on that tile, but
-		 * its northern tile would be elsewhere. However, if the callback
-		 * fails we would be basing further work from the changed tile.
-		 * So a next 1x1 tile building could be built on the wrong tile. */
-		tile = base_tile;
-
-		uint r = RandomRange(probability_max);
-		uint i;
-		for (i = 0; i < probs.size(); i++) {
-			if (probs[i].second > r) break;
-			r -= probs[i].second;
-		}
-
-		HouseID house = probs[i].first;
-		probability_max -= probs[i].second;
-
-		/* remove tested house from the set */
-		probs[i] = probs.back();
-		probs.pop_back();
-
-		const HouseSpec *hs = HouseSpec::Get(house);
-
-		if (!_generating_world && _game_mode != GameMode::Editor && hs->extra_flags.Test(HouseExtraFlag::BuildingIsHistorical)) {
-			continue;
-		}
-
-		if (TimerGameCalendar::year < hs->min_year || TimerGameCalendar::year > hs->max_year) continue;
-
-		/* Special houses that there can be only one of. */
-		TownFlags oneof{};
-
-		if (hs->building_flags.Test(BuildingFlag::IsChurch)) {
-			oneof.Set(TownFlag::HasChurch);
-		} else if (hs->building_flags.Test(BuildingFlag::IsStadium)) {
-			oneof.Set(TownFlag::HasStadium);
-		}
-
-		if (t->flags.Any(oneof)) continue;
-
-		/* Make sure there is no slope? */
-		bool noslope = hs->building_flags.Test(BuildingFlag::NotSloped);
-		if (noslope && slope != SLOPE_FLAT) continue;
-
-		if (hs->building_flags.Test(BuildingFlag::Size2x2)) {
-			if (!CheckTownBuild2x2House(&tile, t, maxz, noslope, modes)) continue;
-		} else if (hs->building_flags.Test(BuildingFlag::Size2x1)) {
-			if (!CheckTownBuild2House(&tile, t, maxz, noslope, DiagDirection::SW, modes)) continue;
-		} else if (hs->building_flags.Test(BuildingFlag::Size1x2)) {
-			if (!CheckTownBuild2House(&tile, t, maxz, noslope, DiagDirection::SE, modes)) continue;
-		} else {
-			/* 1x1 house checks are already done */
-		}
-
-		uint8_t random_bits = Random();
-
-		if (hs->callback_mask.Test(HouseCallbackMask::AllowConstruction)) {
-			uint16_t callback_res = GetHouseCallback(CBID_HOUSE_ALLOW_CONSTRUCTION, 0, 0, house, t, tile, {}, true, random_bits);
-			if (callback_res != CALLBACK_FAILED && !Convert8bitBooleanCallback(hs->grf_prop.grffile, CBID_HOUSE_ALLOW_CONSTRUCTION, callback_res)) continue;
-		}
-
-		/* Special houses that there can be only one of. */
-		t->flags.Set(oneof);
-
-		BuildTownHouse(t, tile, hs, house, random_bits, false, false);
-
-		return true;
-	}
-
-	return false;
+	RttdHouseTown view = HouseTownView(t);
+	return rttd_town_try_build_house(&view, tile.base(), modes.base());
 }
+
+static uint32_t HousesCount() { return static_cast<uint32_t>(HouseSpec::Specs().size()); }
+
+static RttdHouseInfo HousesInfo(uint16_t house)
+{
+	const HouseSpec *hs = HouseSpec::Get(house);
+	return {hs->min_year.base(), hs->max_year.base(), hs->building_availability.base(), hs->building_flags.base(), hs->probability, hs->enabled,
+			hs->grf_prop.override_id != INVALID_HOUSE_ID, hs->extra_flags.Test(HouseExtraFlag::BuildingIsHistorical),
+			hs->callback_mask.Test(HouseCallbackMask::AllowConstruction)};
+}
+
+/** Whether the building counter of a house (its class, or the house itself without class) in a town would overflow. */
+static bool HousesCounterFull(void *town, uint16_t house)
+{
+	const Town *t = static_cast<const Town *>(town);
+	const HouseSpec *hs = HouseSpec::Get(house);
+	/* id_count is always <= class_count, so it doesn't need to be checked */
+	if (hs->class_id != HOUSE_NO_CLASS) return t->cache.building_counts.class_count[hs->class_id] == UINT16_MAX;
+	return t->cache.building_counts.id_count[house] == UINT16_MAX;
+}
+
+/** The NewGRF construction callback of a house: whether it may be built. */
+static bool HousesAllowConstruction(void *town, uint16_t house, uint32_t tile, uint8_t random_bits)
+{
+	const HouseSpec *hs = HouseSpec::Get(house);
+	uint16_t callback_res = GetHouseCallback(CBID_HOUSE_ALLOW_CONSTRUCTION, 0, 0, house, static_cast<Town *>(town), TileIndex{tile}, {}, true, random_bits);
+	return callback_res == CALLBACK_FAILED || Convert8bitBooleanCallback(hs->grf_prop.grffile, CBID_HOUSE_ALLOW_CONSTRUCTION, callback_res);
+}
+
+static void HousesBuild(void *town, uint32_t tile, uint16_t house, uint8_t random_bits)
+{
+	BuildTownHouse(static_cast<Town *>(town), TileIndex{tile}, HouseSpec::Get(house), house, random_bits, false, false);
+}
+
+static bool HousesLandscapeClearTest(uint32_t tile)
+{
+	return Command<Commands::LandscapeClear>::Do({DoCommandFlag::Auto, DoCommandFlag::NoWater}, TileIndex{tile}).Succeeded();
+}
+
+static uint8_t HousesHighestSnowLine() { return HighestSnowLine(); }
+
+/** Give the Rust house placement what it needs from C++, before the game runs. */
+static const struct HousesInit {
+	HousesInit()
+	{
+		static_assert(sizeof(LandscapeType) == 1 && sizeof(TimerGameCalendar::Year) == 4);
+		rttd_town_houses_init({HousesCount, HousesInfo, HousesCounterFull, HousesAllowConstruction, HousesBuild, HousesLandscapeClearTest,
+				HousesHighestSnowLine, reinterpret_cast<const uint8_t *>(&_settings_game.game_creation.landscape),
+				reinterpret_cast<const int32_t *>(&TimerGameCalendar::year), &_generating_world, reinterpret_cast<const uint8_t *>(&_game_mode)});
+	}
+} _houses_init;
 
 /**
  * Place an individual house.
