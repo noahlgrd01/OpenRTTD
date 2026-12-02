@@ -453,4 +453,35 @@ extern "C" {
 	uint16_t rttd_town_radius_group(const RttdHouseTown *t, uint32_t tile);
 }
 
+/* rust/openrttd/src/industry/build.rs */
+struct RttdIndustryBuildData; ///< IndustryBuildData (industry::build::IndustryBuildData has the same layout).
+/** What the industry generation needs from C++ (industry::build::IndustryBuildHost). */
+struct RttdIndustryBuildHost {
+	Randomizer *random;
+	uint32_t (*generation_probability)(uint8_t it, bool water, bool *force_at_least_one);
+	uint32_t (*game_play_probability)(uint8_t it, uint8_t *min_number);
+	uint32_t (*number_of_industries)();
+	uint32_t (*scale_by_land_proportion)(uint32_t n);
+	void (*set_generating_progress)(bool water, uint32_t total);
+	void (*increase_generating_progress)(bool water);
+	void *(*create_new_industry)(uint32_t tile, uint8_t it, uint8_t creation_type, bool as_owner_none);
+	void (*advertise_opening)(void *industry);
+	uint16_t (*type_count)(uint8_t it);
+	uint32_t (*total_industries)();
+	bool (*in_recession)();
+	void (*change_random_industry)();
+	uint32_t (*scale_by_size)(uint32_t n);
+	const uint8_t *industry_density;
+	const uint8_t *game_mode;
+};
+
+extern "C" {
+	void rttd_industry_build_init(RttdIndustryBuildHost h);
+	void rttd_industry_generate(RttdIndustryBuildData *builder);
+	void rttd_industry_builder_reset(RttdIndustryBuildData *builder);
+	void rttd_industry_builder_monthly(RttdIndustryBuildData *builder);
+	void rttd_industry_builder_try_build(RttdIndustryBuildData *builder);
+	void rttd_industry_builder_daily(RttdIndustryBuildData *builder, uint16_t change_loop);
+}
+
 #endif /* RTTD_FFI_H */

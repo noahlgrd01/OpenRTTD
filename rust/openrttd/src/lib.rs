@@ -15,6 +15,7 @@
 
 pub mod core;
 pub mod economy;
+pub mod industry;
 pub mod ini;
 pub mod landscape;
 pub mod linkgraph;

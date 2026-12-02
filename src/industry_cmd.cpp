@@ -58,6 +58,8 @@
 #include "table/industry_land.h"
 #include "table/build_industry.h"
 
+#include "rust/rttd_ffi.h"
+
 #include "safeguards.h"
 
 IndustryPool _industry_pool("Industry");
@@ -2383,39 +2385,6 @@ static uint GetNumberOfIndustries()
 }
 
 /**
- * Try to place the industry in the game.
- * Since there is no feedback why placement fails, there is no other option
- * than to try a few times before concluding it does not work.
- * @param type     Industry type of the desired industry.
- * @param creation_type The circumstances the industry is created under.
- * @param try_hard Try very hard to find a place. (Used to place at least one industry per type.)
- * @return Pointer to created industry, or \c nullptr if creation failed.
- */
-static Industry *PlaceIndustry(IndustryType type, IndustryAvailabilityCallType creation_type, bool try_hard)
-{
-	uint tries = try_hard ? 10000u : 2000u;
-	for (; tries > 0; tries--) {
-		Industry *ind = CreateNewIndustry(RandomTile(), type, creation_type);
-		if (ind != nullptr) return ind;
-	}
-	return nullptr;
-}
-
-/**
- * Try to build a industry on the map.
- * @param type IndustryType of the desired industry
- * @param water Whether building a water or land based industry.
- * @param try_hard Try very hard to find a place. (Used to place at least one industry per type)
- */
-static void PlaceInitialIndustry(IndustryType type, bool water, bool try_hard)
-{
-	AutoRestoreBackup cur_company(_current_company, OWNER_NONE);
-
-	IncreaseGeneratingWorldProgress(water ? GenWorldProgress::WaterIndustries : GenWorldProgress::LandIndustries);
-	PlaceIndustry(type, IndustryAvailabilityCallType::MapGeneration, try_hard);
-}
-
-/**
  * Get total number of industries existing in the game.
  * @return Number of industries currently in the game.
  */
@@ -2428,6 +2397,60 @@ static uint GetCurrentTotalNumberOfIndustries()
 	return total;
 }
 
+
+/* Industry generation and the planning of new industries are in Rust (rust/openrttd/src/industry/build.rs); these
+ * are its callbacks. */
+
+static_assert(sizeof(IndustryTypeBuildData) == 12 && offsetof(IndustryTypeBuildData, target_count) == 6 && offsetof(IndustryBuildData, wanted_inds) == 12 * NUM_INDUSTRYTYPES);
+
+static uint32_t BuildGenerationProbability(uint8_t it, bool water, bool *force_at_least_one) { return GetScaledIndustryGenerationProbability(it, water, force_at_least_one); }
+
+static uint32_t BuildGamePlayProbability(uint8_t it, uint8_t *min_number) { return GetIndustryGamePlayProbability(it, min_number); }
+static uint32_t BuildNumberOfIndustries() { return GetNumberOfIndustries(); }
+static uint32_t BuildScaleByLandProportion(uint32_t n) { return Map::ScaleByLandProportion(n); }
+static uint32_t BuildScaleBySize(uint32_t n) { return Map::ScaleBySize(n); }
+static void BuildSetProgress(bool water, uint32_t total) { SetGeneratingWorldProgress(water ? GenWorldProgress::WaterIndustries : GenWorldProgress::LandIndustries, total); }
+static void BuildIncreaseProgress(bool water) { IncreaseGeneratingWorldProgress(water ? GenWorldProgress::WaterIndustries : GenWorldProgress::LandIndustries); }
+
+static void *BuildCreateNewIndustry(uint32_t tile, uint8_t it, uint8_t creation_type, bool as_owner_none)
+{
+	if (as_owner_none) {
+		AutoRestoreBackup cur_company(_current_company, OWNER_NONE);
+		return CreateNewIndustry(TileIndex{tile}, it, static_cast<IndustryAvailabilityCallType>(creation_type));
+	}
+	return CreateNewIndustry(TileIndex{tile}, it, static_cast<IndustryAvailabilityCallType>(creation_type));
+}
+
+static void BuildAdvertiseOpening(void *ind) { AdvertiseIndustryOpening(static_cast<const Industry *>(ind)); }
+static uint16_t BuildTypeCount(uint8_t it) { return Industry::GetIndustryTypeCount(it); }
+static uint32_t BuildTotalIndustries() { return GetCurrentTotalNumberOfIndustries(); }
+static bool BuildInRecession() { return EconomyIsInRecession(); }
+
+static void ChangeIndustryProduction(Industry *i, bool monthly);
+
+/** Change the production of a random industry, as the daily loop does. */
+static void BuildChangeRandomIndustry()
+{
+	Industry *i = Industry::GetRandom();
+	if (i != nullptr) {
+		ChangeIndustryProduction(i, false);
+		SetWindowDirty(WindowClass::IndustryView, i->index);
+	}
+}
+
+/** Give the Rust industry generation what it needs from C++, before the game runs. */
+static const struct IndustryBuildInit {
+	IndustryBuildInit()
+	{
+		static_assert(sizeof(IndustryDensity) == 1);
+		rttd_industry_build_init({&_random, BuildGenerationProbability, BuildGamePlayProbability, BuildNumberOfIndustries, BuildScaleByLandProportion,
+				BuildSetProgress, BuildIncreaseProgress, BuildCreateNewIndustry, BuildAdvertiseOpening, BuildTypeCount, BuildTotalIndustries,
+				BuildInRecession, BuildChangeRandomIndustry, BuildScaleBySize, reinterpret_cast<const uint8_t *>(&_settings_game.difficulty.industry_density),
+				reinterpret_cast<const uint8_t *>(&_game_mode)});
+	}
+} _industry_build_init;
+
+static RttdIndustryBuildData *IB() { return reinterpret_cast<RttdIndustryBuildData *>(&_industry_builder); }
 
 /** Reset the entry. */
 void IndustryTypeBuildData::Reset()
@@ -2442,50 +2465,19 @@ void IndustryTypeBuildData::Reset()
 /** Completely reset the industry build data. */
 void IndustryBuildData::Reset()
 {
-	this->wanted_inds = GetCurrentTotalNumberOfIndustries() << 16;
-
-	for (IndustryType it = 0; it < NUM_INDUSTRYTYPES; it++) {
-		this->builddata[it].Reset();
-	}
+	rttd_industry_builder_reset(reinterpret_cast<RttdIndustryBuildData *>(this));
 }
 
 /** Monthly update of industry build data. */
 void IndustryBuildData::EconomyMonthlyLoop()
 {
-	static const int NEWINDS_PER_MONTH = 0x38000 / (10 * 12); // lower 16 bits is a float fraction, 3.5 industries per decade, divided by 10 * 12 months.
-	if (_settings_game.difficulty.industry_density == IndustryDensity::FundedOnly) return; // 'no industries' setting.
-
-	/* To prevent running out of unused industries for the player to connect,
-	 * add a fraction of new industries each month, but only if the manager can keep up. */
-	uint max_behind = 1 + std::min(99u, Map::ScaleBySize(3)); // At most 2 industries for small maps, and 100 at the biggest map (about 6 months industry build attempts).
-	if (GetCurrentTotalNumberOfIndustries() + max_behind >= (this->wanted_inds >> 16)) {
-		this->wanted_inds += Map::ScaleBySize(NEWINDS_PER_MONTH);
-	}
+	rttd_industry_builder_monthly(reinterpret_cast<RttdIndustryBuildData *>(this));
 }
 
-struct IndustryGenerationProbabilities {
-	std::array<uint32_t, NUM_INDUSTRYTYPES> probs{};
-	std::array<bool, NUM_INDUSTRYTYPES> force_one{};
-	uint64_t total = 0;
-	uint num_forced = 0;
-};
-
-/**
- * Get scaled industry generation probabilities.
- * @param water Whether to get land or water industry probabilities.
- * @returns Probability information.
- */
-static IndustryGenerationProbabilities GetScaledProbabilities(bool water)
+/** Try to create a random industry, during gameplay. */
+void IndustryBuildData::TryBuildNewIndustry()
 {
-	IndustryGenerationProbabilities p{};
-
-	for (IndustryType it = 0; it < NUM_INDUSTRYTYPES; it++) {
-		p.probs[it] = GetScaledIndustryGenerationProbability(it, water, &p.force_one[it]);
-		p.total += p.probs[it];
-		if (p.force_one[it]) p.num_forced++;
-	}
-
-	return p;
+	rttd_industry_builder_try_build(reinterpret_cast<RttdIndustryBuildData *>(this));
 }
 
 /**
@@ -2494,58 +2486,7 @@ static IndustryGenerationProbabilities GetScaledProbabilities(bool water)
  */
 void GenerateIndustries()
 {
-	if (_game_mode != GameMode::Editor && _settings_game.difficulty.industry_density == IndustryDensity::FundedOnly) return; // No industries in the game.
-
-	/* Get the probabilities for all industries. This is done first as we need the total of
-	 * both land and water for scaling later. */
-	IndustryGenerationProbabilities lprob = GetScaledProbabilities(false);
-	IndustryGenerationProbabilities wprob = GetScaledProbabilities(true);
-
-	/* Run generation twice, for land and water industries in turn. */
-	for (bool water = false;; water = true) {
-		auto &p = water ? wprob : lprob;
-
-		/* Total number of industries scaled by land/water proportion. */
-		uint total_amount = 0;
-		if (lprob.total + wprob.total > 0) total_amount = p.total * GetNumberOfIndustries() / (lprob.total + wprob.total);
-
-		/* Scale land-based industries to the land proportion, unless the player has set a custom industry count. */
-		if (!water && _settings_game.difficulty.industry_density != IndustryDensity::Custom) total_amount = Map::ScaleByLandProportion(total_amount);
-
-		/* Ensure that forced industries are generated even if the scaled amounts are too low. */
-		if (p.total == 0 || total_amount < p.num_forced) {
-			/* Only place the forced ones */
-			total_amount = p.num_forced;
-		}
-
-		SetGeneratingWorldProgress(water ? GenWorldProgress::WaterIndustries : GenWorldProgress::LandIndustries, total_amount);
-
-		/* Try to build one industry per type independent of any probabilities */
-		for (IndustryType it = 0; it < NUM_INDUSTRYTYPES; it++) {
-			if (p.force_one[it]) {
-				assert(total_amount > 0);
-				total_amount--;
-				PlaceInitialIndustry(it, water, true);
-			}
-		}
-
-		/* Add the remaining industries according to their probabilities */
-		for (uint i = 0; i < total_amount; i++) {
-			uint32_t r = RandomRange(p.total);
-			IndustryType it = 0;
-			while (r >= p.probs[it]) {
-				r -= p.probs[it];
-				it++;
-				assert(it < NUM_INDUSTRYTYPES);
-			}
-			assert(p.probs[it] > 0);
-			PlaceInitialIndustry(it, water, false);
-		}
-
-		if (water) break;
-	}
-
-	_industry_builder.Reset();
+	rttd_industry_generate(IB());
 }
 
 template <>
@@ -2617,132 +2558,6 @@ void ClearAllIndustryCachedNames()
 {
 	for (Industry *ind : Industry::Iterate()) {
 		ind->cached_name.clear();
-	}
-}
-
-/**
- * Set the #probability and #min_number fields for the industry type \a it for a running game.
- * @param it Industry type.
- * @return At least one of the fields has changed value.
- */
-bool IndustryTypeBuildData::GetIndustryTypeData(IndustryType it)
-{
-	uint8_t min_number;
-	uint32_t probability = GetIndustryGamePlayProbability(it, &min_number);
-	bool changed = min_number != this->min_number || probability != this->probability;
-	this->min_number = min_number;
-	this->probability = probability;
-	return changed;
-}
-
-/** Decide how many industries of each type are needed. */
-void IndustryBuildData::SetupTargetCount()
-{
-	bool changed = false;
-	uint num_planned = 0; // Number of industries planned in the industry build data.
-	for (IndustryType it = 0; it < NUM_INDUSTRYTYPES; it++) {
-		changed |= this->builddata[it].GetIndustryTypeData(it);
-		num_planned += this->builddata[it].target_count;
-	}
-	uint total_amount = this->wanted_inds >> 16; // Desired total number of industries.
-	changed |= num_planned != total_amount;
-	if (!changed) return; // All industries are still the same, no need to re-randomize.
-
-	/* Initialize the target counts. */
-	uint force_build = 0;  // Number of industries that should always be available.
-	uint32_t total_prob = 0; // Sum of probabilities.
-	for (IndustryType it = 0; it < NUM_INDUSTRYTYPES; it++) {
-		IndustryTypeBuildData *ibd = this->builddata + it;
-		force_build += ibd->min_number;
-		ibd->target_count = ibd->min_number;
-		total_prob += ibd->probability;
-	}
-
-	if (total_prob == 0) return; // No buildable industries.
-
-	/* Subtract forced industries from the number of industries available for construction. */
-	total_amount = (total_amount <= force_build) ? 0 : total_amount - force_build;
-
-	/* Assign number of industries that should be aimed for, by using the probability as a weight. */
-	while (total_amount > 0) {
-		uint32_t r = RandomRange(total_prob);
-		IndustryType it = 0;
-		while (r >= this->builddata[it].probability) {
-			r -= this->builddata[it].probability;
-			it++;
-			assert(it < NUM_INDUSTRYTYPES);
-		}
-		assert(this->builddata[it].probability > 0);
-		this->builddata[it].target_count++;
-		total_amount--;
-	}
-}
-
-/**
- * Try to create a random industry, during gameplay
- */
-void IndustryBuildData::TryBuildNewIndustry()
-{
-	this->SetupTargetCount();
-
-	int missing = 0;       // Number of industries that need to be build.
-	uint count = 0;        // Number of industry types eligible for build.
-	uint32_t total_prob = 0; // Sum of probabilities.
-	IndustryType forced_build = NUM_INDUSTRYTYPES; // Industry type that should be forcibly build.
-	for (IndustryType it = 0; it < NUM_INDUSTRYTYPES; it++) {
-		int difference = this->builddata[it].target_count - Industry::GetIndustryTypeCount(it);
-		missing += difference;
-		if (this->builddata[it].wait_count > 0) continue; // This type may not be built now.
-		if (difference > 0) {
-			if (Industry::GetIndustryTypeCount(it) == 0 && this->builddata[it].min_number > 0) {
-				/* An industry that should exist at least once, is not available. Force it, trying the most needed one first. */
-				if (forced_build == NUM_INDUSTRYTYPES ||
-						difference > this->builddata[forced_build].target_count - Industry::GetIndustryTypeCount(forced_build)) {
-					forced_build = it;
-				}
-			}
-			total_prob += difference;
-			count++;
-		}
-	}
-
-	if (EconomyIsInRecession() || (forced_build == NUM_INDUSTRYTYPES && (missing <= 0 || total_prob == 0))) count = 0; // Skip creation of an industry.
-
-	if (count >= 1) {
-		/* If not forced, pick a weighted random industry to build.
-		 * For the case that count == 1, there is no need to draw a random number. */
-		IndustryType it;
-		if (forced_build != NUM_INDUSTRYTYPES) {
-			it = forced_build;
-		} else {
-			/* Non-forced, select an industry type to build (weighted random). */
-			uint32_t r = 0; // Initialized to silence the compiler.
-			if (count > 1) r = RandomRange(total_prob);
-			for (it = 0; it < NUM_INDUSTRYTYPES; it++) {
-				if (this->builddata[it].wait_count > 0) continue; // Type may not be built now.
-				int difference = this->builddata[it].target_count - Industry::GetIndustryTypeCount(it);
-				if (difference <= 0) continue; // Too many of this kind.
-				if (count == 1) break;
-				if (r < (uint)difference) break;
-				r -= difference;
-			}
-			assert(it < NUM_INDUSTRYTYPES && this->builddata[it].target_count > Industry::GetIndustryTypeCount(it));
-		}
-
-		/* Try to create the industry. */
-		const Industry *ind = PlaceIndustry(it, IndustryAvailabilityCallType::RandomCreation, false);
-		if (ind == nullptr) {
-			this->builddata[it].wait_count = this->builddata[it].max_wait + 1; // Compensate for decrementing below.
-			this->builddata[it].max_wait = std::min(1000, this->builddata[it].max_wait + 2);
-		} else {
-			AdvertiseIndustryOpening(ind);
-			this->builddata[it].max_wait = std::max(this->builddata[it].max_wait / 2, 1); // Reduce waiting time of the industry type.
-		}
-	}
-
-	/* Decrement wait counters. */
-	for (IndustryType it = 0; it < NUM_INDUSTRYTYPES; it++) {
-		if (this->builddata[it].wait_count > 0) this->builddata[it].wait_count--;
 	}
 }
 
@@ -3111,22 +2926,7 @@ static const IntervalTimer<TimerGameEconomy> _economy_industries_daily({TimerGam
 	AutoRestoreBackup cur_company(_current_company, OWNER_NONE);
 
 	/* perform the required industry changes for the day */
-
-	uint perc = 3; // Between 3% and 9% chance of creating a new industry.
-	if ((_industry_builder.wanted_inds >> 16) > GetCurrentTotalNumberOfIndustries()) {
-		perc = std::min(9u, perc + (_industry_builder.wanted_inds >> 16) - GetCurrentTotalNumberOfIndustries());
-	}
-	for (uint16_t j = 0; j < change_loop; j++) {
-		if (Chance16(perc, 100)) {
-			_industry_builder.TryBuildNewIndustry();
-		} else {
-			Industry *i = Industry::GetRandom();
-			if (i != nullptr) {
-				ChangeIndustryProduction(i, false);
-				SetWindowDirty(WindowClass::IndustryView, i->index);
-			}
-		}
-	}
+	rttd_industry_builder_daily(IB(), change_loop);
 
 	/* production-change */
 	InvalidateWindowData(WindowClass::IndustryDirectory, 0, IDIWD_PRODUCTION_CHANGE);
