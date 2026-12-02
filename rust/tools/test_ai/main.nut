@@ -399,12 +399,15 @@ function TestAI::BuildRailLine(i, j, cargo)
 	for (local k = 1; k < full.len() - 1; k++) {
 		if (!AIRail.BuildRail(full[k - 1], full[k], full[k + 1])) { Log("rail failed at " + full[k] + ": " + AIError.GetLastErrorString()); return false; }
 	}
-	/* The second platforms join the line on the exit tiles. */
+	/* The second platforms join the line on the exit tiles. The second company uses presignals instead of path
+	 * signals: an entry signal before the junction, and an exit signal leaving the second platform. */
+	local presignals = AICompany.ResolveCompanyID(AICompany.COMPANY_SELF) % 2 == 1;
 	foreach (e in [[src_end, out, path[0]], [dst_end, -out, path[path.len() - 1]]]) {
 		local end = e[0], o = e[1], next = e[2];
 		if (!AIRail.BuildRail(end + dy, end + dy + o, end + o)) { Log("junction failed: " + AIError.GetLastErrorString()); return false; }
 		if (!AIRail.BuildRail(end + dy + o, end + o, next)) { Log("junction failed: " + AIError.GetLastErrorString()); return false; }
-		if (!AIRail.BuildSignal(next, end + o, AIRail.SIGNALTYPE_PBS)) Log("signal failed: " + AIError.GetLastErrorString());
+		if (!AIRail.BuildSignal(next, end + o, presignals ? AIRail.SIGNALTYPE_ENTRY : AIRail.SIGNALTYPE_PBS)) Log("signal failed: " + AIError.GetLastErrorString());
+		if (presignals && !AIRail.BuildSignal(end + dy + o, end + o, AIRail.SIGNALTYPE_EXIT)) Log("signal failed: " + AIError.GetLastErrorString());
 	}
 
 	local line = NewLine("rail", depot, src, dst, AIOrder.OF_FULL_LOAD_ANY, AIOrder.OF_UNLOAD | AIOrder.OF_NO_LOAD, trains[0]);

@@ -20,6 +20,7 @@ pub mod landscape;
 pub mod map;
 pub mod objects;
 pub mod pathfinder;
+pub mod rail;
 pub mod saveload;
 pub mod station;
 pub mod strgen;

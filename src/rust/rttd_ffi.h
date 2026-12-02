@@ -112,4 +112,30 @@ int64_t rttd_transported_goods_income(int64_t current_payment, uint32_t dist, ui
 
 }
 
+/* rust/openrttd/src/rail */
+struct RttdRailHost {
+	intptr_t train_motion_offset; ///< Offset of the RttdTrainMotion base in a Train.
+	void (*mark_tile_dirty)(uint32_t tile); ///< MarkTileDirtyByTile.
+	void (*mark_bridge_dirty)(uint32_t tile); ///< MarkBridgeDirty.
+	void (*update_level_crossing)(uint32_t tile, bool sound); ///< UpdateLevelCrossing.
+	void (*trigger_station)(uint32_t tile); ///< Path reservation triggers of a station tile.
+	const bool *show_track_reservation; ///< _settings_client.gui.show_track_reservation.
+};
+
+extern "C" {
+	void rttd_rail_init(RttdRailHost h);
+	void rttd_rail_set_types(const uint64_t *compatible, const uint8_t *flags_90deg);
+	struct RttdPbsTileInfo rttd_pbs_follow_reservation(uint8_t owner, uint64_t railtypes, uint32_t tile, uint8_t trackdir, bool ignore_oneway);
+	bool rttd_pbs_is_safe_waiting_position(uint8_t owner, uint64_t railtypes, uint32_t tile, uint8_t trackdir, bool include_line_end, bool forbid_90deg);
+	bool rttd_pbs_is_waiting_position_free(uint8_t owner, uint32_t tile, uint8_t trackdir, bool forbid_90deg);
+	bool rttd_pbs_try_reserve_rail_track(uint32_t tile, uint8_t track, bool trigger_stations);
+	void rttd_pbs_unreserve_rail_track(uint32_t tile, uint8_t track);
+	void rttd_pbs_set_platform_reservation(uint32_t start, uint8_t dir, bool b);
+	void rttd_signal_update_in_buffer();
+	void rttd_signal_add_track(uint32_t tile, uint8_t track, uint8_t owner);
+	void rttd_signal_add_side(uint32_t tile, uint8_t side, uint8_t owner);
+	uint8_t rttd_signal_update_on_segment(uint32_t tile, uint8_t side, uint8_t owner);
+	void rttd_signal_set_on_both_dir(uint32_t tile, uint8_t track, uint8_t owner);
+}
+
 #endif /* RTTD_FFI_H */

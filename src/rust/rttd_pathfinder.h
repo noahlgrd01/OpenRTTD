@@ -79,19 +79,9 @@ struct RttdRoadPathElement {
 	uint32_t tile; ///< Tile.
 };
 
-/** C++ side of the train pathfinder (yapf_rail::RailPfHost); ctx is the Train. */
+/** C++ side of the train pathfinder (yapf_rail::RailPfHost). */
 struct RttdRailPfHost {
-	void *ctx; ///< The train.
-	bool (*is_safe_waiting_position)(void *ctx, uint32_t tile, uint8_t td, bool include_line_end, bool forbid_90deg); ///< IsSafeWaitingPosition.
-	bool (*is_waiting_position_free)(void *ctx, uint32_t tile, uint8_t td, bool forbid_90deg); ///< IsWaitingPositionFree.
 	bool (*bridge_flat_ramp)(uint32_t tile); ///< HasBridgeFlatRamp of a bridge head.
-	bool (*reserve_station_platform)(uint32_t *tile, uint8_t dir, uint32_t origin); ///< Reserve a platform.
-	bool (*try_reserve_rail_track)(uint32_t tile, uint8_t track); ///< TryReserveRailTrack.
-	void (*turn_signal_red)(uint32_t tile, uint8_t td); ///< Turn a path signal red.
-	void (*set_signal_green)(uint32_t tile, uint8_t td); ///< Turn a signal green again.
-	void (*trigger_waypoint)(uint32_t tile); ///< Path reservation triggers of a waypoint.
-	void (*unreserve_station_tile)(uint32_t tile); ///< SetRailStationReservation(tile, false).
-	void (*unreserve_rail_track)(uint32_t tile, uint8_t track); ///< UnreserveRailTrack.
 };
 
 /** A train, its destination, the settings and the tables (yapf_rail::RailPfQuery). */
@@ -100,6 +90,7 @@ struct RttdRailPfQuery {
 	bool allow_90deg; ///< !forbid_90_deg.
 	uint64_t veh_railtypes; ///< Train::compatible_railtypes.
 	uint64_t pf_railtypes; ///< Rail types of the search.
+	uint64_t all_railtypes; ///< GetAllCompatibleRailTypes of the train.
 	uint8_t dest_kind; ///< 0 tile, 1 rail station or waypoint, 2 any depot.
 	uint16_t dest_station; ///< Destination station.
 	uint32_t dest_tile; ///< Destination tile.

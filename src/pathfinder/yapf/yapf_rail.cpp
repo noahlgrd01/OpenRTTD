@@ -24,86 +24,10 @@
 
 /* The train pathfinder is in Rust (rust/openrttd/src/pathfinder/yapf_rail.rs). */
 
-static bool PfIsSafeWaitingPosition(void *ctx, uint32_t tile, uint8_t td, bool include_line_end, bool forbid_90deg)
-{
-	return IsSafeWaitingPosition(static_cast<const Train *>(ctx), TileIndex{tile}, static_cast<Trackdir>(td), include_line_end, forbid_90deg);
-}
-
-static bool PfIsWaitingPositionFree(void *ctx, uint32_t tile, uint8_t td, bool forbid_90deg)
-{
-	return IsWaitingPositionFree(static_cast<const Train *>(ctx), TileIndex{tile}, static_cast<Trackdir>(td), forbid_90deg);
-}
-
 static bool PfBridgeFlatRamp(uint32_t t)
 {
 	const TileIndex tile{t};
 	return HasBridgeFlatRamp(GetTileSlope(tile), DiagDirToAxis(GetTunnelBridgeDirection(tile)));
-}
-
-/**
- * Try to reserve a whole platform (CYapfReserveTrack::ReserveRailStationPlatform).
- * @param[in,out] t The first tile; the tile past the platform, or the reserved tile when failing.
- * @param d The direction to reserve in.
- * @param origin The tile the reservation originates from.
- * @return Whether the platform was reserved.
- */
-static bool PfReserveStationPlatform(uint32_t *t, uint8_t d, uint32_t origin)
-{
-	TileIndex tile{*t};
-	const TileIndex start = tile;
-	const TileIndexDiff diff = TileOffsByDiagDir(static_cast<DiagDirection>(d));
-
-	do {
-		if (HasStationReservation(tile)) {
-			*t = tile.base();
-			return false;
-		}
-		SetRailStationReservation(tile, true);
-		MarkTileDirtyByTile(tile);
-		tile = TileAdd(tile, diff);
-	} while (IsCompatibleTrainStationTile(tile, start) && tile != TileIndex{origin});
-
-	auto *st = Station::GetByTile(start);
-	TriggerStationRandomisation(st, start, StationRandomTrigger::PathReservation);
-	TriggerStationAnimation(st, start, StationAnimationTrigger::PathReservation);
-
-	*t = tile.base();
-	return true;
-}
-
-static bool PfTryReserveRailTrack(uint32_t tile, uint8_t track)
-{
-	return TryReserveRailTrack(TileIndex{tile}, static_cast<Track>(track));
-}
-
-static void PfTurnSignalRed(uint32_t t, uint8_t td)
-{
-	const TileIndex tile{t};
-	SetSignalStateByTrackdir(tile, static_cast<Trackdir>(td), SignalState::Red);
-	MarkTileDirtyByTile(tile);
-}
-
-static void PfSetSignalGreen(uint32_t tile, uint8_t td)
-{
-	SetSignalStateByTrackdir(TileIndex{tile}, static_cast<Trackdir>(td), SignalState::Green);
-}
-
-static void PfTriggerWaypoint(uint32_t t)
-{
-	const TileIndex tile{t};
-	auto *st = BaseStation::GetByTile(tile);
-	TriggerStationRandomisation(st, tile, StationRandomTrigger::PathReservation);
-	TriggerStationAnimation(st, tile, StationAnimationTrigger::PathReservation);
-}
-
-static void PfUnreserveStationTile(uint32_t tile)
-{
-	SetRailStationReservation(TileIndex{tile}, false);
-}
-
-static void PfUnreserveRailTrack(uint32_t tile, uint8_t track)
-{
-	UnreserveRailTrack(TileIndex{tile}, static_cast<Track>(track));
 }
 
 /** The query, tables and callbacks of a train pathfinder run. */
@@ -130,8 +54,7 @@ struct RailPf {
 		}
 		for (uint i = 0; i < MAX_BRIDGES; i++) this->bridge_speeds[i] = GetBridgeSpec(i)->speed;
 
-		this->h = {const_cast<Train *>(v), PfIsSafeWaitingPosition, PfIsWaitingPositionFree, PfBridgeFlatRamp, PfReserveStationPlatform,
-			PfTryReserveRailTrack, PfTurnSignalRed, PfSetSignalGreen, PfTriggerWaypoint, PfUnreserveStationTile, PfUnreserveRailTrack};
+		this->h = {PfBridgeFlatRamp};
 
 		const YAPFSettings &s = _settings_game.pf.yapf;
 		RttdRailPfQuery &q = this->q;
@@ -141,6 +64,7 @@ struct RailPf {
 		RailTypes pf_railtypes = v->compatible_railtypes;
 		if (override_railtype) pf_railtypes.Set(GetAllCompatibleRailTypes(v->railtypes));
 		q.pf_railtypes = pf_railtypes.base();
+		q.all_railtypes = GetAllCompatibleRailTypes(v->railtypes).base();
 
 		/* CYapfDestinationTileOrStationRailT::SetDestination */
 		q.dest_kind = 0;

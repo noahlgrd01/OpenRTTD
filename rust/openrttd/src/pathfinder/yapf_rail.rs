@@ -22,7 +22,6 @@ use super::yapf::{KeyHasher, Node, Search, Yapf};
 use crate::map::tile::TileType;
 use crate::map::{INVALID_TILE, MapState, TileIndex};
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::hash::BuildHasherDefault;
 
 const YAPF_TILE_LENGTH: i32 = 100;
@@ -132,30 +131,11 @@ fn node_key(tile: TileIndex, td: u8) -> u64 {
     (tile as u64) << 4 | td as u64
 }
 
-/// The C++ side of the train pathfinder; `ctx` is the `Train *`.
+/// The C++ side of the train pathfinder.
 #[repr(C)]
 pub struct RailPfHost {
-    pub ctx: *mut c_void,
-    /// `IsSafeWaitingPosition(v, tile, td, include_line_end, forbid_90deg)`.
-    pub is_safe_waiting_position: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, td: u8, include_line_end: bool, forbid_90deg: bool) -> bool,
-    /// `IsWaitingPositionFree(v, tile, td, forbid_90deg)`.
-    pub is_waiting_position_free: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, td: u8, forbid_90deg: bool) -> bool,
     /// `HasBridgeFlatRamp(GetTileSlope(tile), axis)` of a bridge head.
     pub bridge_flat_ramp: unsafe extern "C" fn(tile: u32) -> bool,
-    /// `ReserveRailStationPlatform(tile, dir)`: advances `tile` past the reserved tiles or to the reserved one.
-    pub reserve_station_platform: unsafe extern "C" fn(tile: *mut u32, dir: u8, origin: u32) -> bool,
-    /// `TryReserveRailTrack(tile, track)`.
-    pub try_reserve_rail_track: unsafe extern "C" fn(tile: u32, track: u8) -> bool,
-    /// Turn a green path signal against the path red.
-    pub turn_signal_red: unsafe extern "C" fn(tile: u32, td: u8),
-    /// Turn a signal turned red back to green.
-    pub set_signal_green: unsafe extern "C" fn(tile: u32, td: u8),
-    /// Path reservation triggers of a rail waypoint tile.
-    pub trigger_waypoint: unsafe extern "C" fn(tile: u32),
-    /// `SetRailStationReservation(tile, false)`.
-    pub unreserve_station_tile: unsafe extern "C" fn(tile: u32),
-    /// `UnreserveRailTrack(tile, track)`.
-    pub unreserve_rail_track: unsafe extern "C" fn(tile: u32, track: u8),
 }
 
 /// The train, its destination, the settings and the rail and bridge tables.
@@ -168,6 +148,8 @@ pub struct RailPfQuery {
     pub veh_railtypes: u64,
     /// The rail types of the search (`GetCompatibleRailTypes`, with the override of the safe tile search).
     pub pf_railtypes: u64,
+    /// `GetAllCompatibleRailTypes(Train::railtypes)`.
+    pub all_railtypes: u64,
     /// The destination: 0 a tile, 1 a rail station or waypoint, 2 any depot.
     pub dest_kind: u8,
     pub dest_station: u16,
@@ -412,11 +394,11 @@ impl<'a> RailSearch<'a> {
     }
 
     fn is_safe(&self, tile: TileIndex, td: u8, include_line_end: bool, forbid_90deg: bool) -> bool {
-        unsafe { (self.h.is_safe_waiting_position)(self.h.ctx, tile, td, include_line_end, forbid_90deg) }
+        crate::rail::pbs::is_safe_waiting_position(self.q.owner, self.q.all_railtypes, tile, td, include_line_end, forbid_90deg)
     }
 
     fn is_free(&self, tile: TileIndex, td: u8, forbid_90deg: bool) -> bool {
-        unsafe { (self.h.is_waiting_position_free)(self.h.ctx, tile, td, forbid_90deg) }
+        crate::rail::pbs::is_waiting_position_free(self.q.owner, tile, td, forbid_90deg)
     }
 
     /// `PfDetectDestination(tile, td)`.
@@ -953,13 +935,13 @@ impl<'a> RailSearch<'a> {
         let m = map();
         let rev_td = reverse_trackdir(td);
         if m.is_rail_station_tile(tile) {
-            if !unsafe { (self.h.reserve_station_platform)(&mut tile, TRACKDIR_TO_EXITDIR[rev_td as usize], self.origin_tile) } {
+            if !crate::rail::pbs::reserve_station_platform(&mut tile, TRACKDIR_TO_EXITDIR[rev_td as usize], self.origin_tile) {
                 /* The platform could not be reserved, undo. */
                 self.res_fail_tile = tile;
                 self.res_fail_td = td;
             }
         } else {
-            if !unsafe { (self.h.try_reserve_rail_track)(tile, td & 7) } {
+            if !crate::rail::pbs::try_reserve_rail_track(tile, td & 7, true) {
                 /* The tile could not be reserved, undo. */
                 self.res_fail_tile = tile;
                 self.res_fail_td = td;
@@ -970,10 +952,11 @@ impl<'a> RailSearch<'a> {
                 m.is_tile_type(tile, TileType::Railway) && m.has_signal_on_trackdir(tile, rev_td) && is_pbs_signal(m.signal_type(tile, rev_td & 7));
             if pbs_against && m.signal_green(tile, rev_td) {
                 self.signals_set_to_red.push((tile, rev_td));
-                unsafe { (self.h.turn_signal_red)(tile, rev_td) };
+                crate::rail::pbs::set_signal_state(tile, rev_td, false);
+                crate::rail::mark_tile_dirty(tile);
             }
             if m.is_rail_waypoint_tile(tile) {
-                unsafe { (self.h.trigger_waypoint)(tile) };
+                crate::rail::trigger_station(tile);
             }
         }
         tile != self.res_dest_tile || td != self.res_dest_td
@@ -986,11 +969,11 @@ impl<'a> RailSearch<'a> {
             let start = tile;
             let dir = TRACKDIR_TO_EXITDIR[reverse_trackdir(td) as usize] as usize;
             while (tile != self.res_fail_tile || td != self.res_fail_td) && m.is_compatible_train_station_tile(tile, start, self.compatible) {
-                unsafe { (self.h.unreserve_station_tile)(tile) };
+                crate::rail::pbs::set_station_reservation(tile, false);
                 tile = m.tile_add_diagdir(tile, dir);
             }
         } else if tile != self.res_fail_tile || td != self.res_fail_td {
-            unsafe { (self.h.unreserve_rail_track)(tile, td & 7) };
+            crate::rail::pbs::unreserve_rail_track(tile, td & 7);
         }
         (tile != self.res_dest_tile || td != self.res_dest_td) && (tile != self.res_fail_tile || td != self.res_fail_td)
     }
@@ -1032,7 +1015,7 @@ impl<'a> RailSearch<'a> {
                 }
                 /* Re-instate the green path signals we turned red. */
                 for &(tile, td) in &self.signals_set_to_red {
-                    unsafe { (self.h.set_signal_green)(tile, td) };
+                    crate::rail::pbs::set_signal_state(tile, td, true);
                 }
                 return false;
             }

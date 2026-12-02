@@ -288,7 +288,7 @@ pub struct RailFollower<'a> {
 
 impl RailFollower<'_> {
     /// `Rail90DegTurnDisallowed(rt1, rt2, def)`.
-    fn turn_90deg_disallowed(&self, rt1: u8, rt2: u8, def: bool) -> bool {
+    pub fn turn_90deg_disallowed(&self, rt1: u8, rt2: u8, def: bool) -> bool {
         if rt1 == INVALID_RAILTYPE || rt2 == INVALID_RAILTYPE {
             return def;
         }

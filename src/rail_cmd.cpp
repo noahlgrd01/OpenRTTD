@@ -37,6 +37,8 @@
 #include "table/railtypes.h"
 #include "table/track_land.h"
 
+#include "rust/rttd_ffi.h"
+
 #include "safeguards.h"
 
 /** Helper type for lists/vectors of trains */
@@ -139,6 +141,15 @@ void InitRailTypes()
 		_sorted_railtypes.push_back(rt);
 	}
 	std::sort(_sorted_railtypes.begin(), _sorted_railtypes.end(), CompareRailTypes);
+
+	/* The rail type tables of the Rust railway code (rust/openrttd/src/rail). */
+	std::array<uint64_t, RAILTYPE_END> compatible;
+	std::array<uint8_t, RAILTYPE_END> flags_90deg;
+	for (const RailTypeInfo &rti : _railtypes) {
+		compatible[rti.Index()] = rti.compatible_railtypes.base();
+		flags_90deg[rti.Index()] = (rti.flags.Test(RailTypeFlag::Allow90Deg) ? 1 : 0) | (rti.flags.Test(RailTypeFlag::Disallow90Deg) ? 2 : 0);
+	}
+	rttd_rail_set_types(compatible.data(), flags_90deg.data());
 }
 
 /**
