@@ -186,7 +186,7 @@ void LinkGraphJob::Init()
 	uint size = this->Size();
 	this->nodes.reserve(size);
 	for (uint i = 0; i < size; ++i) {
-		this->nodes.emplace_back(this->link_graph.nodes[i]);
+		this->nodes.emplace_back(this->link_graph[i]);
 	}
 }
 
@@ -218,8 +218,8 @@ void LinkGraphJob::RunCalculation()
 	nodes.reserve(this->Size());
 	for (NodeID i = 0; i < this->Size(); ++i) {
 		const LinkGraph::BaseNode &n = this->link_graph[i];
-		nodes.push_back({n.supply, n.demand, n.xy.base(), static_cast<uint32_t>(edges.size()), static_cast<uint32_t>(n.edges.size()), n.station.base()});
-		for (const LinkGraph::BaseEdge &e : n.edges) edges.push_back({e.travel_time_sum, e.capacity, e.dest_node});
+		nodes.push_back({n.supply, n.demand, n.xy.base(), static_cast<uint32_t>(edges.size()), static_cast<uint32_t>(n.Edges().size()), n.station.base()});
+		for (const LinkGraph::BaseEdge &e : n.Edges()) edges.push_back({e.travel_time_sum, e.capacity, e.dest_node});
 	}
 
 	CargoType cargo = this->Cargo();

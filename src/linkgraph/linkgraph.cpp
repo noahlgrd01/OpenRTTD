@@ -10,25 +10,130 @@
 #include "../stdafx.h"
 #include "../core/pool_func.hpp"
 #include "linkgraph.h"
+#include "../rust/rttd_ffi.h"
 
 #include "../safeguards.h"
 
 /* Initialize the link-graph-pool */
 LinkGraphPool _link_graph_pool("LinkGraph");
 
+/* The nodes and edges are stored in Rust (rust/openrttd/src/linkgraph/graph.rs); a BaseNode is the start of a node there. */
+static_assert(sizeof(LinkGraph::BaseEdge) == 32 && offsetof(LinkGraph::BaseEdge, travel_time_sum) == 8 && offsetof(LinkGraph::BaseEdge, dest_node) == 24);
+static_assert(offsetof(LinkGraph::BaseNode, station) == 8 && offsetof(LinkGraph::BaseNode, xy) == 12 && offsetof(LinkGraph::BaseNode, last_update) == 16);
+
+static RttdLinkGraphNode *RN(const LinkGraph::BaseNode *n) { return reinterpret_cast<RttdLinkGraphNode *>(const_cast<LinkGraph::BaseNode *>(n)); }
+static LinkGraph::BaseNode &BN(RttdLinkGraphNode *n) { return *reinterpret_cast<LinkGraph::BaseNode *>(n); }
+
 /**
- * Create a node or clear it.
- * @param xy Location of the associated station.
- * @param st ID of the associated station.
- * @param demand Demand for cargo at the station.
+ * Real constructor.
+ * @param index Unique identifier of this graph.
+ * @param cargo Cargo the link graph is about.
  */
-LinkGraph::BaseNode::BaseNode(TileIndex xy, StationID st, uint demand)
+LinkGraph::LinkGraph(LinkGraphID index, CargoType cargo) :
+	RustOpaquePoolItem<LinkGraph, LinkGraphID, &_link_graph_pool>(index), cargo(cargo), last_compression(TimerGameEconomy::date), nodes(rttd_lg_new())
 {
-	this->xy = xy;
-	this->supply = 0;
-	this->demand = demand;
-	this->station = st;
-	this->last_update = EconomyTime::INVALID_DATE;
+}
+
+/**
+ * Copy a link graph, including its index; used by link graph jobs.
+ * @param other The link graph to copy.
+ */
+LinkGraph::LinkGraph(const LinkGraph &other) :
+	RustOpaquePoolItem<LinkGraph, LinkGraphID, &_link_graph_pool>(other), cargo(other.cargo), last_compression(other.last_compression), nodes(rttd_lg_clone(other.nodes))
+{
+}
+
+LinkGraph::~LinkGraph()
+{
+	rttd_lg_free(this->nodes);
+}
+
+/**
+ * Get a node with the specified id.
+ * @param num ID of the node.
+ * @return the Requested node.
+ */
+LinkGraph::BaseNode &LinkGraph::operator[](NodeID num)
+{
+	assert(num < this->Size());
+	return BN(rttd_lg_node(this->nodes, num));
+}
+
+/**
+ * Get a const reference to a node with the specified id.
+ * @param num ID of the node.
+ * @return the Requested node.
+ */
+const LinkGraph::BaseNode &LinkGraph::operator[](NodeID num) const
+{
+	assert(num < this->Size());
+	return BN(rttd_lg_node(this->nodes, num));
+}
+
+/**
+ * Get the current size of the component.
+ * @return Size.
+ */
+NodeID LinkGraph::Size() const
+{
+	return rttd_lg_size(this->nodes);
+}
+
+/**
+ * Get the outgoing edges of this node, sorted by destination.
+ * @return The edges, valid until the edges of the node change.
+ */
+std::span<LinkGraph::BaseEdge> LinkGraph::BaseNode::Edges()
+{
+	size_t len;
+	BaseEdge *edges = reinterpret_cast<BaseEdge *>(rttd_lg_node_edges(RN(this), &len));
+	return {edges, len};
+}
+
+/**
+ * Get the outgoing edges of this node, sorted by destination.
+ * @return The edges, valid until the edges of the node change.
+ */
+std::span<const LinkGraph::BaseEdge> LinkGraph::BaseNode::Edges() const
+{
+	size_t len;
+	const BaseEdge *edges = reinterpret_cast<const BaseEdge *>(rttd_lg_node_edges(RN(this), &len));
+	return {edges, len};
+}
+
+LinkGraph::BaseEdge &LinkGraph::BaseNode::PushEdge(const BaseEdge &edge)
+{
+	return *reinterpret_cast<BaseEdge *>(rttd_lg_node_push_edge(RN(this), reinterpret_cast<const RttdLgGraphEdge &>(edge)));
+}
+
+/** Sort the edges by destination, after loading them unsorted. */
+void LinkGraph::BaseNode::SortEdges()
+{
+	rttd_lg_node_sort_edges(RN(this));
+}
+
+/**
+ * Check if an edge to a destination is present.
+ * @param dest Wanted edge destination.
+ * @return True if an edge is present.
+ */
+bool LinkGraph::BaseNode::HasEdgeTo(NodeID dest) const
+{
+	return rttd_lg_node_has_edge(RN(this), dest);
+}
+
+LinkGraph::BaseEdge &LinkGraph::BaseNode::operator[](NodeID to)
+{
+	BaseEdge *edge = reinterpret_cast<BaseEdge *>(rttd_lg_node_edge(RN(this), to));
+	assert(edge != nullptr);
+	return *edge;
+}
+
+const LinkGraph::BaseEdge &LinkGraph::BaseNode::operator[](NodeID to) const
+{
+	const BaseEdge *edge = reinterpret_cast<const BaseEdge *>(rttd_lg_node_edge(RN(this), to));
+	assert(edge != nullptr);
+	return *edge;
 }
 
 /**
@@ -53,34 +158,14 @@ LinkGraph::BaseEdge::BaseEdge(NodeID dest_node)
 void LinkGraph::ShiftDates(TimerGameEconomy::Date interval)
 {
 	this->last_compression += interval;
-	for (NodeID node1 = 0; node1 < this->Size(); ++node1) {
-		BaseNode &source = this->nodes[node1];
-		if (source.last_update != EconomyTime::INVALID_DATE) source.last_update += interval;
-		for (BaseEdge &edge : this->nodes[node1].edges) {
-			if (edge.last_unrestricted_update != EconomyTime::INVALID_DATE) edge.last_unrestricted_update += interval;
-			if (edge.last_restricted_update != EconomyTime::INVALID_DATE) edge.last_restricted_update += interval;
-		}
-	}
+	rttd_lg_shift_dates(this->nodes, interval.base());
 }
 
+/** Halve the supplies, capacities and usages, so that the statistics follow recent changes. */
 void LinkGraph::Compress()
 {
 	this->last_compression = TimerGameEconomy::Date{(TimerGameEconomy::date + this->last_compression).base() / 2};
-	for (NodeID node1 = 0; node1 < this->Size(); ++node1) {
-		this->nodes[node1].supply /= 2;
-		for (BaseEdge &edge : this->nodes[node1].edges) {
-			if (edge.capacity > 0) {
-				uint new_capacity = std::max(1U, edge.capacity / 2);
-				if (edge.capacity < (1 << 16)) {
-					edge.travel_time_sum = edge.travel_time_sum * new_capacity / edge.capacity;
-				} else if (edge.travel_time_sum != 0) {
-					edge.travel_time_sum = std::max<uint64_t>(1, edge.travel_time_sum / 2);
-				}
-				edge.capacity = new_capacity;
-				edge.usage /= 2;
-			}
-		}
-	}
+	rttd_lg_compress(this->nodes);
 }
 
 /**
@@ -93,18 +178,11 @@ void LinkGraph::Merge(LinkGraph *other)
 	TimerGameEconomy::Date other_age = TimerGameEconomy::date - other->last_compression + 1;
 	NodeID first = this->Size();
 	for (NodeID node1 = 0; node1 < other->Size(); ++node1) {
-		Station *st = Station::Get(other->nodes[node1].station);
+		Station *st = Station::Get((*other)[node1].station);
 		NodeID new_node = this->AddNode(st);
-		this->nodes[new_node].supply = LinkGraph::Scale(other->nodes[node1].supply, age, other_age);
+		rttd_lg_merge_node(this->nodes, new_node, other->nodes, node1, first, age.base(), other_age.base());
 		st->goods[this->cargo].link_graph = this->index;
 		st->goods[this->cargo].node = new_node;
-
-		for (BaseEdge &e : other->nodes[node1].edges) {
-			BaseEdge &new_edge = this->nodes[new_node].edges.emplace_back(first + e.dest_node);
-			new_edge.capacity = LinkGraph::Scale(e.capacity, age, other_age);
-			new_edge.usage = LinkGraph::Scale(e.usage, age, other_age);
-			new_edge.travel_time_sum = LinkGraph::Scale(e.travel_time_sum, age, other_age);
-		}
 	}
 	delete other;
 }
@@ -116,26 +194,9 @@ void LinkGraph::Merge(LinkGraph *other)
 void LinkGraph::RemoveNode(NodeID id)
 {
 	assert(id < this->Size());
-
-	NodeID last_node = this->Size() - 1;
-	Station::Get(this->nodes[last_node].station)->goods[this->cargo].node = id;
-	/* Erase node by swapping with the last element. Node index is referenced
-	 * directly from station goods entries so the order and position must remain. */
-	this->nodes[id] = this->nodes.back();
-	this->nodes.pop_back();
-	for (auto &n : this->nodes) {
-		/* Find iterator position where an edge to id would be. */
-		auto [first, last] = std::equal_range(n.edges.begin(), n.edges.end(), id);
-		/* Remove potential node (erasing an empty range is safe). */
-		auto insert = n.edges.erase(first, last);
-		/* As the edge list is sorted, a potential edge to last_node will always be the last edge. */
-		if (!n.edges.empty() && n.edges.back().dest_node == last_node) {
-			/* Change dest ID and move into the spot of the deleted edge. */
-			n.edges.back().dest_node = id;
-			n.edges.insert(insert, n.edges.back());
-			n.edges.pop_back();
-		}
-	}
+	/* The node index is referenced directly from station goods entries, so the moved last node's entry is updated. */
+	StationID moved{rttd_lg_remove_node(this->nodes, id)};
+	Station::Get(moved)->goods[this->cargo].node = id;
 }
 
 /**
@@ -149,11 +210,7 @@ void LinkGraph::RemoveNode(NodeID id)
 NodeID LinkGraph::AddNode(const Station *st)
 {
 	const GoodsEntry &good = st->goods[this->cargo];
-
-	NodeID new_node = this->Size();
-	this->nodes.emplace_back(st->xy, st->index, good.status.Test(GoodsEntry::State::Acceptance));
-
-	return new_node;
+	return rttd_lg_add_node(this->nodes, st->xy.base(), st->index.base(), good.status.Test(GoodsEntry::State::Acceptance));
 }
 
 /**
@@ -167,14 +224,7 @@ NodeID LinkGraph::AddNode(const Station *st)
  */
 void LinkGraph::BaseNode::AddEdge(NodeID to, uint capacity, uint usage, uint32_t travel_time, EdgeUpdateModes modes)
 {
-	assert(!this->HasEdgeTo(to));
-
-	BaseEdge &edge = *this->edges.emplace(std::upper_bound(this->edges.begin(), this->edges.end(), to), to);
-	edge.capacity = capacity;
-	edge.usage = usage;
-	edge.travel_time_sum = static_cast<uint64_t>(travel_time) * capacity;
-	if (modes.Test(EdgeUpdateMode::Unrestricted)) edge.last_unrestricted_update = TimerGameEconomy::date;
-	if (modes.Test(EdgeUpdateMode::Restricted)) edge.last_restricted_update = TimerGameEconomy::date;
+	rttd_lg_node_add_edge(RN(this), to, capacity, usage, travel_time, modes.base(), TimerGameEconomy::date.base());
 }
 
 /**
@@ -187,13 +237,7 @@ void LinkGraph::BaseNode::AddEdge(NodeID to, uint capacity, uint usage, uint32_t
  */
 void LinkGraph::BaseNode::UpdateEdge(NodeID to, uint capacity, uint usage, uint32_t travel_time, EdgeUpdateModes modes)
 {
-	assert(capacity > 0);
-	assert(usage <= capacity);
-	if (!this->HasEdgeTo(to)) {
-		this->AddEdge(to, capacity, usage, travel_time, modes);
-	} else {
-		this->GetEdge(to)->Update(capacity, usage, travel_time, modes);
-	}
+	rttd_lg_node_update_edge(RN(this), to, capacity, usage, travel_time, modes.base(), TimerGameEconomy::date.base());
 }
 
 /**
@@ -202,8 +246,7 @@ void LinkGraph::BaseNode::UpdateEdge(NodeID to, uint capacity, uint usage, uint3
  */
 void LinkGraph::BaseNode::RemoveEdge(NodeID to)
 {
-	auto [first, last] = std::equal_range(this->edges.begin(), this->edges.end(), to);
-	this->edges.erase(first, last);
+	rttd_lg_node_remove_edge(RN(this), to);
 }
 
 /**
@@ -218,31 +261,7 @@ void LinkGraph::BaseNode::RemoveEdge(NodeID to)
  */
 void LinkGraph::BaseEdge::Update(uint capacity, uint usage, uint32_t travel_time, EdgeUpdateModes modes)
 {
-	assert(this->capacity > 0);
-	assert(capacity >= usage);
-
-	if (modes.Test(EdgeUpdateMode::Increase)) {
-		if (this->travel_time_sum == 0) {
-			this->travel_time_sum = static_cast<uint64_t>(this->capacity + capacity) * travel_time;
-		} else if (travel_time == 0) {
-			this->travel_time_sum += this->travel_time_sum / this->capacity * capacity;
-		} else {
-			this->travel_time_sum += static_cast<uint64_t>(travel_time) * capacity;
-		}
-		this->capacity += capacity;
-		this->usage += usage;
-	} else if (modes.Test(EdgeUpdateMode::Refresh)) {
-		if (this->travel_time_sum == 0) {
-			this->capacity = std::max(this->capacity, capacity);
-			this->travel_time_sum = static_cast<uint64_t>(travel_time) * this->capacity;
-		} else if (capacity > this->capacity) {
-			this->travel_time_sum = this->travel_time_sum / this->capacity * capacity;
-			this->capacity = capacity;
-		}
-		this->usage = std::max(this->usage, usage);
-	}
-	if (modes.Test(EdgeUpdateMode::Unrestricted)) this->last_unrestricted_update = TimerGameEconomy::date;
-	if (modes.Test(EdgeUpdateMode::Restricted)) this->last_restricted_update = TimerGameEconomy::date;
+	rttd_lg_edge_update(reinterpret_cast<RttdLgGraphEdge *>(this), capacity, usage, travel_time, modes.base(), TimerGameEconomy::date.base());
 }
 
 /**
@@ -253,5 +272,5 @@ void LinkGraph::BaseEdge::Update(uint capacity, uint usage, uint32_t travel_time
 void LinkGraph::Init(uint size)
 {
 	assert(this->Size() == 0);
-	this->nodes.resize(size);
+	rttd_lg_init(this->nodes, size);
 }

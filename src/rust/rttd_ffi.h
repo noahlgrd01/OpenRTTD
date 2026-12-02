@@ -285,7 +285,39 @@ struct RttdRefreshHost {
 	void (*refresh_stats)(void *v, uint8_t cur, uint8_t next, const uint32_t *capacities, bool allow_merge, bool is_full_loading);
 };
 
+/** An edge in a Rust link graph (linkgraph::graph::Edge); same layout as LinkGraph::BaseEdge. */
+struct RttdLgGraphEdge {
+	uint32_t capacity;
+	uint32_t usage;
+	uint64_t travel_time_sum;
+	int32_t last_unrestricted_update;
+	int32_t last_restricted_update;
+	uint16_t dest_node;
+};
+struct RttdLinkGraph;
+struct RttdLinkGraphNode;
+
 extern "C" {
+	RttdLinkGraph *rttd_lg_new();
+	RttdLinkGraph *rttd_lg_clone(const RttdLinkGraph *g);
+	void rttd_lg_free(RttdLinkGraph *g);
+	uint16_t rttd_lg_size(const RttdLinkGraph *g);
+	RttdLinkGraphNode *rttd_lg_node(RttdLinkGraph *g, uint16_t id);
+	void rttd_lg_init(RttdLinkGraph *g, uint32_t size);
+	uint16_t rttd_lg_add_node(RttdLinkGraph *g, uint32_t xy, uint16_t station, uint32_t demand);
+	uint16_t rttd_lg_remove_node(RttdLinkGraph *g, uint16_t id);
+	void rttd_lg_shift_dates(RttdLinkGraph *g, int32_t interval);
+	void rttd_lg_compress(RttdLinkGraph *g);
+	void rttd_lg_merge_node(RttdLinkGraph *g, uint16_t new_node, const RttdLinkGraph *other, uint16_t node, uint16_t first, int32_t age, int32_t other_age);
+	RttdLgGraphEdge *rttd_lg_node_edges(RttdLinkGraphNode *n, size_t *len);
+	RttdLgGraphEdge *rttd_lg_node_edge(RttdLinkGraphNode *n, uint16_t to);
+	bool rttd_lg_node_has_edge(const RttdLinkGraphNode *n, uint16_t to);
+	void rttd_lg_node_add_edge(RttdLinkGraphNode *n, uint16_t to, uint32_t capacity, uint32_t usage, uint32_t travel_time, uint8_t modes, int32_t date);
+	void rttd_lg_node_update_edge(RttdLinkGraphNode *n, uint16_t to, uint32_t capacity, uint32_t usage, uint32_t travel_time, uint8_t modes, int32_t date);
+	void rttd_lg_node_remove_edge(RttdLinkGraphNode *n, uint16_t to);
+	RttdLgGraphEdge *rttd_lg_node_push_edge(RttdLinkGraphNode *n, RttdLgGraphEdge edge);
+	void rttd_lg_node_sort_edges(RttdLinkGraphNode *n);
+	void rttd_lg_edge_update(RttdLgGraphEdge *e, uint32_t capacity, uint32_t usage, uint32_t travel_time, uint8_t modes, int32_t date);
 	void rttd_linkgraph_refresh(const RttdRefreshHost *host, uint8_t cur_implicit_order_index, bool has_cargo);
 	bool rttd_linkgraph_run_job(const RttdLgJobInput *input, const RttdLgJobOutput *output);
 }

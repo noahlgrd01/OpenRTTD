@@ -4143,12 +4143,16 @@ void DeleteStaleLinks(Station *from)
 		LinkGraph *lg = LinkGraph::GetIfValid(ge.link_graph);
 		if (lg == nullptr) continue;
 		std::vector<NodeID> to_remove{};
-		for (Edge &edge : (*lg)[ge.node].edges) {
-			Station *to = Station::Get((*lg)[edge.dest_node].station);
-			assert(to->goods[cargo].node == edge.dest_node);
-			assert(TimerGameEconomy::date >= edge.LastUpdate());
+		/* Refreshing links below can insert edges into this node: the edges are visited by index, up to the count
+		 * at the start. */
+		const size_t num_edges = (*lg)[ge.node].Edges().size();
+		for (size_t edge_index = 0; edge_index < num_edges; ++edge_index) {
+			auto edge_ref = [&]() -> Edge & { return (*lg)[ge.node].Edges()[edge_index]; };
+			Station *to = Station::Get((*lg)[edge_ref().dest_node].station);
+			assert(to->goods[cargo].node == edge_ref().dest_node);
+			assert(TimerGameEconomy::date >= edge_ref().LastUpdate());
 			auto timeout = TimerGameEconomy::Date(LinkGraph::MIN_TIMEOUT_DISTANCE + (DistanceManhattan(from->xy, to->xy) >> 3));
-			if (TimerGameEconomy::date - edge.LastUpdate() > timeout) {
+			if (TimerGameEconomy::date - edge_ref().LastUpdate() > timeout) {
 				bool updated = false;
 
 				if (auto_distributed) {
@@ -4179,7 +4183,7 @@ void DeleteStaleLinks(Station *from)
 						if (!v->IsStoppedInDepot() || TimerGameEconomy::date - v->date_of_last_service <= LinkGraph::STALE_LINK_DEPOT_TIMEOUT) {
 							LinkRefresher::Run(v, false); // Don't allow merging. Otherwise lg might get deleted.
 						}
-						if (edge.LastUpdate() == TimerGameEconomy::date) {
+						if (edge_ref().LastUpdate() == TimerGameEconomy::date) {
 							updated = true;
 							break;
 						}
@@ -4202,12 +4206,12 @@ void DeleteStaleLinks(Station *from)
 					if (ge.HasData()) ge.GetData().flows.DeleteFlows(to->index);
 					RerouteCargo(from, cargo, to->index, from->index);
 				}
-			} else if (edge.last_unrestricted_update != EconomyTime::INVALID_DATE && TimerGameEconomy::date - edge.last_unrestricted_update > timeout) {
-				edge.Restrict();
+			} else if (edge_ref().last_unrestricted_update != EconomyTime::INVALID_DATE && TimerGameEconomy::date - edge_ref().last_unrestricted_update > timeout) {
+				edge_ref().Restrict();
 				if (ge.HasData()) ge.GetData().flows.RestrictFlows(to->index);
 				RerouteCargo(from, cargo, to->index, from->index);
-			} else if (edge.last_restricted_update != EconomyTime::INVALID_DATE && TimerGameEconomy::date - edge.last_restricted_update > timeout) {
-				edge.Release();
+			} else if (edge_ref().last_restricted_update != EconomyTime::INVALID_DATE && TimerGameEconomy::date - edge_ref().last_restricted_update > timeout) {
+				edge_ref().Release();
 			}
 		}
 		/* Remove dead edges. */

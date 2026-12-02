@@ -44,8 +44,8 @@ public:
 
 	void Save(Node *bn) const override
 	{
-		SlSetStructListLength(bn->edges.size());
-		for (Edge &e : bn->edges) {
+		SlSetStructListLength(bn->Edges().size());
+		for (Edge &e : bn->Edges()) {
 			SlObject(&e, this->GetDescription());
 		}
 	}
@@ -78,16 +78,16 @@ public:
 
 			/* Build edge list from edge matrix. */
 			for (NodeID to = edges[_linkgraph_from].dest_node; to != INVALID_NODE; to = edges[to].dest_node) {
-				auto &edge = bn->edges.emplace_back(edges[to]);
+				auto &edge = bn->PushEdge(edges[to]);
 				edge.dest_node = to;
 			}
 			/* Sort by destination. */
-			std::sort(bn->edges.begin(), bn->edges.end());
+			bn->SortEdges();
 		} else {
 			/* Edge data is now a simple vector and not any kind of matrix. */
 			size_t size = SlGetStructListLength(UINT16_MAX);
 			for (size_t i = 0; i < size; i++) {
-				auto &edge = bn->edges.emplace_back();
+				auto &edge = bn->PushEdge(Edge{});
 				SlObject(&edge, this->GetLoadDescription());
 			}
 		}
@@ -113,7 +113,7 @@ public:
 		SlSetStructListLength(lg->Size());
 		for (NodeID from = 0; from < lg->Size(); ++from) {
 			_linkgraph_from = from;
-			SlObject(&lg->nodes[from], this->GetDescription());
+			SlObject(&(*lg)[from], this->GetDescription());
 		}
 	}
 
@@ -125,7 +125,7 @@ public:
 		lg->Init(length);
 		for (NodeID from = 0; from < length; ++from) {
 			_linkgraph_from = from;
-			SlObject(&lg->nodes[from], this->GetLoadDescription());
+			SlObject(&(*lg)[from], this->GetLoadDescription());
 		}
 	}
 };

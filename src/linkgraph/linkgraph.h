@@ -16,8 +16,11 @@
 #include "../timer/timer_game_economy.h"
 #include "../saveload/saveload_type.h"
 #include "linkgraph_type.h"
+#include <span>
 
 class LinkGraph;
+struct RttdLinkGraph; ///< The nodes and edges of a link graph, stored in Rust (linkgraph::graph::Graph).
+struct RttdLinkGraphNode; ///< A node in Rust (linkgraph::graph::Node), whose first fields are a BaseNode.
 
 /**
  * Type of the pool for link graph components. Each station can be in at up to
@@ -101,17 +104,30 @@ public:
 	 * Node of the link graph. contains all relevant information from the associated
 	 * station. It's copied so that the link graph job can work on its own data set
 	 * in a separate thread.
+	 * Nodes are stored in Rust (rust/openrttd/src/linkgraph/graph.rs) and only seen through references; the
+	 * outgoing edges, sorted by destination, are reached by #Edges.
 	 */
 	struct BaseNode {
-		uint supply = 0; ///< Supply at the station.
-		uint demand = 0; ///< Acceptance at the station.
-		StationID station = StationID::Invalid(); ///< Station ID.
-		TileIndex xy = INVALID_TILE; ///< Location of the station referred to by the node.
-		TimerGameEconomy::Date last_update{}; ///< When the supply was last updated.
+		uint supply; ///< Supply at the station.
+		uint demand; ///< Acceptance at the station.
+		StationID station; ///< Station ID.
+		TileIndex xy; ///< Location of the station referred to by the node.
+		TimerGameEconomy::Date last_update; ///< When the supply was last updated.
 
-		std::vector<BaseEdge> edges; ///< Sorted list of outgoing edges from this node.
+		BaseNode() = delete;
+		BaseNode(const BaseNode &) = delete;
+		BaseNode &operator=(const BaseNode &) = delete;
 
-		BaseNode(TileIndex xy = INVALID_TILE, StationID st = StationID::Invalid(), uint demand = 0);
+		std::span<BaseEdge> Edges();
+		std::span<const BaseEdge> Edges() const;
+
+		/**
+		 * Append an edge while loading; the edges have to be sorted afterwards if not appended in order.
+		 * @param edge The edge to append.
+		 * @return The appended edge, valid until the edges of the node change.
+		 */
+		BaseEdge &PushEdge(const BaseEdge &edge);
+		void SortEdges();
 
 		/**
 		 * Update the node's supply and set last_update to the current date.
@@ -145,41 +161,11 @@ public:
 		void UpdateEdge(NodeID to, uint capacity, uint usage, uint32_t time, EdgeUpdateModes modes);
 		void RemoveEdge(NodeID to);
 
-		/**
-		 * Check if an edge to a destination is present.
-		 * @param dest Wanted edge destination.
-		 * @return True if an edge is present.
-		 */
-		bool HasEdgeTo(NodeID dest) const
-		{
-			return std::binary_search(this->edges.begin(), this->edges.end(), dest);
-		}
+		bool HasEdgeTo(NodeID dest) const;
 
-		BaseEdge &operator[](NodeID to)
-		{
-			assert(this->HasEdgeTo(to));
-			return *GetEdge(to);
-		}
-
-		const BaseEdge &operator[](NodeID to) const
-		{
-			assert(this->HasEdgeTo(to));
-			return *GetEdge(to);
-		}
-
-	private:
-		std::vector<BaseEdge>::iterator GetEdge(NodeID dest)
-		{
-			return std::lower_bound(this->edges.begin(), this->edges.end(), dest);
-		}
-
-		std::vector<BaseEdge>::const_iterator GetEdge(NodeID dest) const
-		{
-			return std::lower_bound(this->edges.begin(), this->edges.end(), dest);
-		}
+		BaseEdge &operator[](NodeID to);
+		const BaseEdge &operator[](NodeID to) const;
 	};
-
-	typedef std::vector<BaseNode> NodeVector;
 
 	/** Minimum effective distance for timeout calculation. */
 	static const uint MIN_TIMEOUT_DISTANCE = 32;
@@ -208,8 +194,10 @@ public:
 	 * @param index Unique identifier of this graph.
 	 * @param cargo Cargo the link graph is about.
 	 */
-	LinkGraph(LinkGraphID index, CargoType cargo = INVALID_CARGO) :
-		RustOpaquePoolItem<LinkGraph, LinkGraphID, &_link_graph_pool>(index), cargo(cargo), last_compression(TimerGameEconomy::date) {}
+	LinkGraph(LinkGraphID index, CargoType cargo = INVALID_CARGO);
+	LinkGraph(const LinkGraph &other);
+	LinkGraph &operator=(const LinkGraph &) = delete;
+	~LinkGraph();
 
 	void Init(uint size);
 	void ShiftDates(TimerGameEconomy::Date interval);
@@ -229,20 +217,20 @@ public:
 	 * @param num ID of the node.
 	 * @return the Requested node.
 	 */
-	inline BaseNode &operator[](NodeID num) { return this->nodes[num]; }
+	BaseNode &operator[](NodeID num);
 
 	/**
 	 * Get a const reference to a node with the specified id.
 	 * @param num ID of the node.
 	 * @return the Requested node.
 	 */
-	inline const BaseNode &operator[](NodeID num) const { return this->nodes[num]; }
+	const BaseNode &operator[](NodeID num) const;
 
 	/**
 	 * Get the current size of the component.
 	 * @return Size.
 	 */
-	inline NodeID Size() const { return (NodeID)this->nodes.size(); }
+	NodeID Size() const;
 
 	/**
 	 * Get date of last compression.
@@ -278,7 +266,7 @@ protected:
 
 	CargoType cargo = INVALID_CARGO; ///< Cargo of this component's link graph.
 	TimerGameEconomy::Date last_compression{}; ///< Last time the capacities and supplies were compressed.
-	NodeVector nodes{}; ///< Nodes in the component.
+	RttdLinkGraph *nodes = nullptr; ///< Nodes in the component, stored in Rust.
 };
 
 #endif /* LINKGRAPH_H */

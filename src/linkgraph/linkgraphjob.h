@@ -67,8 +67,9 @@ public:
 
 		NodeAnnotation(const LinkGraph::BaseNode &node) : base(node)
 		{
-			this->edges.reserve(node.edges.size());
-			for (auto &e : node.edges) this->edges.emplace_back(e);
+			std::span<const LinkGraph::BaseEdge> base_edges = node.Edges();
+			this->edges.reserve(base_edges.size());
+			for (auto &e : base_edges) this->edges.emplace_back(e);
 		}
 
 		/**

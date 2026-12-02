@@ -14,5 +14,6 @@
 //! calculation in between is done here on a flat copy.
 
 pub mod flowstat;
+pub mod graph;
 pub mod job;
 pub mod refresh;
