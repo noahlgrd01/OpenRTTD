@@ -68,6 +68,8 @@
 
 #include "rust/rttd_vehicle.h"
 
+#include "rust/rttd_ffi.h"
+
 #include "safeguards.h"
 
 /** @{
@@ -2141,36 +2143,8 @@ PaletteID GetVehiclePalette(const Vehicle *v)
  */
 void Vehicle::DeleteUnreachedImplicitOrders()
 {
-	if (this->IsGroundVehicle()) {
-		GroundVehicleFlags &gv_flags = this->GetGroundVehicleFlags();
-		if (gv_flags.Test(GroundVehicleFlag::SuppressImplicitOrders)) {
-			/* Do not delete orders, only skip them */
-			gv_flags.Reset(GroundVehicleFlag::SuppressImplicitOrders);
-			this->cur_implicit_order_index = this->cur_real_order_index;
-			InvalidateVehicleOrder(this, 0);
-			return;
-		}
-	}
-
-	auto orders = this->Orders();
-	VehicleOrderID cur = this->cur_implicit_order_index;
-	while (cur != INVALID_VEH_ORDER_ID) {
-		if (this->cur_implicit_order_index == this->cur_real_order_index) break;
-
-		if (orders[cur].IsType(OT_IMPLICIT)) {
-			DeleteOrder(this, this->cur_implicit_order_index);
-			/* DeleteOrder does various magic with order_indices, so resync 'order' with 'cur_implicit_order_index' */
-		} else {
-			/* Skip non-implicit orders, e.g. service-orders */
-			if (cur < this->orders->GetNext(cur)) {
-				this->cur_implicit_order_index++;
-			} else {
-				/* Wrapped around. */
-				this->cur_implicit_order_index = 0;
-			}
-			cur = this->orders->GetNext(cur);
-		}
-	}
+	RttdOrderVehicle view = this->RttdOrderView();
+	rttd_order_delete_unreached_implicit(&view);
 }
 
 /**
@@ -2182,103 +2156,8 @@ void Vehicle::BeginLoading()
 	assert(IsTileType(this->GetMovingFront()->tile, TileType::Station) || this->type == VehicleType::Ship);
 
 	TimerGameTick::Ticks travel_time = TimerGameTick::counter - this->last_loading_tick;
-	if (this->current_order.IsType(OT_GOTO_STATION) &&
-			this->current_order.GetDestination() == this->last_station_visited) {
-		this->DeleteUnreachedImplicitOrders();
-
-		/* Now both order indices point to the destination station, and we can start loading */
-		this->current_order.MakeLoading(true);
-		UpdateVehicleTimetable(this, true);
-
-		/* Furthermore add the Non Stop flag to mark that this station
-		 * is the actual destination of the vehicle, which is (for example)
-		 * necessary to be known for HandleTrainLoading to determine
-		 * whether the train is lost or not; not marking a train lost
-		 * that arrives at random stations is bad. */
-		this->current_order.SetNonStopType({OrderNonStopFlag::NonStop, OrderNonStopFlag::GoVia});
-
-	} else {
-		/* We weren't scheduled to stop here. Insert an implicit order
-		 * to show that we are stopping here.
-		 * While only groundvehicles have implicit orders, e.g. aircraft might still enter
-		 * the 'wrong' terminal when skipping orders etc. */
-		Order *in_list = this->GetOrder(this->cur_implicit_order_index);
-		if (this->IsGroundVehicle() &&
-				(in_list == nullptr || !in_list->IsType(OT_IMPLICIT) ||
-				in_list->GetDestination() != this->last_station_visited)) {
-			bool suppress_implicit_orders = this->GetGroundVehicleFlags().Test(GroundVehicleFlag::SuppressImplicitOrders);
-			/* Do not create consecutive duplicates of implicit orders */
-			const Order *prev_order = this->cur_implicit_order_index > 0 ? this->GetOrder(this->cur_implicit_order_index - 1) : (this->GetNumOrders() > 1 ? this->GetLastOrder() : nullptr);
-			if (prev_order == nullptr ||
-					(!prev_order->IsType(OT_IMPLICIT) && !prev_order->IsType(OT_GOTO_STATION)) ||
-					prev_order->GetDestination() != this->last_station_visited) {
-
-				/* Prefer deleting implicit orders instead of inserting new ones,
-				 * so test whether the right order follows later. In case of only
-				 * implicit orders treat the last order in the list like an
-				 * explicit one, except if the overall number of orders surpasses
-				 * IMPLICIT_ORDER_ONLY_CAP. */
-				int target_index = this->cur_implicit_order_index;
-				bool found = false;
-				while (target_index != this->cur_real_order_index || this->GetNumManualOrders() == 0) {
-					const Order *order = this->GetOrder(target_index);
-					if (order == nullptr) break; // No orders.
-					if (order->IsType(OT_IMPLICIT) && order->GetDestination() == this->last_station_visited) {
-						found = true;
-						break;
-					}
-					target_index++;
-					if (target_index >= this->orders->GetNumOrders()) {
-						if (this->GetNumManualOrders() == 0 &&
-								this->GetNumOrders() < IMPLICIT_ORDER_ONLY_CAP) {
-							break;
-						}
-						target_index = 0;
-					}
-					if (target_index == this->cur_implicit_order_index) break; // Avoid infinite loop.
-				}
-
-				if (found) {
-					if (suppress_implicit_orders) {
-						/* Skip to the found order */
-						this->cur_implicit_order_index = target_index;
-						InvalidateVehicleOrder(this, 0);
-					} else {
-						/* Delete all implicit orders up to the station we just reached */
-						const Order *order = this->GetOrder(this->cur_implicit_order_index);
-						while (!order->IsType(OT_IMPLICIT) || order->GetDestination() != this->last_station_visited) {
-							if (order->IsType(OT_IMPLICIT)) {
-								DeleteOrder(this, this->cur_implicit_order_index);
-							} else {
-								/* Skip non-implicit orders, e.g. service-orders */
-								++this->cur_implicit_order_index;
-							}
-							order = this->GetOrder(this->cur_implicit_order_index);
-
-							/* Wrapped around. */
-							if (order == nullptr) {
-								this->cur_implicit_order_index = 0;
-								order = this->GetOrder(this->cur_implicit_order_index);
-							}
-							assert(order != nullptr);
-						}
-					}
-				} else if (!suppress_implicit_orders &&
-						(this->orders == nullptr ? OrderList::CanAllocateItem() : this->orders->GetNumOrders() < MAX_VEH_ORDER_ID)) {
-					/* Insert new implicit order */
-					Order implicit_order{};
-					implicit_order.MakeImplicit(this->last_station_visited);
-					InsertOrder(this, std::move(implicit_order), this->cur_implicit_order_index);
-					if (this->cur_implicit_order_index > 0) --this->cur_implicit_order_index;
-
-					/* InsertOrder disabled creation of implicit orders for all vehicles with the same implicit order.
-					 * Reenable it for this vehicle */
-					this->GetGroundVehicleFlags().Reset(GroundVehicleFlag::SuppressImplicitOrders);
-				}
-			}
-		}
-		this->current_order.MakeLoading(false);
-	}
+	RttdOrderVehicle view = this->RttdOrderView();
+	rttd_order_begin_loading(&view);
 
 	if (this->last_loading_station != StationID::Invalid() &&
 			this->last_loading_station != this->last_station_visited &&
@@ -2324,60 +2203,74 @@ void Vehicle::CancelReservation(StationID next, Station *st)
 void Vehicle::LeaveStation()
 {
 	assert(this->current_order.IsType(OT_LOADING));
+	RttdOrderVehicle view = this->RttdOrderView();
+	rttd_order_leave_station(&view);
+}
 
-	delete this->cargo_payment;
-	assert(this->cargo_payment == nullptr); // cleared by ~CargoPayment
+/* Callbacks of the Rust stop handling (rust/openrttd/src/order/stop.rs). */
 
-	/* Only update the timetable if the vehicle was supposed to stop here. */
-	if (this->current_order.GetNonStopType().Any()) UpdateVehicleTimetable(this, false);
+static Vehicle *SV(void *v) { return static_cast<Vehicle *>(v); }
 
-	if (this->current_order.GetLoadType() != OrderLoadType::NoLoad ||
-			this->current_order.GetUnloadType() != OrderUnloadType::NoUnload) {
-		if (this->current_order.CanLeaveWithCargo(this->last_loading_station != StationID::Invalid())) {
-			/* Refresh next hop stats to make sure we've done that at least once
-			 * during the stop and that refit_cap == cargo_cap for each vehicle in
-			 * the consist. */
-			this->ResetRefitCaps();
-			LinkRefresher::Run(this);
+bool OrderSuppressesImplicitOrders(void *v)
+{
+	return SV(v)->IsGroundVehicle() && SV(v)->GetGroundVehicleFlags().Test(GroundVehicleFlag::SuppressImplicitOrders);
+}
 
-			/* if the vehicle could load here or could stop with cargo loaded set the last loading station */
-			this->last_loading_station = this->last_station_visited;
-			this->last_loading_tick = TimerGameTick::counter;
-		} else {
-			/* if the vehicle couldn't load and had to unload or transfer everything
-			 * set the last loading station to invalid as it will leave empty. */
-			this->last_loading_station = StationID::Invalid();
-		}
-	}
+void OrderClearSuppressImplicitOrders(void *v) { SV(v)->GetGroundVehicleFlags().Reset(GroundVehicleFlag::SuppressImplicitOrders); }
+void OrderDelete(void *v, uint8_t index) { DeleteOrder(SV(v), index); }
+bool OrderCanAdd(void *v) { return SV(v)->orders != nullptr || OrderList::CanAllocateItem(); }
 
-	this->current_order.MakeLeaveStation();
-	Station *st = Station::Get(this->last_station_visited);
-	this->CancelReservation(StationID::Invalid(), st);
-	st->loading_vehicles.remove(this);
+void OrderInsertImplicit(void *v, uint16_t station, uint8_t index)
+{
+	Order implicit_order{};
+	implicit_order.MakeImplicit(StationID{station});
+	InsertOrder(SV(v), std::move(implicit_order), index);
+}
 
-	HideFillingPercent(&this->fill_percent_te_id);
-	trip_occupancy = CalcPercentVehicleFilled(this, nullptr);
+void OrderDeleteCargoPayment(void *v)
+{
+	delete SV(v)->cargo_payment;
+	assert(SV(v)->cargo_payment == nullptr); // cleared by ~CargoPayment
+}
 
-	if (this->type == VehicleType::Train && !this->vehstatus.Test(VehState::Crashed)) {
+void OrderRefreshLinks(void *v)
+{
+	SV(v)->ResetRefitCaps();
+	LinkRefresher::Run(SV(v));
+}
+
+void OrderPlayLeaveStationSound(void *v) { SV(v)->PlayLeaveStationSound(); }
+
+/** The rest of #Vehicle::LeaveStation, after the current order became a leave station order. */
+void OrderLeftStation(void *v_ptr)
+{
+	Vehicle *v = SV(v_ptr);
+	Station *st = Station::Get(v->last_station_visited);
+	v->CancelReservation(StationID::Invalid(), st);
+	st->loading_vehicles.remove(v);
+
+	HideFillingPercent(&v->fill_percent_te_id);
+	v->trip_occupancy = CalcPercentVehicleFilled(v, nullptr);
+
+	if (v->type == VehicleType::Train && !v->vehstatus.Test(VehState::Crashed)) {
 		/* Trigger station animation (trains only) */
-		TileIndex tile = this->GetMovingFront()->tile;
+		TileIndex tile = v->GetMovingFront()->tile;
 		if (IsTileType(tile, TileType::Station)) {
 			TriggerStationRandomisation(st, tile, StationRandomTrigger::VehicleDeparts);
 			TriggerStationAnimation(st, tile, StationAnimationTrigger::VehicleDeparts);
 		}
 
-		Train::From(this)->flags.Set(VehicleRailFlag::LeavingStation);
+		Train::From(v)->flags.Set(VehicleRailFlag::LeavingStation);
 	}
-	if (this->type == VehicleType::Road && !this->vehstatus.Test(VehState::Crashed)) {
+	if (v->type == VehicleType::Road && !v->vehstatus.Test(VehState::Crashed)) {
 		/* Trigger road stop animation */
-		if (IsStationRoadStopTile(this->tile)) {
-			TriggerRoadStopRandomisation(st, this->tile, StationRandomTrigger::VehicleDeparts);
-			TriggerRoadStopAnimation(st, this->tile, StationAnimationTrigger::VehicleDeparts);
+		if (IsStationRoadStopTile(v->tile)) {
+			TriggerRoadStopRandomisation(st, v->tile, StationRandomTrigger::VehicleDeparts);
+			TriggerRoadStopAnimation(st, v->tile, StationAnimationTrigger::VehicleDeparts);
 		}
 	}
 
-
-	this->MarkDirty();
+	v->MarkDirty();
 }
 
 /**
@@ -2404,33 +2297,8 @@ void Vehicle::ReleaseUnitNumber()
  */
 void Vehicle::HandleLoading(bool mode)
 {
-	switch (this->current_order.GetType()) {
-		case OT_LOADING: {
-			TimerGameTick::Ticks wait_time = std::max(this->current_order.GetTimetabledWait() - this->lateness_counter, 0);
-
-			/* Not the first call for this tick, or still loading */
-			if (mode || !this->vehicle_flags.Test(VehicleFlag::LoadingFinished) || this->current_order_time < wait_time) return;
-
-			this->PlayLeaveStationSound();
-
-			this->LeaveStation();
-
-			/* Only advance to next order if we just loaded at the current one */
-			const Order *order = this->GetOrder(this->cur_implicit_order_index);
-			if (order == nullptr ||
-					(!order->IsType(OT_IMPLICIT) && !order->IsType(OT_GOTO_STATION)) ||
-					order->GetDestination() != this->last_station_visited) {
-				return;
-			}
-			break;
-		}
-
-		case OT_DUMMY: break;
-
-		default: return;
-	}
-
-	this->IncrementImplicitOrderIndex();
+	RttdOrderVehicle view = this->RttdOrderView();
+	rttd_order_handle_loading(&view, mode);
 }
 
 /**

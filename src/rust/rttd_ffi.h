@@ -152,6 +152,8 @@ struct RttdOrderVehicle {
 	int32_t *lateness_counter;
 	uint64_t *timetable_start;
 	uint16_t *vehicle_flags;
+	uint16_t *last_loading_station;
+	uint64_t *last_loading_tick;
 	uint32_t index;
 	uint8_t type;
 };
@@ -187,7 +189,15 @@ struct RttdOrderHost {
 	uint32_t (*waypoint_location)(uint16_t waypoint);
 	int32_t (*condition_value)(void *v, uint8_t variable);
 	void (*suppress_implicit_orders)(void *v);
-	void (*delete_unreached_implicit_orders)(void *v);
+	bool (*suppresses_implicit_orders)(void *v);
+	void (*clear_suppress_implicit_orders)(void *v);
+	void (*delete_order)(void *v, uint8_t index);
+	bool (*can_add_order)(void *v);
+	void (*insert_implicit_order)(void *v, uint16_t station, uint8_t index);
+	void (*delete_cargo_payment)(void *v);
+	void (*refresh_links)(void *v);
+	void (*left_station)(void *v);
+	void (*play_leave_station_sound)(void *v);
 	void (*missing_aircraft_orders)(void *v);
 	void (*vehicle_lists_dirty)(uint8_t type);
 	bool (*ship_station_empty)(uint16_t station);
@@ -205,6 +215,10 @@ extern "C" {
 	void rttd_order_increment_real(const RttdOrderVehicle *v);
 	void rttd_order_update_real(const RttdOrderVehicle *v);
 	void rttd_order_update_timetable(const RttdOrderVehicle *v, bool travelling);
+	void rttd_order_delete_unreached_implicit(const RttdOrderVehicle *v);
+	void rttd_order_begin_loading(const RttdOrderVehicle *v);
+	void rttd_order_leave_station(const RttdOrderVehicle *v);
+	void rttd_order_handle_loading(const RttdOrderVehicle *v, bool mode);
 	bool rttd_order_equals(const Order *a, const Order *b);
 	bool rttd_order_should_stop_at_station(const Order *o, uint16_t last_station_visited, uint16_t station);
 	bool rttd_order_can_load_or_unload(const Order *o);

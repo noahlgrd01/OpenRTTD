@@ -1941,7 +1941,16 @@ static int32_t OrderConditionValue(void *v_ptr, uint8_t variable)
 }
 
 static void OrderSuppressImplicitOrders(void *v) { OV(v)->GetGroundVehicleFlags().Set(GroundVehicleFlag::SuppressImplicitOrders); }
-static void OrderDeleteUnreachedImplicitOrders(void *v) { OV(v)->DeleteUnreachedImplicitOrders(); }
+/* Callbacks of the stop handling, in vehicle.cpp. */
+bool OrderSuppressesImplicitOrders(void *v);
+void OrderClearSuppressImplicitOrders(void *v);
+void OrderDelete(void *v, uint8_t index);
+bool OrderCanAdd(void *v);
+void OrderInsertImplicit(void *v, uint16_t station, uint8_t index);
+void OrderDeleteCargoPayment(void *v);
+void OrderRefreshLinks(void *v);
+void OrderLeftStation(void *v);
+void OrderPlayLeaveStationSound(void *v);
 static void OrderMissingAircraftOrders(void *v) { HandleMissingAircraftOrders(Aircraft::From(OV(v))); }
 static void OrderVehicleListsDirty(uint8_t type) { SetWindowClassesDirty(GetWindowClassForVehicleType(static_cast<VehicleType>(type))); }
 static bool OrderShipStationEmpty(uint16_t station) { return Station::Get(StationID{station})->ship_station.IsEmpty(); }
@@ -1953,7 +1962,8 @@ static const struct OrderInit {
 	{
 		rttd_order_init({OrderSpanOf, OrderSetDestTile, OrderStationLocation, OrderNeedsServicing, TimetableChange, TimetableDirty, TimetableSharedDirty, TimetableTotalDuration, OrderInvalidate,
 				OrderFindClosestDepot, OrderReverseTrain, OrderAircraftNearestDepot, OrderAircraftDepotOrder, OrderDepotLocation,
-				OrderWaypointLocation, OrderConditionValue, OrderSuppressImplicitOrders, OrderDeleteUnreachedImplicitOrders,
+				OrderWaypointLocation, OrderConditionValue, OrderSuppressImplicitOrders, OrderSuppressesImplicitOrders, OrderClearSuppressImplicitOrders,
+				OrderDelete, OrderCanAdd, OrderInsertImplicit, OrderDeleteCargoPayment, OrderRefreshLinks, OrderLeftStation, OrderPlayLeaveStationSound,
 				OrderMissingAircraftOrders, OrderVehicleListsDirty, OrderShipStationEmpty, OrderMovingFrontTile,
 				&TimerGameEconomy::date_fract, &TimerGameTick::counter});
 	}
@@ -1966,6 +1976,7 @@ RttdOrderVehicle Vehicle::RttdOrderView()
 	return {this, &this->current_order, reinterpret_cast<const uint32_t *>(&this->dest_tile), &this->current_order_time,
 			reinterpret_cast<uint16_t *>(&this->last_station_visited), &this->cur_real_order_index, &this->cur_implicit_order_index,
 			&this->lateness_counter, &this->timetable_start, reinterpret_cast<uint16_t *>(&this->vehicle_flags),
+			reinterpret_cast<uint16_t *>(&this->last_loading_station), &this->last_loading_tick,
 			this->index.base(), to_underlying(this->type)};
 }
 

@@ -23,6 +23,7 @@ pub const OT_GOTO_STATION: u8 = 1;
 pub const OT_GOTO_DEPOT: u8 = 2;
 pub const OT_LOADING: u8 = 3;
 pub const OT_LEAVESTATION: u8 = 4;
+pub const OT_DUMMY: u8 = 5;
 pub const OT_GOTO_WAYPOINT: u8 = 6;
 pub const OT_CONDITIONAL: u8 = 7;
 pub const OT_IMPLICIT: u8 = 8;
@@ -180,6 +181,8 @@ pub struct OrderVehicle {
     pub timetable_start: *mut u64,
     /// `VehicleFlags`.
     pub vehicle_flags: *mut u16,
+    pub last_loading_station: *mut u16,
+    pub last_loading_tick: *mut u64,
     pub index: u32,
     pub vtype: u8,
 }
@@ -241,8 +244,25 @@ pub struct OrderHost {
     pub condition_value: Option<unsafe extern "C" fn(v: *mut c_void, variable: u8) -> i32>,
     /// Set `GroundVehicleFlag::SuppressImplicitOrders` of a road vehicle or train.
     pub suppress_implicit_orders: Option<unsafe extern "C" fn(v: *mut c_void)>,
-    /// `Vehicle::DeleteUnreachedImplicitOrders`.
-    pub delete_unreached_implicit_orders: Option<unsafe extern "C" fn(v: *mut c_void)>,
+    /// Whether `GroundVehicleFlag::SuppressImplicitOrders` is set (false for other vehicles).
+    pub suppresses_implicit_orders: Option<unsafe extern "C" fn(v: *mut c_void) -> bool>,
+    /// Reset `GroundVehicleFlag::SuppressImplicitOrders`.
+    pub clear_suppress_implicit_orders: Option<unsafe extern "C" fn(v: *mut c_void)>,
+    /// `DeleteOrder(v, index)`.
+    pub delete_order: Option<unsafe extern "C" fn(v: *mut c_void, index: u8)>,
+    /// Whether an order can be added: `OrderList::CanAllocateItem()` without an order list, true otherwise.
+    pub can_add_order: Option<unsafe extern "C" fn(v: *mut c_void) -> bool>,
+    /// `InsertOrder` of an implicit order to the station at the index.
+    pub insert_implicit_order: Option<unsafe extern "C" fn(v: *mut c_void, station: u16, index: u8)>,
+    /// `delete this->cargo_payment`.
+    pub delete_cargo_payment: Option<unsafe extern "C" fn(v: *mut c_void)>,
+    /// `ResetRefitCaps` and `LinkRefresher::Run`.
+    pub refresh_links: Option<unsafe extern "C" fn(v: *mut c_void)>,
+    /// The rest of `LeaveStation` after the order became a leave station order: cargo reservations, the station's
+    /// loading vehicles, filling percentage, trip occupancy, NewGRF triggers and redraw.
+    pub left_station: Option<unsafe extern "C" fn(v: *mut c_void)>,
+    /// `Vehicle::PlayLeaveStationSound` (virtual).
+    pub play_leave_station_sound: Option<unsafe extern "C" fn(v: *mut c_void)>,
     /// `HandleMissingAircraftOrders`.
     pub missing_aircraft_orders: Option<unsafe extern "C" fn(v: *mut c_void)>,
     /// `SetWindowClassesDirty(GetWindowClassForVehicleType(type))`.
@@ -557,7 +577,7 @@ pub fn process_orders(v: &Veh) -> bool {
         let front_tile = call!(moving_front_tile(v.0.v));
         let map = unsafe { crate::map::map() };
         if map.is_tile_type(front_tile, TileType::Station) && current.dest == map.base(front_tile).m2 {
-            call!(delete_unreached_implicit_orders(v.0.v));
+            stop::delete_unreached_implicit_orders(v);
             // Not stopping at this 'via' station when the next order is a no-non-stop order.
             unsafe { *v.0.last_station_visited = current.dest };
             v.update_timetable(true);
@@ -605,7 +625,8 @@ pub fn process_orders(v: &Veh) -> bool {
     update_order_dest(v, order, 0, false) && may_reverse
 }
 
-// After `call!`, which it uses.
+// After `call!`, which they use.
+pub mod stop;
 pub mod timetable;
 
 /// The pointers passed by C++ point to a live vehicle (`RttdOrderVehicle`, built by `Vehicle::RttdOrderView`) and
@@ -653,6 +674,26 @@ pub mod ffi {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_order_update_timetable(v: *const OrderVehicle, travelling: bool) {
         timetable::update_vehicle_timetable(&Veh(unsafe { &*v }), travelling)
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_order_delete_unreached_implicit(v: *const OrderVehicle) {
+        stop::delete_unreached_implicit_orders(&Veh(unsafe { &*v }))
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_order_begin_loading(v: *const OrderVehicle) {
+        stop::begin_loading(&Veh(unsafe { &*v }))
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_order_leave_station(v: *const OrderVehicle) {
+        stop::leave_station(&Veh(unsafe { &*v }))
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_order_handle_loading(v: *const OrderVehicle, mode: bool) {
+        stop::handle_loading(&Veh(unsafe { &*v }), mode)
     }
 
     #[unsafe(no_mangle)]
