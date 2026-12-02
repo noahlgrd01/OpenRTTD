@@ -17,6 +17,7 @@ pub mod core;
 pub mod economy;
 pub mod ini;
 pub mod landscape;
+pub mod linkgraph;
 pub mod map;
 pub mod objects;
 pub mod order;

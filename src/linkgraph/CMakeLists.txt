@@ -1,8 +1,4 @@
 add_files(
-    demands.cpp
-    demands.h
-    flowmapper.cpp
-    flowmapper.h
     init.h
     linkgraph.cpp
     linkgraph.h
@@ -15,8 +11,6 @@ add_files(
     linkgraphjob_base.h
     linkgraphschedule.cpp
     linkgraphschedule.h
-    mcf.cpp
-    mcf.h
     refresh.cpp
     refresh.h
 )

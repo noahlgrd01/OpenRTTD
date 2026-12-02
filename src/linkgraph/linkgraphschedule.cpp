@@ -10,9 +10,6 @@
 #include "../stdafx.h"
 #include "linkgraphschedule.h"
 #include "init.h"
-#include "demands.h"
-#include "mcf.h"
-#include "flowmapper.h"
 #include "../framerate_type.h"
 #include "../command_func.h"
 #include "../network/network.h"
@@ -141,14 +138,16 @@ void LinkGraphSchedule::ShiftDates(TimerGameEconomy::Date interval)
 /**
  * Create a link graph schedule and initialize its handlers.
  */
+/** Calculates the demands, plans the flows by the multi-commodity flow solver and maps them to flow statistics, in Rust. */
+class CalculationHandler : public ComponentHandler {
+public:
+	void Run(LinkGraphJob &job) const override { job.RunCalculation(); }
+};
+
 LinkGraphSchedule::LinkGraphSchedule()
 {
 	this->handlers[0] = std::make_unique<InitHandler>();
-	this->handlers[1] = std::make_unique<DemandHandler>();
-	this->handlers[2] = std::make_unique<MCFHandler<MCF1stPass>>();
-	this->handlers[3] = std::make_unique<FlowMapper>(false);
-	this->handlers[4] = std::make_unique<MCFHandler<MCF2ndPass>>();
-	this->handlers[5] = std::make_unique<FlowMapper>(true);
+	this->handlers[1] = std::make_unique<CalculationHandler>();
 }
 
 /**

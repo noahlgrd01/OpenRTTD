@@ -65,6 +65,16 @@ public:
 	 * @param flow Amount of flow to be added.
 	 * @param restricted If the flow to be added is restricted.
 	 */
+	/**
+	 * Create a FlowStat from complete shares, as planned by the link graph job calculation.
+	 * @param shares Shares with cumulative keys, not empty.
+	 * @param unrestricted Limit of the unrestricted shares.
+	 */
+	inline FlowStat(SharesMap &&shares, uint unrestricted) : shares(std::move(shares)), unrestricted(unrestricted)
+	{
+		assert(!this->shares.empty());
+	}
+
 	inline void AppendShare(StationID st, uint flow, bool restricted = false)
 	{
 		assert(flow > 0);

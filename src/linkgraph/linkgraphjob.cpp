@@ -14,6 +14,7 @@
 #include "../window_func.h"
 #include "linkgraphjob.h"
 #include "linkgraphschedule.h"
+#include "../rust/rttd_ffi.h"
 
 #include "../safeguards.h"
 
@@ -25,8 +26,6 @@ LinkGraphJobPool _link_graph_job_pool("LinkGraphJob");
  * Note: This instance is created on task start.
  *       Lazy creation on first usage results in a data race between the CDist threads.
  */
-/* static */ Path *Path::invalid_path = new Path(INVALID_NODE, true);
-
 /**
  * Create a link graph job from a link graph. The link graph will be copied so
  * that the calculations don't interfere with the normal operations on the
@@ -187,72 +186,50 @@ void LinkGraphJob::Init()
 	uint size = this->Size();
 	this->nodes.reserve(size);
 	for (uint i = 0; i < size; ++i) {
-		this->nodes.emplace_back(this->link_graph.nodes[i], this->link_graph.Size());
+		this->nodes.emplace_back(this->link_graph.nodes[i]);
 	}
 }
 
-/**
- * Add this path as a new child to the given base path, thus making this path
- * a "fork" of the base path.
- * @param base Path to fork from.
- * @param cap Maximum capacity of the new leg.
- * @param free_cap Remaining free capacity of the new leg.
- * @param dist Distance of the new leg.
- */
-void Path::Fork(Path *base, uint cap, int free_cap, uint dist)
+/** Write the planned flow of an edge from the Rust calculation. */
+static void JobEdgeFlow(void *ctx, uint16_t node, uint32_t edge, uint32_t flow)
 {
-	this->capacity = std::min(base->capacity, cap);
-	this->free_capacity = std::min(base->free_capacity, free_cap);
-	this->distance = base->distance + dist;
-	assert(this->distance > 0);
-	if (this->parent != base) {
-		this->Detach();
-		this->parent = base;
-		this->parent->num_children++;
-	}
-	this->origin = base->origin;
+	LinkGraphJob &job = *static_cast<LinkGraphJob *>(ctx);
+	job[node].edges[edge].flow = flow;
 }
 
-/**
- * Push some flow along a path and register the path in the nodes it passes if
- * successful.
- * @param new_flow Amount of flow to push.
- * @param job Link graph job this node belongs to.
- * @param max_saturation Maximum saturation of edges.
- * @return Amount of flow actually pushed.
- */
-uint Path::AddFlow(uint new_flow, LinkGraphJob &job, uint max_saturation)
+/** Write a planned flow statistic from the Rust calculation. */
+static void JobFlowStat(void *ctx, uint16_t node, uint16_t origin, uint32_t unrestricted, const uint32_t *keys, const uint16_t *vias, uint32_t count)
 {
-	if (this->parent != nullptr) {
-		LinkGraphJob::EdgeAnnotation &edge = job[this->parent->node][this->node];
-		if (max_saturation != UINT_MAX) {
-			uint usable_cap = edge.base.capacity * max_saturation / 100;
-			if (usable_cap > edge.Flow()) {
-				new_flow = std::min(new_flow, usable_cap - edge.Flow());
-			} else {
-				return 0;
-			}
-		}
-		new_flow = this->parent->AddFlow(new_flow, job, max_saturation);
-		if (this->flow == 0 && new_flow > 0) {
-			job[this->parent->node].paths.push_front(this);
-		}
-		edge.AddFlow(new_flow);
-	}
-	this->flow += new_flow;
-	return new_flow;
+	LinkGraphJob &job = *static_cast<LinkGraphJob *>(ctx);
+	FlowStat::SharesMap shares;
+	for (uint32_t i = 0; i < count; ++i) shares.emplace_hint(shares.end(), keys[i], StationID{vias[i]});
+	job[node].flows.insert_or_assign(StationID{origin}, FlowStat(std::move(shares), unrestricted));
 }
 
 /**
- * Create a leg of a path in the link graph.
- * @param n Id of the link graph node this path passes.
- * @param source If true, this is the first leg of the path.
+ * Calculate the demands and plan the flows of this job (in Rust: rust/openrttd/src/linkgraph), after #Init.
+ * Nothing is written when the job is aborted meanwhile.
  */
-Path::Path(NodeID n, bool source) :
-	distance(source ? 0 : UINT_MAX),
-	capacity(source ? UINT_MAX : 0),
-	free_capacity(source ? INT_MAX : INT_MIN),
-	flow(0), node(n), origin(source ? n : INVALID_NODE),
-	num_children(0), parent(nullptr)
-{}
+void LinkGraphJob::RunCalculation()
+{
+	static_assert(sizeof(std::atomic<bool>) == sizeof(bool));
+	std::vector<RttdLgNode> nodes;
+	std::vector<RttdLgEdge> edges;
+	nodes.reserve(this->Size());
+	for (NodeID i = 0; i < this->Size(); ++i) {
+		const LinkGraph::BaseNode &n = this->link_graph[i];
+		nodes.push_back({n.supply, n.demand, n.xy.base(), static_cast<uint32_t>(edges.size()), static_cast<uint32_t>(n.edges.size()), n.station.base()});
+		for (const LinkGraph::BaseEdge &e : n.edges) edges.push_back({e.travel_time_sum, e.capacity, e.dest_node});
+	}
 
+	CargoType cargo = this->Cargo();
+	bool express = IsCargoInClass(cargo, CargoClass::Passengers) || IsCargoInClass(cargo, CargoClass::Mail) || IsCargoInClass(cargo, CargoClass::Express);
+	/* Scale by time the graph has been running without being compressed. Add 1 to avoid division by 0. */
+	auto runtime = this->JoinDate() - this->settings.recalc_time / CalendarTime::SECONDS_PER_DAY - this->LastCompression() + 1;
+
+	RttdLgJobInput input{nodes.data(), edges.data(), this->Size(), this->settings.accuracy, this->settings.demand_size,
+			this->settings.demand_distance, this->settings.short_path_saturation, to_underlying(this->settings.GetDistributionType(cargo)),
+			express, static_cast<uint32_t>(runtime.base()), &this->job_aborted};
+	RttdLgJobOutput output{this, JobEdgeFlow, JobFlowStat};
+	rttd_linkgraph_run_job(&input, &output);
+}

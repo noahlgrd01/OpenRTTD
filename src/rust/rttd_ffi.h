@@ -225,4 +225,45 @@ extern "C" {
 	bool rttd_order_can_leave_with_cargo(const Order *o, bool has_cargo);
 }
 
+/* rust/openrttd/src/linkgraph */
+/** A link graph node (linkgraph::job::LgNode). */
+struct RttdLgNode {
+	uint32_t supply;
+	uint32_t demand;
+	uint32_t xy;
+	uint32_t first_edge;
+	uint32_t num_edges;
+	uint16_t station;
+};
+/** A link graph edge (linkgraph::job::LgEdge). */
+struct RttdLgEdge {
+	uint64_t travel_time_sum;
+	uint32_t capacity;
+	uint16_t dest;
+};
+/** A link graph job to calculate (linkgraph::job::LgJobInput). */
+struct RttdLgJobInput {
+	const RttdLgNode *nodes;
+	const RttdLgEdge *edges;
+	uint16_t num_nodes;
+	uint8_t accuracy;
+	uint8_t demand_size;
+	uint8_t demand_distance;
+	uint8_t short_path_saturation;
+	uint8_t distribution;
+	bool express;
+	uint32_t scale_runtime;
+	const void *aborted; ///< std::atomic<bool> of the job.
+};
+/** Receives the result of a link graph job (linkgraph::job::LgJobOutput). */
+struct RttdLgJobOutput {
+	void *ctx;
+	void (*edge_flow)(void *ctx, uint16_t node, uint32_t edge, uint32_t flow);
+	void (*flow_stat)(void *ctx, uint16_t node, uint16_t origin, uint32_t unrestricted, const uint32_t *keys, const uint16_t *vias, uint32_t count);
+};
+
+extern "C" {
+	bool rttd_linkgraph_run_job(const RttdLgJobInput *input, const RttdLgJobOutput *output);
+}
+
 #endif /* RTTD_FFI_H */
