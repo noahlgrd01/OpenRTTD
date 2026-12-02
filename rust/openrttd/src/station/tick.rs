@@ -12,6 +12,8 @@
 //! watched cargo), the removal of stale links, the animations, the NewGRF rating callback and redraws are C++
 //! callbacks.
 
+#![allow(clippy::deref_addrof)]
+
 use super::rating::{RatingInput, update_rating};
 use crate::core::random::Randomizer;
 use crate::objects::cargolist::StationCargoList;
@@ -88,6 +90,7 @@ pub struct HistoryCounters {
 
 impl Goods {
     /// The waiting cargo, if there is any data.
+    #[allow(clippy::mut_from_ref)]
     pub fn cargo(&self) -> Option<&mut StationCargoList> {
         // SAFETY: the data and the list are live C++/Rust objects owned by the station.
         if self.data.is_null() { None } else { Some(unsafe { &mut **self.data }) }
