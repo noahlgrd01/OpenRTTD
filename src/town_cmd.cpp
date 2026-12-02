@@ -70,6 +70,8 @@
 #include "table/strings.h"
 #include "table/town_land.h"
 
+#include "rust/rttd_ffi.h"
+
 #include "safeguards.h"
 
 /* Initialize the town-pool */
@@ -913,18 +915,6 @@ void OnTick_Town()
 }
 
 /**
- * Return the RoadBits of a tile, ignoring depot and bay road stops.
- * @param tile The tile to check.
- * @return The roadbits of the given tile.
- */
-static RoadBits GetTownRoadBits(TileIndex tile)
-{
-	if (IsRoadDepotTile(tile) || IsBayRoadStopTile(tile)) return {};
-
-	return GetAnyRoadBits(tile, RoadTramType::Road, true);
-}
-
-/**
  * Get the road type that towns should build at this current moment.
  * They may have built a different type in the past.
  * @return The best road type for towns at this time.
@@ -998,433 +988,6 @@ bool CheckTownRoadTypes()
 }
 
 /**
- * Check for parallel road inside a given distance.
- *   Assuming a road from (tile - TileOffsByDiagDir(dir)) to tile,
- *   is there a parallel road left or right of it within distance dist_multi?
- *
- * @param tile The current tile.
- * @param dir The target direction.
- * @param dist_multi The distance multiplier.
- * @return true if there is a parallel road.
- */
-static bool IsNeighbourRoadTile(TileIndex tile, const DiagDirection dir, uint dist_multi)
-{
-	if (!IsValidTile(tile)) return false;
-
-	/* Lookup table for the used diff values */
-	const TileIndexDiff tid_lt[3] = {
-		TileOffsByDiagDir(ChangeDiagDir(dir, DiagDirDiff::Right90)),
-		TileOffsByDiagDir(ChangeDiagDir(dir, DiagDirDiff::Left90)),
-		TileOffsByDiagDir(ReverseDiagDir(dir)),
-	};
-
-	dist_multi = (dist_multi + 1) * 4;
-	for (uint pos = 4; pos < dist_multi; pos++) {
-		/* Go (pos / 4) tiles to the left or the right */
-		TileIndexDiff cur = tid_lt[(pos & 1) ? 0 : 1] * (pos / 4);
-
-		/* Use the current tile as origin, or go one tile backwards */
-		if (pos & 2) cur += tid_lt[2];
-
-		/* Test for roadbit parallel to dir and facing towards the middle axis */
-		if (IsValidTile(tile + cur) &&
-				GetTownRoadBits(TileAdd(tile, cur)).Any(DiagDirToRoadBits((pos & 2) ? dir : ReverseDiagDir(dir)))) return true;
-	}
-	return false;
-}
-
-/**
- * Check if a Road is allowed on a given tile.
- *
- * @param t The current town.
- * @param tile The target tile.
- * @param dir The direction in which we want to extend the town.
- * @return true if it is allowed.
- */
-static bool IsRoadAllowedHere(Town *t, TileIndex tile, DiagDirection dir)
-{
-	if (DistanceFromEdge(tile) == 0) return false;
-
-	/* Prevent towns from building roads under bridges along the bridge. Looks silly. */
-	if (IsBridgeAbove(tile) && GetBridgeAxis(tile) == DiagDirToAxis(dir)) return false;
-
-	/* Check if there already is a road at this point? */
-	if (GetTownRoadBits(tile).None()) {
-		/* No, try if we are able to build a road piece there.
-		 * If that fails clear the land, and if that fails exit.
-		 * This is to make sure that we can build a road here later. */
-		RoadType rt = GetTownRoadType();
-		if (Command<Commands::BuildRoad>::Do({DoCommandFlag::Auto, DoCommandFlag::NoWater}, tile, (dir == DiagDirection::NW || dir == DiagDirection::SE) ? ROAD_Y : ROAD_X, rt, {}, t->index).Failed() &&
-				Command<Commands::LandscapeClear>::Do({DoCommandFlag::Auto, DoCommandFlag::NoWater}, tile).Failed()) {
-			return false;
-		}
-	}
-
-	Slope cur_slope = _settings_game.construction.build_on_slopes ? std::get<Slope>(GetFoundationSlope(tile)) : GetTileSlope(tile);
-	bool ret = !IsNeighbourRoadTile(tile, dir, t->layout == TownLayout::Original ? 1 : 2);
-	if (cur_slope == SLOPE_FLAT) return ret;
-
-	/* If the tile is not a slope in the right direction, then
-	 * maybe terraform some. */
-	Slope desired_slope = (dir == DiagDirection::NW || dir == DiagDirection::SE) ? SLOPE_NW : SLOPE_NE;
-	if (desired_slope != cur_slope && ComplementSlope(desired_slope) != cur_slope) {
-		if (Chance16(1, 8)) {
-			CommandCost res = CMD_ERROR;
-			if (!_generating_world && Chance16(1, 10)) {
-				res = ExtractCommandCost(Command<Commands::TerraformLand>::Do({DoCommandFlag::Execute, DoCommandFlag::Auto, DoCommandFlag::NoWater},
-						tile, Chance16(1, 16) ? cur_slope : ComplementSlope(RemoveSteepSlope(RemoveHalftileSlope(cur_slope))), false));
-			}
-			if (res.Failed() && Chance16(1, 3)) {
-				/* We can consider building on the slope, though. */
-				return ret;
-			}
-		}
-		return false;
-	}
-	return ret;
-}
-
-static bool TerraformTownTile(TileIndex tile, Slope edges, bool dir)
-{
-	assert(tile < Map::Size());
-
-	CommandCost r = ExtractCommandCost(Command<Commands::TerraformLand>::Do({DoCommandFlag::Auto, DoCommandFlag::NoWater}, tile, edges, dir));
-	if (r.Failed() || r.GetCost() >= (_price[Price::Terraform] + 2) * 8) return false;
-	Command<Commands::TerraformLand>::Do({DoCommandFlag::Auto, DoCommandFlag::NoWater, DoCommandFlag::Execute}, tile, edges, dir);
-	return true;
-}
-
-static void LevelTownLand(TileIndex tile)
-{
-	assert(tile < Map::Size());
-
-	/* Don't terraform if land is plain or if there's a house there. */
-	if (IsTileType(tile, TileType::House)) return;
-	Slope tileh = GetTileSlope(tile);
-	if (tileh == SLOPE_FLAT) return;
-
-	/* First try up, then down */
-	if (!TerraformTownTile(tile, ~tileh & SLOPE_ELEVATED, true)) {
-		TerraformTownTile(tile, tileh & SLOPE_ELEVATED, false);
-	}
-}
-
-/**
- * Generate the RoadBits of a grid tile.
- *
- * @param t The current town.
- * @param tile The tile in reference to the town.
- * @param dir The direction to which we are growing.
- * @return The RoadBit of the current tile regarding the selected town layout.
- */
-static RoadBits GetTownRoadGridElement(Town *t, TileIndex tile, DiagDirection dir)
-{
-	/* align the grid to the downtown */
-	TileIndexDiffC grid_pos = TileIndexToTileIndexDiffC(t->xy, tile); // Vector from downtown to the tile
-	RoadBits rcmd{};
-
-	switch (t->layout) {
-		default: NOT_REACHED();
-
-		case TownLayout::Grid2x2:
-			if ((grid_pos.x % 3) == 0) rcmd.Set(ROAD_Y);
-			if ((grid_pos.y % 3) == 0) rcmd.Set(ROAD_X);
-			break;
-
-		case TownLayout::Grid3x3:
-			if ((grid_pos.x % 4) == 0) rcmd.Set(ROAD_Y);
-			if ((grid_pos.y % 4) == 0) rcmd.Set(ROAD_X);
-			break;
-	}
-
-	/* Optimise only X-junctions */
-	if (rcmd != ROAD_ALL) return rcmd;
-
-	RoadBits rb_template;
-
-	switch (GetTileSlope(tile)) {
-		default:       rb_template = ROAD_ALL; break;
-		case SLOPE_W:  rb_template = {RoadBit::NW, RoadBit::SW}; break;
-		case SLOPE_SW: rb_template = ROAD_Y | RoadBit::SW; break;
-		case SLOPE_S:  rb_template = {RoadBit::SW, RoadBit::SE}; break;
-		case SLOPE_SE: rb_template = ROAD_X | RoadBit::SE; break;
-		case SLOPE_E:  rb_template = {RoadBit::SE, RoadBit::NE}; break;
-		case SLOPE_NE: rb_template = ROAD_Y | RoadBit::NE; break;
-		case SLOPE_N:  rb_template = {RoadBit::NE, RoadBit::NW}; break;
-		case SLOPE_NW: rb_template = ROAD_X | RoadBit::NW; break;
-		case SLOPE_STEEP_W:
-		case SLOPE_STEEP_S:
-		case SLOPE_STEEP_E:
-		case SLOPE_STEEP_N:
-			rb_template = {};
-			break;
-	}
-
-	/* Stop if the template is compatible to the growth dir */
-	if (DiagDirToRoadBits(ReverseDiagDir(dir)).Any(rb_template)) return rb_template;
-	/* If not generate a straight road in the direction of the growth */
-	return DiagDirToRoadBits(dir) | DiagDirToRoadBits(ReverseDiagDir(dir));
-}
-
-/**
- * Grows the town with an extra house.
- *  Check if there are enough neighbour house tiles
- *  next to the current tile. If there are enough
- *  add another house.
- *
- * @param t The current town.
- * @param tile The target tile for the extra house.
- * @param modes The parts of the town that are being grown.
- * @return true if an extra house has been added.
- */
-static bool GrowTownWithExtraHouse(Town *t, TileIndex tile, TownExpandModes modes)
-{
-	/* We can't look further than that. */
-	if (DistanceFromEdge(tile) == 0) return false;
-
-	uint counter = 0; // counts the house neighbour tiles
-
-	/* Check the tiles E,N,W and S of the current tile for houses */
-	for (DiagDirection dir : EnumRange(DiagDirection::End)) {
-		/* Count both void and house tiles for checking whether there
-		 * are enough houses in the area. This to make it likely that
-		 * houses get build up to the edge of the map. */
-		switch (GetTileType(TileAddByDiagDir(tile, dir))) {
-			case TileType::House:
-			case TileType::Void:
-				counter++;
-				break;
-
-			default:
-				break;
-		}
-
-		/* If there are enough neighbours stop here */
-		if (counter >= 3) {
-			return TryBuildTownHouse(t, tile, modes);
-		}
-	}
-	return false;
-}
-
-/**
- * Grows the town with a road piece.
- *
- * @param t The current town.
- * @param tile The current tile.
- * @param rcmd The RoadBits we want to build on the tile.
- * @return true if the RoadBits have been added.
- */
-static bool GrowTownWithRoad(const Town *t, TileIndex tile, RoadBits rcmd)
-{
-	RoadType rt = GetTownRoadType();
-	return Command<Commands::BuildRoad>::Do({DoCommandFlag::Execute, DoCommandFlag::Auto, DoCommandFlag::NoWater}, tile, rcmd, rt, {}, t->index).Succeeded();
-}
-
-/**
- * Checks if a town road can be continued into the next tile.
- *  Road vehicle stations, bridges, and tunnels are fine, as long as they are facing the right direction.
- *
- * @param t The current town
- * @param tile The tile where the road would be built
- * @param road_dir The direction of the road
- * @return true if the road can be continued, else false
- */
-static bool CanRoadContinueIntoNextTile(const Town *t, const TileIndex tile, const DiagDirection road_dir)
-{
-	const TileIndexDiff delta = TileOffsByDiagDir(road_dir); // +1 tile in the direction of the road
-	TileIndex next_tile = tile + delta; // The tile beyond which must be connectable to the target tile
-	RoadBits rcmd = DiagDirToRoadBits(ReverseDiagDir(road_dir));
-	RoadType rt = GetTownRoadType();
-
-	/* Before we try anything, make sure the tile is on the map and not the void. */
-	if (!IsValidTile(next_tile)) return false;
-
-	/* If the next tile is a bridge or tunnel, allow if it's continuing in the same direction. */
-	if (IsTileType(next_tile, TileType::TunnelBridge)) {
-		return GetTunnelBridgeTransportType(next_tile) == TransportType::Road && GetTunnelBridgeDirection(next_tile) == road_dir;
-	}
-
-	/* If the next tile is a station, allow if it's a road station facing the proper direction. Otherwise return false. */
-	if (IsTileType(next_tile, TileType::Station)) {
-		/* If the next tile is a road station, allow if it can be entered by the new tunnel/bridge, otherwise disallow. */
-		if (IsDriveThroughStopTile(next_tile)) return GetDriveThroughStopAxis(next_tile) == DiagDirToAxis(road_dir);
-		if (IsBayRoadStopTile(next_tile)) return GetBayRoadStopDir(next_tile) == ReverseDiagDir(road_dir);
-		return false;
-	}
-
-	/* If the next tile is a road depot, allow if it's facing the right way. */
-	if (IsTileType(next_tile, TileType::Road)) {
-		return IsRoadDepot(next_tile) && GetRoadDepotDirection(next_tile) == ReverseDiagDir(road_dir);
-	}
-
-	/* If the next tile is a railroad track, check if towns are allowed to build level crossings.
-	 * If level crossing are not allowed, reject the construction. Else allow DoCommand to determine if the rail track is buildable. */
-	if (IsTileType(next_tile, TileType::Railway) && !_settings_game.economy.allow_town_level_crossings) return false;
-
-	/* If a road tile can be built, the construction is allowed. */
-	return Command<Commands::BuildRoad>::Do({DoCommandFlag::Auto, DoCommandFlag::NoWater}, next_tile, rcmd, rt, {}, t->index).Succeeded();
-}
-
-/**
- * Grows the town with a bridge.
- *  At first we check if a bridge is reasonable.
- *  If so we check if we are able to build it.
- *
- * @param t The current town
- * @param tile The current tile
- * @param bridge_dir The valid direction in which to grow a bridge
- * @return true if a bridge has been build else false
- */
-static bool GrowTownWithBridge(const Town *t, const TileIndex tile, const DiagDirection bridge_dir)
-{
-	assert(bridge_dir < DiagDirection::End);
-
-	const Slope slope = GetTileSlope(tile);
-
-	/* Make sure the direction is compatible with the slope.
-	 * Well we check if the slope has an up bit set in the
-	 * reverse direction. */
-	if (slope != SLOPE_FLAT && slope & InclinedSlope(bridge_dir)) return false;
-
-	/* Assure that the bridge is connectable to the start side */
-	if (!GetTownRoadBits(TileAddByDiagDir(tile, ReverseDiagDir(bridge_dir))).Any(DiagDirToRoadBits(bridge_dir))) return false;
-
-	/* We are in the right direction */
-	uint bridge_length = 0;       // This value stores the length of the possible bridge
-	TileIndex bridge_tile = tile; // Used to store the other waterside
-
-	const TileIndexDiff delta = TileOffsByDiagDir(bridge_dir);
-
-	/* To prevent really small towns from building disproportionately
-	 * long bridges, make the max a function of its population. */
-	const uint TOWN_BRIDGE_LENGTH_CAP = 11;
-	uint base_bridge_length = 5;
-	uint max_bridge_length = std::min(t->cache.population / 1000 + base_bridge_length, TOWN_BRIDGE_LENGTH_CAP);
-
-	if (slope == SLOPE_FLAT) {
-		/* Bridges starting on flat tiles are only allowed when crossing rivers, rails or one-way roads. */
-		do {
-			if (bridge_length++ >= base_bridge_length) {
-				/* Allow to cross rivers, not big lakes, nor large amounts of rails or one-way roads. */
-				return false;
-			}
-			bridge_tile += delta;
-		} while (IsValidTile(bridge_tile) && ((IsWaterTile(bridge_tile) && !IsSea(bridge_tile)) || IsPlainRailTile(bridge_tile) || (IsNormalRoadTile(bridge_tile) && GetDisallowedRoadDirections(bridge_tile).Any())));
-	} else {
-		do {
-			if (bridge_length++ >= max_bridge_length) {
-				/* Ensure the bridge is not longer than the max allowed length. */
-				return false;
-			}
-			bridge_tile += delta;
-		} while (IsValidTile(bridge_tile) && (IsWaterTile(bridge_tile) || IsPlainRailTile(bridge_tile) || (IsNormalRoadTile(bridge_tile) && GetDisallowedRoadDirections(bridge_tile).Any())));
-	}
-
-	/* Don't allow a bridge where the start and end tiles are adjacent with no span between. */
-	if (bridge_length == 1) return false;
-
-	/* Make sure the road can be continued past the bridge. At this point, bridge_tile holds the end tile of the bridge. */
-	if (!CanRoadContinueIntoNextTile(t, bridge_tile, bridge_dir)) return false;
-
-	/* If another parallel bridge exists nearby, this one would be redundant and shouldn't be built. We don't care about flat bridges. */
-	if (slope != SLOPE_FLAT) {
-		for (auto search : SpiralTileSequence(tile, bridge_length, 0, 0)) {
-			/* Only consider bridge head tiles. */
-			if (!IsBridgeTile(search)) continue;
-
-			/* Only consider road bridges. */
-			if (GetTunnelBridgeTransportType(search) != TransportType::Road) continue;
-
-			/* If the bridge is facing the same direction as the proposed bridge, we've found a redundant bridge. */
-			if (GetTileSlope(search) & InclinedSlope(ReverseDiagDir(bridge_dir))) return false;
-		}
-	}
-
-	RoadType rt = GetTownRoadType();
-	for (uint8_t times = 0; times <= 22; times++) {
-		uint8_t bridge_type = RandomRange(MAX_BRIDGES - 1);
-
-		/* Can we actually build the bridge? */
-		if (Command<Commands::BuildBridge>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildBridge>()), tile, bridge_tile, TransportType::Road, bridge_type, INVALID_RAILTYPE, rt).Succeeded()) {
-			Command<Commands::BuildBridge>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildBridge>()).Set(DoCommandFlag::Execute), tile, bridge_tile, TransportType::Road, bridge_type, INVALID_RAILTYPE, rt);
-			return true;
-		}
-	}
-	/* Quit if it selecting an appropriate bridge type fails a large number of times. */
-	return false;
-}
-
-/**
- * Grows the town with a tunnel.
- *  First we check if a tunnel is reasonable.
- *  If so we check if we are able to build it.
- *
- * @param t The current town
- * @param tile The current tile
- * @param tunnel_dir The valid direction in which to grow a tunnel
- * @return true if a tunnel has been built, else false
- */
-static bool GrowTownWithTunnel(const Town *t, const TileIndex tile, const DiagDirection tunnel_dir)
-{
-	assert(tunnel_dir < DiagDirection::End);
-
-	Slope slope = GetTileSlope(tile);
-
-	/* Only consider building a tunnel if the starting tile is sloped properly. */
-	if (slope != InclinedSlope(tunnel_dir)) return false;
-
-	/* Assure that the tunnel is connectable to the start side */
-	if (!GetTownRoadBits(TileAddByDiagDir(tile, ReverseDiagDir(tunnel_dir))).Any(DiagDirToRoadBits(tunnel_dir))) return false;
-
-	const TileIndexDiff delta = TileOffsByDiagDir(tunnel_dir);
-	int max_tunnel_length = 0;
-
-	/* There are two conditions for building tunnels: Under a mountain and under an obstruction. */
-	if (CanRoadContinueIntoNextTile(t, tile, tunnel_dir)) {
-		/* Only tunnel under a mountain if the slope is continuous for at least 4 tiles. We want tunneling to be a last resort for large hills. */
-		TileIndex slope_tile = tile;
-		for (uint8_t tiles = 0; tiles < 4; tiles++) {
-			if (!IsValidTile(slope_tile)) return false;
-			slope = GetTileSlope(slope_tile);
-			if (slope != InclinedSlope(tunnel_dir) && !IsSteepSlope(slope) && !IsSlopeWithOneCornerRaised(slope)) return false;
-			slope_tile += delta;
-		}
-
-		/* More population means longer tunnels, but make sure we can at least cover the smallest mountain which necessitates tunneling. */
-		max_tunnel_length = (t->cache.population / 1000) + 7;
-	} else {
-		/* When tunneling under an obstruction, the length limit is 5, enough to tunnel under a four-track railway. */
-		max_tunnel_length = 5;
-	}
-
-	uint8_t tunnel_length = 0;
-	TileIndex tunnel_tile = tile; // Iterator to store the other end tile of the tunnel.
-
-	/* Find the end tile of the tunnel for length and continuation checks. */
-	do {
-		if (tunnel_length++ >= max_tunnel_length) return false;
-		tunnel_tile += delta;
-		/* The tunnel ends when start and end tiles are the same height. */
-	} while (IsValidTile(tunnel_tile) && GetTileZ(tile) != GetTileZ(tunnel_tile));
-
-	/* Don't allow a tunnel where the start and end tiles are adjacent. */
-	if (tunnel_length == 1) return false;
-
-	/* Make sure the road can be continued past the tunnel. At this point, tunnel_tile holds the end tile of the tunnel. */
-	if (!CanRoadContinueIntoNextTile(t, tunnel_tile, tunnel_dir)) return false;
-
-	/* Attempt to build the tunnel. Return false if it fails to let the town build a road instead. */
-	RoadType rt = GetTownRoadType();
-	if (Command<Commands::BuildTunnel>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildTunnel>()), tile, TransportType::Road, INVALID_RAILTYPE, rt).Succeeded()) {
-		Command<Commands::BuildTunnel>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildTunnel>()).Set(DoCommandFlag::Execute), tile, TransportType::Road, INVALID_RAILTYPE, rt);
-		return true;
-	}
-
-	return false;
-}
-
-/**
  * Checks whether at least one surrounding road allows to build a house here.
  *
  * @param t The tile where the house will be built.
@@ -1452,19 +1015,6 @@ static inline bool RoadTypesAllowHouseHere(TileIndex t)
 	return !allow;
 }
 
-/** Test if town can grow road onto a specific tile.
- * @param tile Tile to build upon.
- * @return true iff the tile's road type don't prevent extending the road.
- */
-static bool TownCanGrowRoad(TileIndex tile)
-{
-	if (!IsTileType(tile, TileType::Road)) return true;
-
-	/* Allow extending on roadtypes which can be built by town, or if the road type matches the type the town will build. */
-	RoadType rt = GetRoadTypeRoad(tile);
-	return GetRoadTypeInfo(rt)->flags.Test(RoadTypeFlag::TownBuild) || GetTownRoadType() == rt;
-}
-
 /**
  * Check if the town is allowed to build roads.
  * @param modes The configuration of the town growth.
@@ -1475,390 +1025,86 @@ static inline bool TownAllowedToBuildRoads(TownExpandModes modes)
 	return modes.Test(TownExpandMode::Roads);
 }
 
-/** The possible states of town growth. */
-enum class TownGrowthResult {
-	Succeed, ///< The town has grown.
-	SearchStopped, ///< There is a reason not to try growing the town now.
-	Continue, ///< The town hasn't grown yet, but try again.
-};
+/* Town growth is in Rust (rust/openrttd/src/town/growth.rs); these are its callbacks. */
 
-/**
- * Grows the given town.
- * There are at the moment 3 possible way's for
- * the town expansion:
- *  @li Generate a random tile and check if there is a road allowed
- *  @li TownLayout::Original
- *  @li TownLayout::BetterRoads
- *  @li Check if the town geometry allows a road and which one
- *  @li TownLayout::Grid2x2
- *  @li TownLayout::Grid3x3
- *  @li Forbid roads, only build houses
- *
- * @param tile_ptr The current tile
- * @param cur_rb The current tiles RoadBits
- * @param target_dir The target road dir
- * @param t1 The current town
- * @param modes The parts of the town that are being grown.
- * @return Result so far.
- */
-static TownGrowthResult GrowTownInTile(TileIndex *tile_ptr, RoadBits cur_rb, DiagDirection target_dir, Town *t1, TownExpandModes modes)
+/** Build a road piece for the Rust town growth: 0 tests, 1 executes without building on water, 2 executes. */
+static bool GrowthBuildRoad(uint32_t tile, uint8_t bits, uint16_t town, uint8_t mode)
 {
-	RoadBits rcmd{}; // RoadBits for the road construction command
-	TileIndex tile = *tile_ptr; // The main tile on which we base our growth
-
-	assert(tile < Map::Size());
-
-	if (cur_rb.None()) {
-		/* Tile has no road.
-		 * We will return TownGrowthResult::SearchStopped to say that this is the last iteration. */
-
-		if (!TownAllowedToBuildRoads(modes)) return TownGrowthResult::SearchStopped;
-		if (!_settings_game.economy.allow_town_level_crossings && IsTileType(tile, TileType::Railway)) return TownGrowthResult::SearchStopped;
-
-		/* Remove hills etc */
-		if (!_settings_game.construction.build_on_slopes || Chance16(1, 6)) LevelTownLand(tile);
-
-		/* Is a road allowed here? */
-		switch (t1->layout) {
-			default: NOT_REACHED();
-
-			case TownLayout::Grid3x3:
-			case TownLayout::Grid2x2:
-				rcmd = GetTownRoadGridElement(t1, tile, target_dir);
-				if (rcmd.None()) return TownGrowthResult::SearchStopped;
-				break;
-
-			case TownLayout::BetterRoads:
-			case TownLayout::Original:
-				if (!IsRoadAllowedHere(t1, tile, target_dir)) return TownGrowthResult::SearchStopped;
-
-				DiagDirection source_dir = ReverseDiagDir(target_dir);
-
-				if (Chance16(1, 4)) {
-					/* Randomize a new target dir */
-					do target_dir = RandomRange(DiagDirection::End); while (target_dir == source_dir);
-				}
-
-				if (!IsRoadAllowedHere(t1, TileAddByDiagDir(tile, target_dir), target_dir)) {
-					/* A road is not allowed to continue the randomized road,
-					 *  return if the road we're trying to build is curved. */
-					if (target_dir != ReverseDiagDir(source_dir)) return TownGrowthResult::SearchStopped;
-
-					/* Return if neither side of the new road is a house */
-					if (!IsTileType(TileAddByDiagDir(tile, ChangeDiagDir(target_dir, DiagDirDiff::Right90)), TileType::House) &&
-							!IsTileType(TileAddByDiagDir(tile, ChangeDiagDir(target_dir, DiagDirDiff::Left90)), TileType::House)) {
-						return TownGrowthResult::SearchStopped;
-					}
-
-					/* That means that the road is only allowed if there is a house
-					 *  at any side of the new road. */
-				}
-
-				rcmd = DiagDirToRoadBits(target_dir) | DiagDirToRoadBits(source_dir);
-				break;
-		}
-
-	} else if (target_dir < DiagDirection::End && !cur_rb.Any(DiagDirToRoadBits(ReverseDiagDir(target_dir)))) {
-		if (!TownCanGrowRoad(tile)) return TownGrowthResult::Continue;
-
-		if (!TownAllowedToBuildRoads(modes)) return TownGrowthResult::SearchStopped;
-
-		/* Continue building on a partial road.
-		 * Should be always OK, so we only generate
-		 * the fitting RoadBits */
-		switch (t1->layout) {
-			default: NOT_REACHED();
-
-			case TownLayout::Grid3x3:
-			case TownLayout::Grid2x2:
-				rcmd = GetTownRoadGridElement(t1, tile, target_dir);
-				break;
-
-			case TownLayout::BetterRoads:
-			case TownLayout::Original:
-				rcmd = DiagDirToRoadBits(ReverseDiagDir(target_dir));
-				break;
-		}
-	} else {
-		bool allow_house = true; // Value which decides if we want to construct a house
-
-		/* Reached a tunnel/bridge? Then continue at the other side of it, unless
-		 * it is the starting tile. Half the time, we stay on this side then.*/
-		if (IsTileType(tile, TileType::TunnelBridge)) {
-			if (GetTunnelBridgeTransportType(tile) == TransportType::Road && (target_dir != DiagDirection::End || Chance16(1, 2))) {
-				*tile_ptr = GetOtherTunnelBridgeEnd(tile);
-			}
-			return TownGrowthResult::Continue;
-		}
-
-		/* Possibly extend the road in a direction.
-		 * Randomize a direction and if it has a road, bail out. */
-		target_dir = RandomRange(DiagDirection::End);
-		RoadBits target_rb = DiagDirToRoadBits(target_dir);
-		TileIndex house_tile; // position of a possible house
-
-		if (cur_rb.Any(target_rb)) {
-			/* If it's a road turn possibly build a house in a corner.
-			 * Use intersection with straight road as an indicator
-			 * that we randomised corner house position.
-			 * A turn (and we check for that later) always has only
-			 * one common bit with a straight road so it has the same
-			 * chance to be chosen as the house on the side of a road.
-			 */
-			if ((cur_rb & ROAD_X) != target_rb) return TownGrowthResult::Continue;
-
-			/* Check whether it is a turn and if so determine
-			 * position of the corner tile */
-			switch (cur_rb.base()) {
-				case ROAD_N.base():
-					house_tile = TileAddByDir(tile, Direction::S);
-					break;
-				case ROAD_S.base():
-					house_tile = TileAddByDir(tile, Direction::N);
-					break;
-				case ROAD_E.base():
-					house_tile = TileAddByDir(tile, Direction::W);
-					break;
-				case ROAD_W.base():
-					house_tile = TileAddByDir(tile, Direction::E);
-					break;
-				default:
-					return TownGrowthResult::Continue; // not a turn
-			}
-			target_dir = DiagDirection::End;
-		} else {
-			house_tile = TileAddByDiagDir(tile, target_dir);
-		}
-
-		/* Don't walk into water. */
-		if (HasTileWaterGround(house_tile)) return TownGrowthResult::Continue;
-
-		if (!IsValidTile(house_tile)) return TownGrowthResult::Continue;
-
-		TownGrowthResult result = TownGrowthResult::Continue;
-
-		if (target_dir != DiagDirection::End && TownAllowedToBuildRoads(modes)) {
-			switch (t1->layout) {
-				default: NOT_REACHED();
-
-				case TownLayout::Grid3x3: // Use 2x2 grid afterwards!
-					if (GrowTownWithExtraHouse(t1, TileAddByDiagDir(house_tile, target_dir), modes)) {
-						result = TownGrowthResult::Succeed;
-					}
-					[[fallthrough]];
-
-				case TownLayout::Grid2x2:
-					rcmd = GetTownRoadGridElement(t1, tile, target_dir);
-					allow_house = !rcmd.Any(target_rb);
-					break;
-
-				case TownLayout::BetterRoads: // Use original afterwards!
-					if (GrowTownWithExtraHouse(t1, TileAddByDiagDir(house_tile, target_dir), modes)) {
-						result = TownGrowthResult::Succeed;
-					}
-					[[fallthrough]];
-
-				case TownLayout::Original:
-					/* Allow a house at the edge. 60% chance or
-					 * always ok if no road allowed. */
-					rcmd = target_rb;
-					allow_house = (!IsRoadAllowedHere(t1, house_tile, target_dir) || Chance16(6, 10));
-					break;
-			}
-		}
-
-		allow_house &= RoadTypesAllowHouseHere(house_tile);
-
-		if (allow_house) {
-			/* Build a house, but not if there already is a house there. */
-			if (!IsTileType(house_tile, TileType::House)) {
-				/* Level the land if possible */
-				if (Chance16(1, 6)) LevelTownLand(house_tile);
-
-				/* And build a house.
-				 * Set result to -1 if we managed to build it. */
-				if (TryBuildTownHouse(t1, house_tile, modes)) {
-					result = TownGrowthResult::Succeed;
-				}
-			}
-			return result;
-		}
-
-		if (!TownCanGrowRoad(tile)) return result;
-	}
-
-	/* Return if a water tile */
-	if (HasTileWaterGround(tile)) return TownGrowthResult::SearchStopped;
-
-	/* Make the roads look nicer */
-	rcmd = CleanUpRoadBits(tile, rcmd);
-	if (rcmd.None()) return TownGrowthResult::SearchStopped;
-
-	/* Only use the target direction for bridges and tunnels to ensure they're connected.
-	 * The target_dir is as computed previously according to town layout, so
-	 * it will match it perfectly. */
-	if (GrowTownWithBridge(t1, tile, target_dir)) {
-		return TownGrowthResult::Succeed;
-	}
-	if (GrowTownWithTunnel(t1, tile, target_dir)) {
-		return TownGrowthResult::Succeed;
-	}
-
-	if (GrowTownWithRoad(t1, tile, rcmd)) {
-		return TownGrowthResult::Succeed;
-	}
-	return TownGrowthResult::SearchStopped;
+	DoCommandFlags flags = mode == 0 ? DoCommandFlags{DoCommandFlag::Auto, DoCommandFlag::NoWater} :
+			mode == 1 ? DoCommandFlags{DoCommandFlag::Execute, DoCommandFlag::Auto, DoCommandFlag::NoWater} : DoCommandFlags{DoCommandFlag::Execute, DoCommandFlag::Auto};
+	return Command<Commands::BuildRoad>::Do(flags, TileIndex{tile}, RoadBits{bits}, GetTownRoadType(), {}, TownID{town}).Succeeded();
 }
 
-/**
- * Checks whether a road can be followed or is a dead end, that can not be extended to the next tile.
- * This only checks trivial but often cases.
- * @param tile Start tile for road.
- * @param dir Direction for road to follow or build.
- * @param modes The parts of the town that are being grown.
- * @return true If road is or can be connected in the specified direction.
- */
-static bool CanFollowRoad(TileIndex tile, DiagDirection dir, TownExpandModes modes)
+static bool GrowthLandscapeClearTest(uint32_t tile)
 {
-	TileIndex target_tile = tile + TileOffsByDiagDir(dir);
-	if (!IsValidTile(target_tile)) return false;
-	if (HasTileWaterGround(target_tile)) return false;
-
-	RoadBits target_rb = GetTownRoadBits(target_tile);
-	if (TownAllowedToBuildRoads(modes)) {
-		/* Check whether a road connection exists or can be build. */
-		switch (GetTileType(target_tile)) {
-			case TileType::Road:
-				return target_rb.Any();
-
-			case TileType::Station:
-				return IsDriveThroughStopTile(target_tile);
-
-			case TileType::TunnelBridge:
-				return GetTunnelBridgeTransportType(target_tile) == TransportType::Road;
-
-			case TileType::House:
-			case TileType::Industry:
-			case TileType::Object:
-				return false;
-
-			default:
-				/* Checked for void and water earlier */
-				return true;
-		}
-	} else {
-		/* Check whether a road connection already exists,
-		 * and it leads somewhere else. */
-		RoadBits back_rb = DiagDirToRoadBits(ReverseDiagDir(dir));
-		return target_rb.Any(back_rb) && target_rb.Reset(back_rb).Any();
-	}
+	return Command<Commands::LandscapeClear>::Do({DoCommandFlag::Auto, DoCommandFlag::NoWater}, TileIndex{tile}).Succeeded();
 }
 
-/**
- * Try to grow a town at a given road tile.
- * @param t The town to grow.
- * @param tile The road tile to try growing from.
- * @param modes The parts of the town that are being grown.
- * @return true if we successfully expanded the town.
- */
-static bool GrowTownAtRoad(Town *t, TileIndex tile, TownExpandModes modes)
+static bool GrowthTerraformExec(uint32_t tile, uint8_t slope)
 {
-	/* Special case.
-	 * @see GrowTownInTile Check the else if
-	 */
-	DiagDirection target_dir = DiagDirection::End; // The direction in which we want to extend the town
+	return ExtractCommandCost(Command<Commands::TerraformLand>::Do({DoCommandFlag::Execute, DoCommandFlag::Auto, DoCommandFlag::NoWater}, TileIndex{tile}, static_cast<Slope>(slope), false)).Succeeded();
+}
 
+/** Terraform a tile for a town, if it is cheap enough. */
+static bool GrowthTerraformTownTile(uint32_t tile_index, uint8_t edges, bool dir)
+{
+	TileIndex tile{tile_index};
 	assert(tile < Map::Size());
 
-	/* Number of times to search.
-	 * Better roads, 2X2 and 3X3 grid grow quite fast so we give
-	 * them a little handicap. */
-	int iterations;
-	switch (t->layout) {
-		case TownLayout::BetterRoads:
-			iterations = 10 + t->cache.num_houses * 2 / 9;
-			break;
+	CommandCost r = ExtractCommandCost(Command<Commands::TerraformLand>::Do({DoCommandFlag::Auto, DoCommandFlag::NoWater}, tile, static_cast<Slope>(edges), dir));
+	if (r.Failed() || r.GetCost() >= (_price[Price::Terraform] + 2) * 8) return false;
+	Command<Commands::TerraformLand>::Do({DoCommandFlag::Auto, DoCommandFlag::NoWater, DoCommandFlag::Execute}, tile, static_cast<Slope>(edges), dir);
+	return true;
+}
 
-		case TownLayout::Grid3x3:
-		case TownLayout::Grid2x2:
-			iterations = 10 + t->cache.num_houses * 1 / 9;
-			break;
-
-		default:
-			iterations = 10 + t->cache.num_houses * 4 / 9;
-			break;
+/** Test and build a town road bridge of a type. */
+static bool GrowthBuildBridge(uint32_t tile, uint32_t end, uint8_t bridge_type)
+{
+	RoadType rt = GetTownRoadType();
+	if (Command<Commands::BuildBridge>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildBridge>()), TileIndex{tile}, TileIndex{end}, TransportType::Road, bridge_type, INVALID_RAILTYPE, rt).Succeeded()) {
+		Command<Commands::BuildBridge>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildBridge>()).Set(DoCommandFlag::Execute), TileIndex{tile}, TileIndex{end}, TransportType::Road, bridge_type, INVALID_RAILTYPE, rt);
+		return true;
 	}
-
-	do {
-		RoadBits cur_rb = GetTownRoadBits(tile); // The RoadBits of the current tile
-
-		/* Try to grow the town from this point */
-		switch (GrowTownInTile(&tile, cur_rb, target_dir, t, modes)) {
-			case TownGrowthResult::Succeed:
-				return true;
-			case TownGrowthResult::SearchStopped:
-				iterations = 0;
-				break;
-			default:
-				break;
-		};
-
-		/* Exclude the source position from the bitmask
-		 * and return if no more road blocks available */
-		if (IsValidDiagDirection(target_dir)) cur_rb.Reset(DiagDirToRoadBits(ReverseDiagDir(target_dir)));
-		if (cur_rb.None()) return false;
-
-		if (IsTileType(tile, TileType::TunnelBridge)) {
-			/* Only build in the direction away from the tunnel or bridge. */
-			target_dir = ReverseDiagDir(GetTunnelBridgeDirection(tile));
-		} else {
-			/* Select a random bit from the blockmask, walk a step
-			 * and continue the search from there. */
-			do {
-				if (cur_rb.None()) return false;
-				RoadBits target_bits;
-				do {
-					target_dir = RandomRange(DiagDirection::End);
-					target_bits = DiagDirToRoadBits(target_dir);
-				} while (!cur_rb.Any(target_bits));
-				cur_rb.Reset(target_bits);
-			} while (!CanFollowRoad(tile, target_dir, modes));
-		}
-		tile = TileAddByDiagDir(tile, target_dir);
-
-		if (IsTileType(tile, TileType::Road) && !IsRoadDepot(tile) && HasTileRoadType(tile, RoadTramType::Road)) {
-			/* Don't allow building over roads of other cities */
-			if (IsRoadOwner(tile, RoadTramType::Road, OWNER_TOWN) && Town::GetByTile(tile) != t) {
-				return false;
-			} else if (IsRoadOwner(tile, RoadTramType::Road, OWNER_NONE) && _game_mode == GameMode::Editor) {
-				/* If we are in the SE, and this road-piece has no town owner yet, it just found an
-				 * owner :) (happy happy happy road now) */
-				SetRoadOwner(tile, RoadTramType::Road, OWNER_TOWN);
-				SetTownIndex(tile, t->index);
-			}
-		}
-
-		/* Max number of times is checked. */
-	} while (--iterations >= 0);
-
 	return false;
 }
 
-/**
- * Generate a random road block.
- * The probability of a straight road
- * is somewhat higher than a curved.
- *
- * @return A RoadBits value with 2 bits set
- */
-static RoadBits GenRandomRoadBits()
+/** Test and build a town road tunnel. */
+static bool GrowthBuildTunnel(uint32_t tile)
 {
-	uint32_t r = Random();
-	uint a = GB(r, 0, 2);
-	uint b = GB(r, 8, 2);
-	if (a == b) b ^= 2;
-	return static_cast<RoadBits>((RoadBits{RoadBit::NW}.base() << a) + (RoadBits{RoadBit::NW}.base() << b));
+	RoadType rt = GetTownRoadType();
+	if (Command<Commands::BuildTunnel>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildTunnel>()), TileIndex{tile}, TransportType::Road, INVALID_RAILTYPE, rt).Succeeded()) {
+		Command<Commands::BuildTunnel>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildTunnel>()).Set(DoCommandFlag::Execute), TileIndex{tile}, TransportType::Road, INVALID_RAILTYPE, rt);
+		return true;
+	}
+	return false;
 }
+
+static bool GrowthTryBuildHouse(void *t, uint32_t tile, uint8_t modes) { return TryBuildTownHouse(static_cast<Town *>(t), TileIndex{tile}, TownExpandModes{modes}); }
+static uint8_t GrowthFoundationSlope(uint32_t tile) { return std::get<Slope>(GetFoundationSlope(TileIndex{tile})); }
+static bool GrowthHasTileWaterGround(uint32_t tile) { return HasTileWaterGround(TileIndex{tile}); }
+static bool GrowthIsWaterTile(uint32_t tile) { return IsWaterTile(TileIndex{tile}); }
+static bool GrowthIsSea(uint32_t tile) { return IsSea(TileIndex{tile}); }
+
+static uint8_t GrowthRoadTypeFlags(uint8_t rt)
+{
+	const RoadTypeInfo *rti = GetRoadTypeInfo(static_cast<RoadType>(rt));
+	return (rti->flags.Test(RoadTypeFlag::NoHouses) ? 1 : 0) | (rti->flags.Test(RoadTypeFlag::TownBuild) ? 2 : 0);
+}
+
+static uint8_t GrowthTownRoadType() { return GetTownRoadType(); }
+static uint32_t GrowthPopulation(void *t) { return static_cast<Town *>(t)->cache.population; }
+
+/** Give the Rust town growth what it needs from C++, before the game runs. */
+static const struct GrowthInit {
+	GrowthInit()
+	{
+		static_assert(sizeof(GameMode) == 1);
+		rttd_town_growth_init({&_random, GrowthBuildRoad, GrowthLandscapeClearTest, GrowthTerraformExec, GrowthTerraformTownTile, GrowthBuildBridge,
+				GrowthBuildTunnel, GrowthTryBuildHouse, GrowthFoundationSlope, GrowthHasTileWaterGround, GrowthIsWaterTile, GrowthIsSea,
+				GrowthRoadTypeFlags, GrowthTownRoadType, GrowthPopulation, &_settings_game.economy.allow_town_level_crossings,
+				&_settings_game.construction.build_on_slopes, &_generating_world, reinterpret_cast<const uint8_t *>(&_game_mode)});
+	}
+} _growth_init;
 
 /**
  * Grow the town.
@@ -1868,54 +1114,11 @@ static RoadBits GenRandomRoadBits()
  */
 static bool GrowTown(Town *t, TownExpandModes modes)
 {
-	static const TileIndexDiffC _town_coord_mod[] = {
-		{-1,  0},
-		{ 1,  1},
-		{ 1, -1},
-		{-1, -1},
-		{-1,  0},
-		{ 0,  2},
-		{ 2,  0},
-		{ 0, -2},
-		{-1, -1},
-		{-2,  2},
-		{ 2,  2},
-		{ 2, -2},
-		{ 0,  0}
-	};
-
 	/* Current "company" is a town */
 	AutoRestoreBackup cur_company(_current_company, OWNER_TOWN);
 
-	TileIndex tile = t->xy; // The tile we are working with ATM
-
-	/* Find a road that we can base the construction on. */
-	for (const auto &ptr : _town_coord_mod) {
-		if (GetTownRoadBits(tile).Any()) {
-			bool success = GrowTownAtRoad(t, tile, modes);
-			return success;
-		}
-		tile = TileAdd(tile, ToTileIndexDiff(ptr));
-	}
-
-	/* No road available, try to build a random road block by
-	 * clearing some land and then building a road there. */
-	if (TownAllowedToBuildRoads(modes)) {
-		tile = t->xy;
-		for (const auto &ptr : _town_coord_mod) {
-			/* Only work with plain land that not already has a house */
-			if (!IsTileType(tile, TileType::House) && IsTileFlat(tile)) {
-				if (Command<Commands::LandscapeClear>::Do({DoCommandFlag::Auto, DoCommandFlag::NoWater}, tile).Succeeded()) {
-					RoadType rt = GetTownRoadType();
-					Command<Commands::BuildRoad>::Do({DoCommandFlag::Execute, DoCommandFlag::Auto}, tile, GenRandomRoadBits(), rt, {}, t->index);
-					return true;
-				}
-			}
-			tile = TileAdd(tile, ToTileIndexDiff(ptr));
-		}
-	}
-
-	return false;
+	RttdGrowthTown town{t, t->xy.base(), t->index.base(), to_underlying(t->layout), t->cache.num_houses};
+	return rttd_town_grow(&town, modes.base());
 }
 
 /**

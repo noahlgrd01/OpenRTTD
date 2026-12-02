@@ -373,4 +373,41 @@ extern "C" {
 	void rttd_fsm_insert_missing(RttdFlowStatMap *m, RttdFlowStatMap *other);
 }
 
+/* rust/openrttd/src/town/growth.rs */
+/** What the town growth needs from C++ (town::growth::GrowthHost). */
+struct RttdGrowthHost {
+	Randomizer *random;
+	bool (*build_road)(uint32_t tile, uint8_t bits, uint16_t town, uint8_t mode);
+	bool (*landscape_clear_test)(uint32_t tile);
+	bool (*terraform_exec)(uint32_t tile, uint8_t slope);
+	bool (*terraform_town_tile)(uint32_t tile, uint8_t edges, bool dir);
+	bool (*build_bridge)(uint32_t tile, uint32_t end, uint8_t bridge_type);
+	bool (*build_tunnel)(uint32_t tile);
+	bool (*try_build_house)(void *town, uint32_t tile, uint8_t modes);
+	uint8_t (*foundation_slope)(uint32_t tile);
+	bool (*has_tile_water_ground)(uint32_t tile);
+	bool (*is_water_tile)(uint32_t tile);
+	bool (*is_sea)(uint32_t tile);
+	uint8_t (*road_type_flags)(uint8_t rt);
+	uint8_t (*town_road_type)();
+	uint32_t (*population)(void *town);
+	const bool *allow_town_level_crossings;
+	const bool *build_on_slopes;
+	const bool *generating_world;
+	const uint8_t *game_mode;
+};
+/** The town to grow (town::growth::GrowthTown). */
+struct RttdGrowthTown {
+	void *town;
+	uint32_t xy;
+	uint16_t index;
+	uint8_t layout;
+	uint32_t num_houses;
+};
+
+extern "C" {
+	void rttd_town_growth_init(RttdGrowthHost h);
+	bool rttd_town_grow(const RttdGrowthTown *t, uint8_t modes);
+}
+
 #endif /* RTTD_FFI_H */

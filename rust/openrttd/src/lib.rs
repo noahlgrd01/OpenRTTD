@@ -27,5 +27,6 @@ pub mod saveload;
 pub mod station;
 pub mod strgen;
 pub mod string;
+pub mod town;
 pub mod townname;
 pub mod vehicle;
