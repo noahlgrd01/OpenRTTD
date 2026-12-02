@@ -9,30 +9,6 @@
 
 #include "stdafx.h"
 
-/** Inputs of the rating of one cargo (station::rating::RatingInput in Rust). */
-struct RttdStationRatingInput {
-	int32_t rating; ///< Rating from the NewGRF callback or the cheat, when skip is set.
-	bool skip; ///< Skip the speed, waiting time and waiting amount parts.
-	bool ship; ///< The last vehicle was a ship.
-	bool statue; ///< The owner has a statue in the town.
-	uint8_t last_speed; ///< GoodsEntry::last_speed.
-	uint8_t time_since_pickup; ///< GoodsEntry::time_since_pickup.
-	uint8_t last_age; ///< GoodsEntry::last_age.
-	uint8_t old_rating; ///< GoodsEntry::rating before the update.
-	uint32_t max_waiting_cargo; ///< GoodsEntry::max_waiting_cargo.
-	uint32_t waiting; ///< Available cargo.
-	uint32_t num_dests; ///< Number of next hops.
-};
-
-/** Results of the rating of one cargo (station::rating::RatingOutput in Rust). */
-struct RttdStationRatingOutput {
-	uint8_t rating; ///< New rating.
-	uint32_t waiting; ///< Waiting cargo after losses and capping.
-	bool waiting_changed; ///< The waiting amount changed.
-};
-
-struct Randomizer;
-extern "C" void rttd_station_update_rating(const RttdStationRatingInput *input, Randomizer *random, RttdStationRatingOutput *output);
 #include "core/flatset_type.hpp"
 #include "aircraft.h"
 #include "bridge.h"
@@ -3957,153 +3933,6 @@ static bool StationHandleBigTick(BaseStation *st)
 	return true;
 }
 
-static inline void byte_inc_sat(uint8_t *p)
-{
-	uint8_t b = *p + 1;
-	if (b != 0) *p = b;
-}
-
-/**
- * Truncate the cargo by a specific amount.
- * @param cs The type of cargo to perform the truncation for.
- * @param ge The goods entry, of the station, to truncate.
- * @param amount The amount to truncate the cargo by.
- */
-static void TruncateCargo(const CargoSpec *cs, GoodsEntry *ge, uint amount = UINT_MAX)
-{
-	/* If truncating also punish the source stations' ratings to
-	 * decrease the flow of incoming cargo. */
-
-	if (!ge->HasData()) return;
-
-	StationCargoAmountMap waiting_per_source;
-	ge->GetData().cargo.Truncate(amount, &waiting_per_source);
-	for (StationCargoAmountMap::iterator i(waiting_per_source.begin()); i != waiting_per_source.end(); ++i) {
-		Station *source_station = Station::GetIfValid(i->first);
-		if (source_station == nullptr) continue;
-
-		GoodsEntry &source_ge = source_station->goods[cs->Index()];
-		source_ge.max_waiting_cargo = std::max(source_ge.max_waiting_cargo, i->second);
-	}
-}
-
-/**
- * Periodic update of a station's rating.
- * @param st The station to update.
- */
-static void UpdateStationRating(Station *st)
-{
-	bool waiting_changed = false;
-
-	byte_inc_sat(&st->time_since_load);
-	byte_inc_sat(&st->time_since_unload);
-
-	for (const CargoSpec *cs : CargoSpec::Iterate()) {
-		GoodsEntry *ge = &st->goods[cs->Index()];
-
-		/* The station might not currently be moving this cargo. */
-		if (!ge->HasRating()) {
-			/* Slowly increase the rating back to its original level in the case we
-			 *  didn't deliver cargo yet to this station. This happens when a bribe
-			 *  failed while you didn't moved that cargo yet to a station. */
-			if (ge->rating < INITIAL_STATION_RATING) ge->rating++;
-
-			/* Nothing else to do with this cargo. */
-			continue;
-		}
-
-		byte_inc_sat(&ge->time_since_pickup);
-
-		/* If this cargo hasn't been picked up in a long time, get rid of it. */
-		if (ge->time_since_pickup == 255 && _settings_game.order.selectgoods) {
-			ge->status.Reset(GoodsEntry::State::Rating);
-			ge->last_speed = 0;
-			ge->GetOrCreateHistory().lost += ge->TotalCount();
-			TruncateCargo(cs, ge);
-			waiting_changed = true;
-			continue;
-		}
-
-		bool skip = false;
-		int rating = 0;
-		uint waiting = ge->AvailableCount();
-
-		/* num_dests is at least 1 if there is any cargo as
-		 * StationID::Invalid() is also a destination.
-		 */
-		uint num_dests = ge->HasData() ? static_cast<uint>(ge->GetData().cargo.MapSize()) : 0;
-
-		/* Average amount of cargo per next hop, but prefer solitary stations
-		 * with only one or two next hops. They are allowed to have more
-		 * cargo waiting per next hop.
-		 * With manual cargo distribution waiting_avg = waiting / 2 as then
-		 * StationID::Invalid() is the only destination.
-		 */
-		uint waiting_avg = waiting / (num_dests + 1);
-
-		if (_cheats.station_rating.value) {
-			ge->rating = rating = MAX_STATION_RATING;
-			skip = true;
-		} else if (cs->callback_mask.Test(CargoCallbackMask::StationRatingCalc)) {
-			/* Perform custom station rating. If it succeeds the speed, days in transit and
-			 * waiting cargo ratings must not be executed. */
-
-			/* NewGRFs expect last speed to be 0xFF when no vehicle has arrived yet. */
-			uint last_speed = ge->HasVehicleEverTriedLoading() ? ge->last_speed : 0xFF;
-
-			uint32_t var18 = ClampTo<uint8_t>(ge->time_since_pickup)
-				| (ClampTo<uint16_t>(ge->max_waiting_cargo) << 8)
-				| (ClampTo<uint8_t>(last_speed) << 24);
-			/* Convert to the 'old' vehicle types */
-			uint32_t var10 = (st->last_vehicle_type == VehicleType::Invalid) ? 0x0 : (to_underlying(st->last_vehicle_type) + 0x10);
-			uint16_t callback = GetCargoCallback(CBID_CARGO_STATION_RATING_CALC, var10, var18, cs);
-			if (callback != CALLBACK_FAILED) {
-				skip = true;
-				rating = GB(callback, 0, 14);
-
-				/* Simulate a 15 bit signed value */
-				if (HasBit(callback, 14)) rating -= 0x4000;
-			}
-		}
-
-		/* The rating and the random loss of waiting cargo are computed in Rust: rust/openrttd/src/station/rating.rs. */
-		{
-			uint old_waiting = waiting;
-			RttdStationRatingInput input{
-				rating, skip, st->last_vehicle_type == VehicleType::Ship,
-				Company::IsValidID(st->owner) && st->town->statues.Test(st->owner),
-				ge->last_speed, ge->time_since_pickup, ge->last_age, ge->rating, ge->max_waiting_cargo, waiting, num_dests,
-			};
-			RttdStationRatingOutput output;
-			rttd_station_update_rating(&input, &_random, &output);
-			ge->rating = output.rating;
-			waiting = output.waiting;
-			waiting_changed |= output.waiting_changed;
-
-			/* We can't truncate cargo that's already reserved for loading.
-			 * Thus StoredCount() here. */
-			if (waiting_changed && waiting < old_waiting) {
-				/* Feed back the exact own waiting cargo at this station for the
-				 * next rating calculation. */
-				ge->max_waiting_cargo = 0;
-
-				ge->GetOrCreateHistory().lost += old_waiting - waiting;
-				TruncateCargo(cs, ge, old_waiting - waiting);
-			} else {
-				/* If the average number per next hop is low, be more forgiving. */
-				ge->max_waiting_cargo = waiting_avg;
-			}
-		}
-	}
-
-	StationID index = st->index;
-	if (waiting_changed) {
-		SetWindowDirty(WindowClass::StationView, index); // update whole window
-	} else {
-		SetWindowWidgetDirty(WindowClass::StationView, index, WID_SV_ACCEPT_RATING_LIST); // update only ratings list
-	}
-}
-
 /**
  * Reroute cargo of type c at station st or in any vehicles unloading there.
  * Make sure the cargo's new next hop is neither "avoid" nor "avoid2".
@@ -4304,52 +4133,98 @@ void IncreaseStats(Station *st, const Vehicle *front, StationID next_station_id,
 	}
 }
 
-/* called for every station each tick */
-static void StationHandleSmallTick(BaseStation *st)
-{
-	if (st->facilities.Test(StationFacility::Waypoint) || !st->IsInUse()) return;
-
-	uint8_t b = st->delete_ctr + 1;
-	if (b >= Ticks::STATION_RATING_TICKS) b = 0;
-	st->delete_ctr = b;
-
-	if (b == 0) UpdateStationRating(Station::From(st));
-}
+/** The C++ parts of the periodic station handling in Rust (rust/openrttd/src/station/tick.rs). */
+static const struct StationTickInit {
+	StationTickInit()
+	{
+#if defined(__GNUC__)
+#	pragma GCC diagnostic push
+#	pragma GCC diagnostic ignored "-Winvalid-offsetof"
+#endif
+		static_assert(sizeof(GoodsEntry) == 32);
+		static_assert(offsetof(GoodsEntry, max_waiting_cargo) == 0);
+		static_assert(offsetof(GoodsEntry, node) == 4);
+		static_assert(offsetof(GoodsEntry, link_graph) == 6);
+		static_assert(offsetof(GoodsEntry, status) == 8);
+		static_assert(offsetof(GoodsEntry, rating) == 10);
+		static_assert(offsetof(GoodsEntry, amount_fract) == 13);
+		static_assert(offsetof(GoodsEntry, accumulated_rating) == 14);
+		static_assert(offsetof(GoodsEntry::GoodsEntryData, cargo) == 0);
+#if defined(__GNUC__)
+#	pragma GCC diagnostic pop
+#endif
+		rttd_station_tick_init({
+			[]() -> uint64_t {
+				uint64_t mask = 0;
+				for (const CargoSpec *cs : CargoSpec::Iterate()) mask |= uint64_t{1} << cs->Index();
+				return mask;
+			},
+			[](void *s, uint8_t cargo) -> int32_t {
+				const CargoSpec *cs = CargoSpec::Get(cargo);
+				if (!cs->callback_mask.Test(CargoCallbackMask::StationRatingCalc)) return INT32_MIN;
+				Station *st = static_cast<Station *>(s);
+				const GoodsEntry *ge = &st->goods[cargo];
+				/* NewGRFs expect last speed to be 0xFF when no vehicle has arrived yet. */
+				uint last_speed = ge->HasVehicleEverTriedLoading() ? ge->last_speed : 0xFF;
+				uint32_t var18 = ClampTo<uint8_t>(ge->time_since_pickup)
+					| (ClampTo<uint16_t>(ge->max_waiting_cargo) << 8)
+					| (ClampTo<uint8_t>(last_speed) << 24);
+				/* Convert to the 'old' vehicle types */
+				uint32_t var10 = (st->last_vehicle_type == VehicleType::Invalid) ? 0x0 : (to_underlying(st->last_vehicle_type) + 0x10);
+				uint16_t callback = GetCargoCallback(CBID_CARGO_STATION_RATING_CALC, var10, var18, cs);
+				if (callback == CALLBACK_FAILED) return INT32_MIN;
+				int rating = GB(callback, 0, 14);
+				/* Simulate a 15 bit signed value */
+				if (HasBit(callback, 14)) rating -= 0x4000;
+				return rating;
+			},
+			[](RttdGoods *g) -> RttdHistoryCounters * {
+				return reinterpret_cast<RttdHistoryCounters *>(&reinterpret_cast<GoodsEntry *>(g)->GetOrCreateHistory().accumulated_waiting);
+			},
+			[](uint16_t station, uint8_t cargo) -> RttdGoods * {
+				Station *st = Station::GetIfValid(station);
+				return st == nullptr ? nullptr : reinterpret_cast<RttdGoods *>(&st->goods[cargo]);
+			},
+			[](uint16_t station, bool whole) {
+				if (whole) {
+					SetWindowDirty(WindowClass::StationView, station); // update whole window
+				} else {
+					SetWindowWidgetDirty(WindowClass::StationView, station, WID_SV_ACCEPT_RATING_LIST); // update only ratings list
+				}
+			},
+			[](void *st) { DeleteStaleLinks(static_cast<Station *>(st)); },
+			[](void *st) { return StationHandleBigTick(static_cast<BaseStation *>(st)); },
+			[](void *s) {
+				BaseStation *st = static_cast<BaseStation *>(s);
+				TriggerStationAnimation(st, st->xy, StationAnimationTrigger::AcceptanceTick);
+				TriggerRoadStopAnimation(st, st->xy, StationAnimationTrigger::AcceptanceTick);
+				if (Station::IsExpected(st)) TriggerAirportAnimation(Station::From(st), AirportAnimationTrigger::AcceptanceTick);
+			},
+			&_settings_game.order.selectgoods,
+			&_cheats.station_rating.value,
+			&TimerGameTick::counter,
+			&_random,
+		});
+	}
+} _station_tick_init;
 
 void OnTick_Station()
 {
 	if (_game_mode == GameMode::Editor) return;
 
+	/* The loop body (small tick and station rating, stale links, daily averages, big tick) is in Rust. */
 	for (BaseStation *st : BaseStation::Iterate()) {
-		StationHandleSmallTick(st);
-
-		/* Clean up the link graph about once a week. */
-		if (Station::IsExpected(st) && (TimerGameTick::counter + st->index) % Ticks::STATION_LINKGRAPH_TICKS == 0) {
-			DeleteStaleLinks(Station::From(st));
+		Station *station = Station::IsExpected(st) ? Station::From(st) : nullptr;
+		RttdTickStation view{
+			st, station != nullptr ? reinterpret_cast<RttdGoods *>(station->goods.data()) : nullptr,
+			reinterpret_cast<const uint8_t *>(&st->facilities), &st->delete_ctr,
+			station != nullptr ? &station->time_since_load : nullptr,
+			station != nullptr ? &station->time_since_unload : nullptr,
+			station != nullptr ? reinterpret_cast<const uint8_t *>(&station->last_vehicle_type) : nullptr,
+			st->index.base(),
+			station != nullptr && Company::IsValidID(st->owner) && station->town->statues.Test(st->owner),
 		};
-
-		if (Station::IsExpected(st) && (TimerGameTick::counter + st->index) % Ticks::DAY_TICKS == 0) {
-			for (GoodsEntry &ge : Station::From(st)->goods) {
-				ge.accumulated_rating += ge.rating;
-
-				if (ge.HasData()) {
-					ge.GetOrCreateHistory().accumulated_waiting += ge.GetData().cargo.TotalCount();
-				}
-			}
-		}
-
-		/* Spread out big-tick over STATION_ACCEPTANCE_TICKS ticks. */
-		if ((TimerGameTick::counter + st->index) % Ticks::STATION_ACCEPTANCE_TICKS == 0) {
-			/* Stop processing this station if it was deleted */
-			if (!StationHandleBigTick(st)) continue;
-		}
-
-		/* Spread out station animation over STATION_ACCEPTANCE_TICKS ticks. */
-		if ((TimerGameTick::counter + st->index) % Ticks::STATION_ACCEPTANCE_TICKS == 0) {
-			TriggerStationAnimation(st, st->xy, StationAnimationTrigger::AcceptanceTick);
-			TriggerRoadStopAnimation(st, st->xy, StationAnimationTrigger::AcceptanceTick);
-			if (Station::IsExpected(st)) TriggerAirportAnimation(Station::From(st), AirportAnimationTrigger::AcceptanceTick);
-		}
+		rttd_station_tick(&view);
 	}
 }
 

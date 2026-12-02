@@ -573,4 +573,47 @@ extern "C" {
 	void rttd_town_tick(const RttdRateTown *t);
 }
 
+
+/* Periodic station handling (rust/openrttd/src/station/tick.rs). */
+struct RttdGoods; ///< A GoodsEntry.
+/** The counters after the history of GoodsEntry::CargoHistoryData. */
+struct RttdHistoryCounters {
+	uint32_t accumulated_waiting;
+	uint32_t supply;
+	uint32_t lost;
+	uint32_t accepted;
+};
+/** A station for the periodic handling (station::tick::TickStation). */
+struct RttdTickStation {
+	void *st;
+	RttdGoods *goods; ///< NUM_CARGO entries, null for waypoints.
+	const uint8_t *facilities;
+	uint8_t *delete_ctr;
+	uint8_t *time_since_load;
+	uint8_t *time_since_unload;
+	const uint8_t *last_vehicle_type;
+	uint16_t index;
+	bool statue;
+};
+/** What the periodic station handling needs from C++ (station::tick::TickHost). */
+struct RttdTickHost {
+	uint64_t (*cargo_specs)();
+	int32_t (*rating_callback)(void *st, uint8_t cargo);
+	RttdHistoryCounters *(*goods_history)(RttdGoods *ge);
+	RttdGoods *(*station_goods)(uint16_t station, uint8_t cargo);
+	void (*view_dirty)(uint16_t station, bool whole);
+	void (*delete_stale_links)(void *st);
+	bool (*big_tick)(void *st);
+	void (*animate)(void *st);
+	const bool *selectgoods;
+	const bool *cheat_rating;
+	const uint64_t *tick_counter;
+	struct Randomizer *random;
+};
+
+extern "C" {
+	void rttd_station_tick_init(RttdTickHost h);
+	void rttd_station_tick(const RttdTickStation *st);
+}
+
 #endif /* RTTD_FFI_H */

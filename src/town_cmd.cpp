@@ -2757,7 +2757,6 @@ static uint16_t RatesValidCompanies()
 	return mask;
 }
 
-static bool GrowTown(Town *t, TownExpandModes modes);
 static bool RatesGrow(void *t, uint8_t modes) { return GrowTown(RT(t), TownExpandModes{modes}); }
 static void RatesViewDirty(void *t) { SetWindowDirty(WindowClass::TownView, RT(t)->index); }
 static void RatesAuthorityDirty(void *t) { SetWindowDirty(WindowClass::TownAuthority, RT(t)->index); }
