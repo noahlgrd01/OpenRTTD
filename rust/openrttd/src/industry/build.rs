@@ -206,9 +206,9 @@ impl IndustryBuildData {
     fn setup_target_count(&mut self) {
         let mut changed = false;
         let mut num_planned: u32 = 0;
-        for it in 0..NUM_INDUSTRYTYPES {
-            changed |= self.builddata[it].update_type_data(it as u8);
-            num_planned += self.builddata[it].target_count as u32;
+        for (it, b) in self.builddata.iter_mut().enumerate() {
+            changed |= b.update_type_data(it as u8);
+            num_planned += b.target_count as u32;
         }
         let mut total_amount = self.wanted_inds >> 16;
         changed |= num_planned != total_amount;
@@ -351,10 +351,7 @@ pub fn generate_industries(builder: &mut IndustryBuildData) {
         let p = if water { &wprob } else { &lprob };
 
         // The total number of industries scaled by the land/water proportion.
-        let mut total_amount: u32 = 0;
-        if lprob.total + wprob.total > 0 {
-            total_amount = (p.total * call!(number_of_industries()) as u64 / (lprob.total + wprob.total)) as u32;
-        }
+        let mut total_amount = (p.total * call!(number_of_industries()) as u64).checked_div(lprob.total + wprob.total).unwrap_or(0) as u32;
         // Land industries scale to the land proportion, unless a custom number is set.
         if !water && density() != ID_CUSTOM {
             total_amount = call!(scale_by_land_proportion(total_amount));
@@ -367,8 +364,8 @@ pub fn generate_industries(builder: &mut IndustryBuildData) {
         call!(set_generating_progress(water, total_amount));
 
         // One industry per forced type, independent of the probabilities.
-        for it in 0..NUM_INDUSTRYTYPES {
-            if p.force_one[it] {
+        for (it, &force) in p.force_one.iter().enumerate() {
+            if force {
                 assert!(total_amount > 0);
                 total_amount -= 1;
                 place_initial_industry(it as u8, water, true);
