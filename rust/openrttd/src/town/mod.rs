@@ -14,3 +14,4 @@
 
 pub mod growth;
 pub mod houses;
+pub mod rates;

@@ -535,4 +535,42 @@ extern "C" {
 	void rttd_industry_change_production(const RttdProductionIndustry *i, bool monthly);
 }
 
+/* rust/openrttd/src/town/rates.rs */
+/** The growth and rating state of a town (town::rates::RateTown). */
+struct RttdRateTown {
+	void *town;
+	uint16_t *growth_rate;
+	uint16_t *grow_counter;
+	uint8_t *flags;
+	int16_t *ratings;
+	uint32_t num_houses;
+	uint8_t fund_buildings_months;
+	bool larger_town;
+};
+/** A station near a town (town::rates::NearStation). */
+struct RttdNearStation {
+	bool active;
+	bool owner_is_company;
+	uint8_t owner;
+};
+/** What the town rates need from C++ (town::rates::RatesHost). */
+struct RttdRatesHost {
+	void (*stations_near)(void *town, void *ctx, void (*f)(void *ctx, RttdNearStation st));
+	bool (*goals_reached)(void *town);
+	uint16_t (*valid_companies)();
+	bool (*grow)(void *town, uint8_t modes);
+	void (*view_dirty)(void *town);
+	void (*authority_dirty)(void *town);
+	const uint8_t *town_growth_rate;
+	const bool *allow_town_roads;
+};
+
+extern "C" {
+	void rttd_town_rates_init(RttdRatesHost h);
+	void rttd_town_update_growth_rate(const RttdRateTown *t);
+	void rttd_town_update_growth(const RttdRateTown *t);
+	void rttd_town_update_rating(const RttdRateTown *t);
+	void rttd_town_tick(const RttdRateTown *t);
+}
+
 #endif /* RTTD_FFI_H */

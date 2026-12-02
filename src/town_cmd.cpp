@@ -882,26 +882,12 @@ static void GetTileDesc_Town(TileIndex tile, TileDesc &td)
 
 static bool GrowTown(Town *t, TownExpandModes modes);
 
-/**
- * Handle the town tick for a single town, by growing the town if desired.
- * @param t The town to try growing.
- */
+static RttdRateTown RateTownView(Town *t);
+
 static void TownTickHandler(Town *t)
 {
-	if (t->flags.Test(TownFlag::IsGrowing)) {
-		TownExpandModes modes{TownExpandMode::Buildings};
-		if (_settings_game.economy.allow_town_roads) modes.Set(TownExpandMode::Roads);
-		int i = (int)t->grow_counter - 1;
-		if (i < 0) {
-			if (GrowTown(t, modes)) {
-				i = t->growth_rate;
-			} else {
-				/* If growth failed wait a bit before retrying */
-				i = std::min<uint16_t>(t->growth_rate, Ticks::TOWN_GROWTH_TICKS - 1);
-			}
-		}
-		t->grow_counter = i;
-	}
+	RttdRateTown view = RateTownView(t);
+	rttd_town_tick(&view);
 }
 
 /** Iterate through all towns and call their tick handler. */
@@ -2725,156 +2711,85 @@ static void ForAllStationsNearTown(Town *t, Func func)
 	});
 }
 
-/**
- * Monthly callback to update town and station ratings.
- * @param t The town to update.
- */
+/* The growth rate, growth state and ratings of towns are in Rust (rust/openrttd/src/town/rates.rs); these are its
+ * callbacks. */
+
+static Town *RT(void *t) { return static_cast<Town *>(t); }
+
+/** The growth and rating state of a town for the Rust code. */
+static RttdRateTown RateTownView(Town *t)
+{
+	static_assert(sizeof(t->ratings) == MAX_COMPANIES * sizeof(int16_t));
+	return {t, &t->growth_rate, &t->grow_counter, reinterpret_cast<uint8_t *>(&t->flags), t->ratings.data(), t->cache.num_houses, t->fund_buildings_months, t->larger_town};
+}
+
+static void RatesStationsNear(void *t, void *ctx, void (*f)(void *ctx, RttdNearStation st))
+{
+	ForAllStationsNearTown(RT(t), [&](const Station *st) {
+		f(ctx, {st->time_since_load <= 20 || st->time_since_unload <= 20, Company::IsValidID(st->owner), st->owner.base()});
+	});
+}
+
+/** Whether all cargo goals for the town to grow are reached. */
+static bool RatesGoalsReached(void *town)
+{
+	const Town *t = RT(town);
+	for (TownAcceptanceEffect i : EnumRange(TownAcceptanceEffect::End)) {
+		switch (t->goal[i]) {
+			case TOWN_GROWTH_WINTER:
+				if (TileHeight(t->xy) >= GetSnowLine() && t->received[i].old_act == 0 && t->cache.population > 90) return false;
+				break;
+			case TOWN_GROWTH_DESERT:
+				if (GetTropicZone(t->xy) == TropicZone::Desert && t->received[i].old_act == 0 && t->cache.population > 60) return false;
+				break;
+			default:
+				if (t->goal[i] > t->received[i].old_act) return false;
+				break;
+		}
+	}
+	return true;
+}
+
+static uint16_t RatesValidCompanies()
+{
+	uint16_t mask = 0;
+	for (const Company *c : Company::Iterate()) mask |= 1U << c->index.base();
+	return mask;
+}
+
+static bool GrowTown(Town *t, TownExpandModes modes);
+static bool RatesGrow(void *t, uint8_t modes) { return GrowTown(RT(t), TownExpandModes{modes}); }
+static void RatesViewDirty(void *t) { SetWindowDirty(WindowClass::TownView, RT(t)->index); }
+static void RatesAuthorityDirty(void *t) { SetWindowDirty(WindowClass::TownAuthority, RT(t)->index); }
+
+/** Give the Rust town rates what they need from C++, before the game runs. */
+static const struct RatesInit {
+	RatesInit()
+	{
+		rttd_town_rates_init({RatesStationsNear, RatesGoalsReached, RatesValidCompanies, RatesGrow, RatesViewDirty, RatesAuthorityDirty,
+				&_settings_game.economy.town_growth_rate, &_settings_game.economy.allow_town_roads});
+	}
+} _rates_init;
+
+/** Monthly callback to update town and station ratings. */
 static void UpdateTownRating(Town *t)
 {
-	/* Increase company ratings if they're low */
-	for (const Company *c : Company::Iterate()) {
-		if (t->ratings[c->index] < RATING_GROWTH_MAXIMUM) {
-			t->ratings[c->index] = std::min((int)RATING_GROWTH_MAXIMUM, t->ratings[c->index] + RATING_GROWTH_UP_STEP);
-		}
-	}
-
-	ForAllStationsNearTown(t, [&](const Station *st) {
-		if (st->time_since_load <= 20 || st->time_since_unload <= 20) {
-			if (Company::IsValidID(st->owner)) {
-				int new_rating = t->ratings[st->owner] + RATING_STATION_UP_STEP;
-				t->ratings[st->owner] = std::min<int>(new_rating, INT16_MAX); // do not let it overflow
-			}
-		} else {
-			if (Company::IsValidID(st->owner)) {
-				int new_rating = t->ratings[st->owner] + RATING_STATION_DOWN_STEP;
-				t->ratings[st->owner] = std::max(new_rating, INT16_MIN);
-			}
-		}
-	});
-
-	/* clamp all ratings to valid values */
-	for (auto it = t->ratings.begin(); it != t->ratings.end(); ++it) {
-		*it = Clamp(*it, RATING_MINIMUM, RATING_MAXIMUM);
-	}
-
-	SetWindowDirty(WindowClass::TownAuthority, t->index);
+	RttdRateTown view = RateTownView(t);
+	rttd_town_update_rating(&view);
 }
 
-
-/**
- * Updates town grow counter after growth rate change.
- * Preserves relative house building progress whenever it can.
- * @param t The town to calculate grow counter for
- * @param prev_growth_rate Town growth rate before it changed (one that was used with grow counter to be updated)
- */
-static void UpdateTownGrowCounter(Town *t, uint16_t prev_growth_rate)
-{
-	if (t->growth_rate == TOWN_GROWTH_RATE_NONE) return;
-	if (prev_growth_rate == TOWN_GROWTH_RATE_NONE) {
-		t->grow_counter = std::min<uint16_t>(t->growth_rate, t->grow_counter);
-		return;
-	}
-	t->grow_counter = RoundDivSU((uint32_t)t->grow_counter * (t->growth_rate + 1), prev_growth_rate + 1);
-}
-
-/**
- * Calculates amount of active stations in the range of town (HZB_TOWN_EDGE).
- * @param t The town to calculate stations for
- * @returns Amount of active stations
- */
-static int CountActiveStations(Town *t)
-{
-	int n = 0;
-	ForAllStationsNearTown(t, [&](const Station * st) {
-		if (st->time_since_load <= 20 || st->time_since_unload <= 20) {
-			n++;
-		}
-	});
-	return n;
-}
-
-/**
- * Calculates town growth rate in normal conditions (custom growth rate not set).
- * If town growth speed is set to None(0) returns the same rate as if it was Normal(2).
- * @param t The town to calculate growth rate for
- * @returns Calculated growth rate
- */
-static uint GetNormalGrowthRate(Town *t)
-{
-	/**
-	 * Note:
-	 * Unserviced+unfunded towns get an additional malus in UpdateTownGrowth(),
-	 * so the "320" is actually not better than the "420".
-	 */
-	static const uint16_t _grow_count_values[2][6] = {
-		{ 120, 120, 120, 100,  80,  60 }, // Fund new buildings has been activated
-		{ 320, 420, 300, 220, 160, 100 }  // Normal values
-	};
-
-	int n = CountActiveStations(t);
-	uint16_t m = _grow_count_values[t->fund_buildings_months != 0 ? 0 : 1][std::min(n, 5)];
-
-	uint growth_multiplier = _settings_game.economy.town_growth_rate != 0 ? _settings_game.economy.town_growth_rate - 1 : 1;
-
-	m >>= growth_multiplier;
-	if (t->larger_town) m /= 2;
-
-	return TownTicksToGameTicks(m / (t->cache.num_houses / 50 + 1));
-}
-
-/**
- * Updates town growth rate.
- * @param t The town to update growth rate for
- */
+/** Updates town growth rate. */
 static void UpdateTownGrowthRate(Town *t)
 {
-	if (t->flags.Test(TownFlag::CustomGrowth)) return;
-	uint old_rate = t->growth_rate;
-	t->growth_rate = GetNormalGrowthRate(t);
-	UpdateTownGrowCounter(t, old_rate);
-	SetWindowDirty(WindowClass::TownView, t->index);
+	RttdRateTown view = RateTownView(t);
+	rttd_town_update_growth_rate(&view);
 }
 
-/**
- * Updates town growth state (whether it is growing or not).
- * @param t The town to update growth for
- */
+/** Updates town growth state (whether it is growing or not). */
 static void UpdateTownGrowth(Town *t)
 {
-	UpdateTownGrowthRate(t);
-
-	t->flags.Reset(TownFlag::IsGrowing);
-	SetWindowDirty(WindowClass::TownView, t->index);
-
-	if (_settings_game.economy.town_growth_rate == 0 && t->fund_buildings_months == 0) return;
-
-	if (t->fund_buildings_months == 0) {
-		/* Check if all goals are reached for this town to grow (given we are not funding it) */
-		for (TownAcceptanceEffect i : EnumRange(TownAcceptanceEffect::End)) {
-			switch (t->goal[i]) {
-				case TOWN_GROWTH_WINTER:
-					if (TileHeight(t->xy) >= GetSnowLine() && t->received[i].old_act == 0 && t->cache.population > 90) return;
-					break;
-				case TOWN_GROWTH_DESERT:
-					if (GetTropicZone(t->xy) == TropicZone::Desert && t->received[i].old_act == 0 && t->cache.population > 60) return;
-					break;
-				default:
-					if (t->goal[i] > t->received[i].old_act) return;
-					break;
-			}
-		}
-	}
-
-	if (t->flags.Test(TownFlag::CustomGrowth)) {
-		if (t->growth_rate != TOWN_GROWTH_RATE_NONE) t->flags.Set(TownFlag::IsGrowing);
-		SetWindowDirty(WindowClass::TownView, t->index);
-		return;
-	}
-
-	if (t->fund_buildings_months == 0 && CountActiveStations(t) == 0 && !Chance16(1, 12)) return;
-
-	t->flags.Set(TownFlag::IsGrowing);
-	SetWindowDirty(WindowClass::TownView, t->index);
+	RttdRateTown view = RateTownView(t);
+	rttd_town_update_growth(&view);
 }
 
 /**
