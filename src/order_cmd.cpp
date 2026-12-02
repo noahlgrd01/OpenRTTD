@@ -27,6 +27,7 @@
 #include "order_cmd.h"
 #include "train_cmd.h"
 #include "train.h"
+#include "rust/rttd_ffi.h"
 
 #include "table/strings.h"
 
@@ -157,19 +158,7 @@ void Order::SetRefit(CargoType cargo)
  */
 bool Order::Equals(const Order &other) const
 {
-	/* In case of go to nearest depot orders we need "only" compare the flags
-	 * with the other and not the nearest depot order bit or the actual
-	 * destination because those get clear/filled in during the order
-	 * evaluation. If we do not do this the order will continuously be seen as
-	 * a different order and it will try to find a "nearest depot" every tick. */
-	if ((this->IsType(OT_GOTO_DEPOT) && this->type == other.type) &&
-			(this->GetDepotActionType().Test(OrderDepotActionFlag::NearestDepot) ||
-			 other.GetDepotActionType().Test(OrderDepotActionFlag::NearestDepot))) {
-		return this->GetDepotOrderType() == other.GetDepotOrderType() &&
-				this->GetDepotActionType().Reset(OrderDepotActionFlag::NearestDepot) == other.GetDepotActionType().Reset(OrderDepotActionFlag::NearestDepot);
-	}
-
-	return this->type == other.type && this->flags == other.flags && this->dest == other.dest;
+	return rttd_order_equals(this, &other);
 }
 
 /**
@@ -1882,47 +1871,114 @@ uint16_t GetServiceIntervalClamped(int interval, bool ispercent)
 	return Clamp(interval, MIN_SERVINT_DAYS, MAX_SERVINT_DAYS);
 }
 
-/**
- *
- * Check if a vehicle has any valid orders.
- * @param v The vehicle to check.
- * @return \c false iff there are no valid orders.
- * @note Conditional orders are not considered valid destination orders
- */
-static bool CheckForValidOrders(const Vehicle *v)
+/* The order processing is in Rust (rust/openrttd/src/order); these are its callbacks. */
+
+static_assert(sizeof(Order) == 12);
+
+static Vehicle *OV(void *v) { return static_cast<Vehicle *>(v); }
+
+static RttdOrderSpan OrderSpanOf(void *v)
 {
-	/* Check if vehicle has any valid orders.
-	 * Function is only called for aircraft, no type check needed. */
-	return std::ranges::any_of(v->Orders(), [](const Order &order) {
-		return order.IsGotoOrder() && (!order.IsType(OT_GOTO_DEPOT) || !order.GetDepotActionType().Test(OrderDepotActionFlag::NearestDepot));
-	});
+	std::span<Order> orders = OV(v)->Orders();
+	return {orders.data(), static_cast<uint8_t>(orders.size()), OV(v)->GetNumManualOrders()};
 }
 
-/**
- * Compare the variable and value based on the given comparator.
- * @param occ The comparator to use.
- * @param variable The first parameter of the comparison.
- * @param value The second parameter.
- * @return The result of the comparator on the variable and value.
- */
-static bool OrderConditionCompare(OrderConditionComparator occ, int variable, int value)
+static void OrderSetDestTile(void *v, uint32_t tile) { OV(v)->SetDestTile(TileIndex{tile}); }
+static uint32_t OrderStationLocation(void *v, uint16_t station) { return OV(v)->GetOrderStationLocation(StationID{station}).base(); }
+static bool OrderNeedsServicing(void *v) { return OV(v)->NeedsServicing(); }
+static void OrderUpdateTimetable(void *v, bool travelling) { UpdateVehicleTimetable(OV(v), travelling); }
+static void OrderInvalidate(void *v, int32_t data) { InvalidateVehicleOrder(OV(v), data); }
+
+static RttdClosestDepot OrderFindClosestDepot(void *v)
 {
-	switch (occ) {
-		case OrderConditionComparator::Equal: return variable == value;
-		case OrderConditionComparator::NotEqual: return variable != value;
-		case OrderConditionComparator::LessThan: return variable < value;
-		case OrderConditionComparator::LessThanOrEqual: return variable <= value;
-		case OrderConditionComparator::MoreThan: return variable > value;
-		case OrderConditionComparator::MoreThanOrEqual: return variable >= value;
-		case OrderConditionComparator::IsTrue: return variable != 0;
-		case OrderConditionComparator::IsFalse: return variable == 0;
+	ClosestDepot closest_depot = OV(v)->FindClosestDepot();
+	return {closest_depot.location.base(), closest_depot.destination.base(), closest_depot.reverse, closest_depot.found};
+}
+
+static void OrderReverseTrain(void *v) { Command<Commands::ReverseTrainDirection>::Do(DoCommandFlag::Execute, OV(v)->index, false); }
+
+static void OrderAircraftNearestDepot(void *v, uint16_t destination)
+{
+	Aircraft *a = Aircraft::From(OV(v));
+	if (a->state == FLYING && a->targetairport != DestinationID{destination}) {
+		/* The aircraft is now heading for a different hangar than the next in the orders */
+		AircraftNextAirportPos_and_Order(a);
+	}
+}
+
+static void OrderAircraftDepotOrder(void *v)
+{
+	Aircraft *a = Aircraft::From(OV(v));
+	DestinationID destination = a->current_order.GetDestination();
+	if (a->targetairport != destination) {
+		/* The aircraft is now heading for a different hangar than the next in the orders */
+		a->SetDestTile(a->GetOrderStationLocation(destination.ToStationID()));
+	}
+}
+
+static uint32_t OrderDepotLocation(uint16_t depot) { return Depot::Get(DepotID{depot})->xy.base(); }
+static uint32_t OrderWaypointLocation(uint16_t waypoint) { return Waypoint::Get(StationID{waypoint})->xy.base(); }
+
+/** The value of a condition variable of a conditional order, as compared by #ProcessConditionalOrder. */
+static int32_t OrderConditionValue(void *v_ptr, uint8_t variable)
+{
+	const Vehicle *v = OV(v_ptr);
+	switch (static_cast<OrderConditionVariable>(variable)) {
+		case OrderConditionVariable::LoadPercentage: return CalcPercentVehicleFilled(v, nullptr);
+		case OrderConditionVariable::Reliability: return ToPercent16(v->reliability);
+		case OrderConditionVariable::MaxReliability: return ToPercent16(v->GetEngine()->reliability);
+		case OrderConditionVariable::MaxSpeed: return v->GetDisplayMaxSpeed() * 10 / 16;
+		case OrderConditionVariable::Age: return TimerGameCalendar::DateToYear(v->age).base();
+		case OrderConditionVariable::RequiresService: return v->NeedsServicing();
+		case OrderConditionVariable::RemainingLifetime: return std::max(TimerGameCalendar::DateToYear(v->max_age - v->age + CalendarTime::DAYS_IN_LEAP_YEAR - 1), TimerGameCalendar::Year(0)).base();
+		case OrderConditionVariable::DrivingBackwards: return v->IsDrivingBackwards() && !Train::From(v)->GetMovingFront()->CanLeadTrain();
 		default: NOT_REACHED();
 	}
 }
 
-static bool OrderConditionCompare(OrderConditionComparator occ, ConvertibleThroughBase auto variable, int value)
+static void OrderSuppressImplicitOrders(void *v) { OV(v)->GetGroundVehicleFlags().Set(GroundVehicleFlag::SuppressImplicitOrders); }
+static void OrderDeleteUnreachedImplicitOrders(void *v) { OV(v)->DeleteUnreachedImplicitOrders(); }
+static void OrderMissingAircraftOrders(void *v) { HandleMissingAircraftOrders(Aircraft::From(OV(v))); }
+static void OrderVehicleListsDirty(uint8_t type) { SetWindowClassesDirty(GetWindowClassForVehicleType(static_cast<VehicleType>(type))); }
+static bool OrderShipStationEmpty(uint16_t station) { return Station::Get(StationID{station})->ship_station.IsEmpty(); }
+static uint32_t OrderMovingFrontTile(void *v) { return OV(v)->GetMovingFront()->tile.base(); }
+
+/** Give the Rust order processing what it needs from C++, before the game runs. */
+static const struct OrderInit {
+	OrderInit()
+	{
+		rttd_order_init({OrderSpanOf, OrderSetDestTile, OrderStationLocation, OrderNeedsServicing, OrderUpdateTimetable, OrderInvalidate,
+				OrderFindClosestDepot, OrderReverseTrain, OrderAircraftNearestDepot, OrderAircraftDepotOrder, OrderDepotLocation,
+				OrderWaypointLocation, OrderConditionValue, OrderSuppressImplicitOrders, OrderDeleteUnreachedImplicitOrders,
+				OrderMissingAircraftOrders, OrderVehicleListsDirty, OrderShipStationEmpty, OrderMovingFrontTile,
+				&TimerGameEconomy::date_fract});
+	}
+} _order_init;
+
+RttdOrderVehicle Vehicle::RttdOrderView()
 {
-	return OrderConditionCompare(occ, variable.base(), value);
+	static_assert(sizeof(TileIndex) == sizeof(uint32_t) && sizeof(StationID) == sizeof(uint16_t) && sizeof(TimerGameTick::Ticks) == sizeof(int32_t));
+	return {this, &this->current_order, reinterpret_cast<const uint32_t *>(&this->dest_tile), &this->current_order_time,
+			reinterpret_cast<uint16_t *>(&this->last_station_visited), &this->cur_real_order_index, &this->cur_implicit_order_index,
+			this->index.base(), to_underlying(this->type)};
+}
+
+void Vehicle::IncrementImplicitOrderIndex()
+{
+	RttdOrderVehicle view = this->RttdOrderView();
+	rttd_order_increment_implicit(&view);
+}
+
+void Vehicle::IncrementRealOrderIndex()
+{
+	RttdOrderVehicle view = this->RttdOrderView();
+	rttd_order_increment_real(&view);
+}
+
+void Vehicle::UpdateRealOrderIndex()
+{
+	RttdOrderVehicle view = this->RttdOrderView();
+	rttd_order_update_real(&view);
 }
 
 /**
@@ -1933,26 +1989,8 @@ static bool OrderConditionCompare(OrderConditionComparator occ, ConvertibleThrou
  */
 VehicleOrderID ProcessConditionalOrder(const Order *order, const Vehicle *v)
 {
-	if (order->GetType() != OT_CONDITIONAL) return INVALID_VEH_ORDER_ID;
-
-	bool skip_order = false;
-	OrderConditionComparator occ = order->GetConditionComparator();
-	uint16_t value = order->GetConditionValue();
-
-	switch (order->GetConditionVariable()) {
-		case OrderConditionVariable::LoadPercentage: skip_order = OrderConditionCompare(occ, CalcPercentVehicleFilled(v, nullptr), value); break;
-		case OrderConditionVariable::Reliability: skip_order = OrderConditionCompare(occ, ToPercent16(v->reliability), value); break;
-		case OrderConditionVariable::MaxReliability: skip_order = OrderConditionCompare(occ, ToPercent16(v->GetEngine()->reliability), value); break;
-		case OrderConditionVariable::MaxSpeed: skip_order = OrderConditionCompare(occ, v->GetDisplayMaxSpeed() * 10 / 16, value); break;
-		case OrderConditionVariable::Age: skip_order = OrderConditionCompare(occ, TimerGameCalendar::DateToYear(v->age), value); break;
-		case OrderConditionVariable::RequiresService: skip_order = OrderConditionCompare(occ, v->NeedsServicing(), value); break;
-		case OrderConditionVariable::Unconditionally: skip_order = true; break;
-		case OrderConditionVariable::RemainingLifetime: skip_order = OrderConditionCompare(occ, std::max(TimerGameCalendar::DateToYear(v->max_age - v->age + CalendarTime::DAYS_IN_LEAP_YEAR - 1), TimerGameCalendar::Year(0)), value); break;
-		case OrderConditionVariable::DrivingBackwards: skip_order = OrderConditionCompare(occ, v->IsDrivingBackwards() && !Train::From(v)->GetMovingFront()->CanLeadTrain(), value); break;
-		default: NOT_REACHED();
-	}
-
-	return skip_order ? order->GetConditionSkipToOrder() : (VehicleOrderID)INVALID_VEH_ORDER_ID;
+	RttdOrderVehicle view = const_cast<Vehicle *>(v)->RttdOrderView();
+	return rttd_order_process_conditional(&view, order);
 }
 
 /**
@@ -1965,123 +2003,8 @@ VehicleOrderID ProcessConditionalOrder(const Order *order, const Vehicle *v)
  */
 bool UpdateOrderDest(Vehicle *v, const Order *order, int conditional_depth, bool pbs_look_ahead)
 {
-	if (conditional_depth > v->GetNumOrders()) {
-		v->current_order.Free();
-		v->SetDestTile(INVALID_TILE);
-		return false;
-	}
-
-	switch (order->GetType()) {
-		case OT_GOTO_STATION:
-			v->SetDestTile(v->GetOrderStationLocation(order->GetDestination().ToStationID()));
-			return true;
-
-		case OT_GOTO_DEPOT:
-			if (order->GetDepotOrderType().Test(OrderDepotTypeFlag::Service) && !v->NeedsServicing()) {
-				assert(!pbs_look_ahead);
-				UpdateVehicleTimetable(v, true);
-				v->IncrementRealOrderIndex();
-				break;
-			}
-
-			if (v->current_order.GetDepotActionType().Test(OrderDepotActionFlag::NearestDepot)) {
-				/* If the vehicle can't find its destination, delay its next search.
-				 * In case many vehicles are in this state, use the vehicle index to spread out pathfinder calls. */
-				if (v->dest_tile == INVALID_TILE && TimerGameEconomy::date_fract != (v->index % Ticks::DAY_TICKS)) break;
-
-				/* We need to search for the nearest depot (hangar). */
-				ClosestDepot closest_depot = v->FindClosestDepot();
-
-				if (closest_depot.found) {
-					/* PBS reservations cannot reverse */
-					if (pbs_look_ahead && closest_depot.reverse) return false;
-
-					v->SetDestTile(closest_depot.location);
-					v->current_order.SetDestination(closest_depot.destination);
-
-					/* If there is no depot in front, reverse automatically (trains only) */
-					if (v->type == VehicleType::Train && closest_depot.reverse) Command<Commands::ReverseTrainDirection>::Do(DoCommandFlag::Execute, v->index, false);
-
-					if (v->type == VehicleType::Aircraft) {
-						Aircraft *a = Aircraft::From(v);
-						if (a->state == FLYING && a->targetairport != closest_depot.destination) {
-							/* The aircraft is now heading for a different hangar than the next in the orders */
-							AircraftNextAirportPos_and_Order(a);
-						}
-					}
-					return true;
-				}
-
-				/* If there is no depot, we cannot help PBS either. */
-				if (pbs_look_ahead) return false;
-
-				UpdateVehicleTimetable(v, true);
-				v->IncrementRealOrderIndex();
-			} else {
-				if (v->type != VehicleType::Aircraft) {
-					v->SetDestTile(Depot::Get(order->GetDestination().ToStationID())->xy);
-				} else {
-					Aircraft *a = Aircraft::From(v);
-					DestinationID destination = a->current_order.GetDestination();
-					if (a->targetairport != destination) {
-						/* The aircraft is now heading for a different hangar than the next in the orders */
-						a->SetDestTile(a->GetOrderStationLocation(destination.ToStationID()));
-					}
-				}
-				return true;
-			}
-			break;
-
-		case OT_GOTO_WAYPOINT:
-			v->SetDestTile(Waypoint::Get(order->GetDestination().ToStationID())->xy);
-			return true;
-
-		case OT_CONDITIONAL: {
-			assert(!pbs_look_ahead);
-			VehicleOrderID next_order = ProcessConditionalOrder(order, v);
-			if (next_order != INVALID_VEH_ORDER_ID) {
-				/* Jump to next_order. cur_implicit_order_index becomes exactly that order,
-				 * cur_real_order_index might come after next_order. */
-				UpdateVehicleTimetable(v, false);
-				v->cur_implicit_order_index = v->cur_real_order_index = next_order;
-				v->UpdateRealOrderIndex();
-				v->current_order_time += v->GetOrder(v->cur_real_order_index)->GetTimetabledTravel();
-
-				/* Disable creation of implicit orders.
-				 * When inserting them we do not know that we would have to make the conditional orders point to them. */
-				if (v->IsGroundVehicle()) {
-					v->GetGroundVehicleFlags().Set(GroundVehicleFlag::SuppressImplicitOrders);
-				}
-			} else {
-				UpdateVehicleTimetable(v, true);
-				v->IncrementRealOrderIndex();
-			}
-			break;
-		}
-
-		default:
-			v->SetDestTile(INVALID_TILE);
-			return false;
-	}
-
-	assert(v->cur_implicit_order_index < v->GetNumOrders());
-	assert(v->cur_real_order_index < v->GetNumOrders());
-
-	/* Get the current order */
-	order = v->GetOrder(v->cur_real_order_index);
-	if (order != nullptr && order->IsType(OT_IMPLICIT)) {
-		assert(v->GetNumManualOrders() == 0);
-		order = nullptr;
-	}
-
-	if (order == nullptr) {
-		v->current_order.Free();
-		v->SetDestTile(INVALID_TILE);
-		return false;
-	}
-
-	v->current_order = *order;
-	return UpdateOrderDest(v, order, conditional_depth + 1, pbs_look_ahead);
+	RttdOrderVehicle view = v->RttdOrderView();
+	return rttd_order_update_dest(&view, order, conditional_depth, pbs_look_ahead);
 }
 
 /**
@@ -2093,94 +2016,8 @@ bool UpdateOrderDest(Vehicle *v, const Order *order, int conditional_depth, bool
  */
 bool ProcessOrders(Vehicle *v)
 {
-	switch (v->current_order.GetType()) {
-		case OT_GOTO_DEPOT:
-			/* Let a depot order in the orderlist interrupt. */
-			if (!v->current_order.GetDepotOrderType().Test(OrderDepotTypeFlag::PartOfOrders)) return false;
-			break;
-
-		case OT_LOADING:
-			return false;
-
-		case OT_LEAVESTATION:
-			if (v->type != VehicleType::Aircraft) return false;
-			break;
-
-		default: break;
-	}
-
-	/**
-	 * Reversing because of order change is allowed only just after leaving a
-	 * station (and the difficulty setting to allowed, of course)
-	 * this can be detected because only after OT_LEAVESTATION, current_order
-	 * will be reset to nothing. (That also happens if no order, but in that case
-	 * it won't hit the point in code where may_reverse is checked)
-	 */
-	bool may_reverse = v->current_order.IsType(OT_NOTHING);
-	Vehicle *moving_front = v->GetMovingFront();
-
-	/* Check if we've reached a 'via' destination. */
-	if (((v->current_order.IsType(OT_GOTO_STATION) && v->current_order.GetNonStopType().Test(OrderNonStopFlag::GoVia)) || v->current_order.IsType(OT_GOTO_WAYPOINT)) &&
-			IsTileType(moving_front->tile, TileType::Station) &&
-			v->current_order.GetDestination() == GetStationIndex(moving_front->tile)) {
-		v->DeleteUnreachedImplicitOrders();
-		/* We set the last visited station here because we do not want
-		 * the train to stop at this 'via' station if the next order
-		 * is a no-non-stop order; in that case not setting the last
-		 * visited station will cause the vehicle to still stop. */
-		v->last_station_visited = v->current_order.GetDestination().ToStationID();
-		UpdateVehicleTimetable(v, true);
-		v->IncrementImplicitOrderIndex();
-	}
-
-	/* Get the current order */
-	assert(v->cur_implicit_order_index == 0 || v->cur_implicit_order_index < v->GetNumOrders());
-	v->UpdateRealOrderIndex();
-
-	const Order *order = v->GetOrder(v->cur_real_order_index);
-	if (order != nullptr && order->IsType(OT_IMPLICIT)) {
-		assert(v->GetNumManualOrders() == 0);
-		order = nullptr;
-	}
-
-	/* If no order, do nothing. */
-	if (order == nullptr || (v->type == VehicleType::Aircraft && !CheckForValidOrders(v))) {
-		if (v->type == VehicleType::Aircraft) {
-			/* Aircraft do something vastly different here, so handle separately */
-			HandleMissingAircraftOrders(Aircraft::From(v));
-			return false;
-		}
-
-		v->current_order.Free();
-		v->SetDestTile(INVALID_TILE);
-		return false;
-	}
-
-	/* If it is unchanged, keep it. */
-	if (order->Equals(v->current_order) && (v->type == VehicleType::Aircraft || v->dest_tile != INVALID_TILE) &&
-			(v->type != VehicleType::Ship || !order->IsType(OT_GOTO_STATION) || !Station::Get(order->GetDestination().ToStationID())->ship_station.IsEmpty())) {
-		return false;
-	}
-
-	/* Otherwise set it, and determine the destination tile. */
-	v->current_order = *order;
-
-	InvalidateVehicleOrder(v, VIWD_MODIFY_ORDERS);
-	switch (v->type) {
-		default:
-			NOT_REACHED();
-
-		case VehicleType::Road:
-		case VehicleType::Train:
-			break;
-
-		case VehicleType::Aircraft:
-		case VehicleType::Ship:
-			SetWindowClassesDirty(GetWindowClassForVehicleType(v->type));
-			break;
-	}
-
-	return UpdateOrderDest(v, order) && may_reverse;
+	RttdOrderVehicle view = v->RttdOrderView();
+	return rttd_order_process(&view);
 }
 
 /**
@@ -2192,20 +2029,12 @@ bool ProcessOrders(Vehicle *v)
  */
 bool Order::ShouldStopAtStation(const Vehicle *v, StationID station) const
 {
-	bool is_dest_station = this->IsType(OT_GOTO_STATION) && this->dest == station;
-
-	return (!this->IsType(OT_GOTO_DEPOT) || this->GetDepotOrderType().Test(OrderDepotTypeFlag::PartOfOrders)) &&
-			v->last_station_visited != station && // Do stop only when we've not just been there
-			/* Finally do stop when there is no non-stop flag set for this type of station. */
-			!this->GetNonStopType().Test(is_dest_station ? OrderNonStopFlag::GoVia : OrderNonStopFlag::NonStop);
+	return rttd_order_should_stop_at_station(this, v->last_station_visited.base(), station.base());
 }
 
 bool Order::CanLoadOrUnload() const
 {
-	return (this->IsType(OT_GOTO_STATION) || this->IsType(OT_IMPLICIT)) &&
-			!this->GetNonStopType().Test(OrderNonStopFlag::GoVia) &&
-			(this->GetLoadType() != OrderLoadType::NoLoad ||
-			this->GetUnloadType() != OrderUnloadType::NoUnload);
+	return rttd_order_can_load_or_unload(this);
 }
 
 /**
@@ -2218,7 +2047,5 @@ bool Order::CanLoadOrUnload() const
  */
 bool Order::CanLeaveWithCargo(bool has_cargo) const
 {
-	return this->GetLoadType() != OrderLoadType::NoLoad || (has_cargo &&
-			this->GetUnloadType() != OrderUnloadType::Unload &&
-			this->GetUnloadType() != OrderUnloadType::Transfer);
+	return rttd_order_can_leave_with_cargo(this, has_cargo);
 }

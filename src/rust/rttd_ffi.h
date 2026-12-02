@@ -138,4 +138,69 @@ extern "C" {
 	void rttd_signal_set_on_both_dir(uint32_t tile, uint8_t track, uint8_t owner);
 }
 
+/* rust/openrttd/src/order */
+struct Order;
+/** The order state of a vehicle, pointing into the Vehicle (order::OrderVehicle). */
+struct RttdOrderVehicle {
+	void *v;
+	Order *current_order;
+	const uint32_t *dest_tile;
+	int32_t *current_order_time;
+	uint16_t *last_station_visited;
+	uint8_t *cur_real_order_index;
+	uint8_t *cur_implicit_order_index;
+	uint32_t index;
+	uint8_t type;
+};
+/** The orders of an order list (order::OrderSpan). */
+struct RttdOrderSpan {
+	Order *orders;
+	uint8_t num_orders;
+	uint8_t num_manual_orders;
+};
+/** ClosestDepot (order::ClosestDepot). */
+struct RttdClosestDepot {
+	uint32_t location;
+	uint16_t destination;
+	bool reverse;
+	bool found;
+};
+/** What the order processing needs from C++ (order::OrderHost). */
+struct RttdOrderHost {
+	RttdOrderSpan (*orders)(void *v);
+	void (*set_dest_tile)(void *v, uint32_t tile);
+	uint32_t (*station_location)(void *v, uint16_t station);
+	bool (*needs_servicing)(void *v);
+	void (*update_timetable)(void *v, bool travelling);
+	void (*invalidate_order)(void *v, int32_t data);
+	RttdClosestDepot (*find_closest_depot)(void *v);
+	void (*reverse_train)(void *v);
+	void (*aircraft_nearest_depot)(void *v, uint16_t destination);
+	void (*aircraft_depot_order)(void *v);
+	uint32_t (*depot_location)(uint16_t depot);
+	uint32_t (*waypoint_location)(uint16_t waypoint);
+	int32_t (*condition_value)(void *v, uint8_t variable);
+	void (*suppress_implicit_orders)(void *v);
+	void (*delete_unreached_implicit_orders)(void *v);
+	void (*missing_aircraft_orders)(void *v);
+	void (*vehicle_lists_dirty)(uint8_t type);
+	bool (*ship_station_empty)(uint16_t station);
+	uint32_t (*moving_front_tile)(void *v);
+	const uint16_t *date_fract;
+};
+
+extern "C" {
+	void rttd_order_init(RttdOrderHost h);
+	bool rttd_order_process(const RttdOrderVehicle *v);
+	bool rttd_order_update_dest(const RttdOrderVehicle *v, const Order *order, int32_t conditional_depth, bool pbs_look_ahead);
+	uint8_t rttd_order_process_conditional(const RttdOrderVehicle *v, const Order *order);
+	void rttd_order_increment_implicit(const RttdOrderVehicle *v);
+	void rttd_order_increment_real(const RttdOrderVehicle *v);
+	void rttd_order_update_real(const RttdOrderVehicle *v);
+	bool rttd_order_equals(const Order *a, const Order *b);
+	bool rttd_order_should_stop_at_station(const Order *o, uint16_t last_station_visited, uint16_t station);
+	bool rttd_order_can_load_or_unload(const Order *o);
+	bool rttd_order_can_leave_with_cargo(const Order *o, bool has_cargo);
+}
+
 #endif /* RTTD_FFI_H */

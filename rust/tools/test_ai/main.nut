@@ -94,7 +94,7 @@ function TestAI::BuildDepot(town)
 /** A line served by vehicles of `engine` between the stations at tiles a and b, with order flags fa and fb. */
 function TestAI::NewLine(kind, depot, a, b, fa, fb, engine)
 {
-	local line = {kind = kind, depot = depot, a = a, b = b, fa = fa, fb = fb, vehicles = [], engine = engine, wagon = null, cargo = Passengers(), max = 6, refit_a = null, refit_b = null};
+	local line = {kind = kind, depot = depot, a = a, b = b, fa = fa, fb = fb, vehicles = [], engine = engine, wagon = null, cargo = Passengers(), max = 6, refit_a = null, refit_b = null, extra = null};
 	lines.append(line);
 	return line;
 }
@@ -124,6 +124,7 @@ function TestAI::AddVehicle(line)
 		if (!AIOrder.AppendOrder(v, line.b, line.fb)) Log("order failed: " + AIError.GetLastErrorString());
 		if (line.refit_a != null && !AIOrder.SetOrderRefit(v, 0, line.refit_a)) Log("refit order failed: " + AIError.GetLastErrorString());
 		if (line.refit_b != null && !AIOrder.SetOrderRefit(v, 1, line.refit_b)) Log("refit order failed: " + AIError.GetLastErrorString());
+		if (line.extra != null) ExtraOrders(v, line);
 	} else {
 		AIOrder.ShareOrders(v, line.vehicles[0]);
 	}
@@ -131,6 +132,45 @@ function TestAI::AddVehicle(line)
 	line.vehicles.append(v);
 	Log("vehicle " + v + " engine " + line.engine + " capacity " + AIVehicle.GetCapacity(v, line.cargo) + " on " + line.kind + " line " + line.a + "-" + line.b);
 	return true;
+}
+
+/** Append an order, logging failures. */
+function TestAI::Order(ok)
+{
+	if (!ok) Log("extra order failed: " + AIError.GetLastErrorString());
+}
+
+/** Conditional, depot and via orders after the two stops of a line, to exercise the order processing. */
+function TestAI::ExtraOrders(v, line)
+{
+	if (line.extra == "service") {
+		/* 2: back to the first stop unless servicing is needed; 3: service at the depot. */
+		Order(AIOrder.AppendConditionalOrder(v, 0));
+		Order(AIOrder.SetOrderCondition(v, 2, AIOrder.OC_REQUIRES_SERVICE));
+		Order(AIOrder.SetOrderCompareFunction(v, 2, AIOrder.CF_IS_FALSE));
+		Order(AIOrder.AppendOrder(v, line.depot, AIOrder.OF_SERVICE_IF_NEEDED));
+	} else if (line.extra == "via") {
+		/* Pass the second stop without stopping first, then a load condition that loops on the second stop. */
+		Order(AIOrder.InsertOrder(v, 1, line.b, AIOrder.OF_NON_STOP_DESTINATION));
+		Order(AIOrder.AppendConditionalOrder(v, 2));
+		Order(AIOrder.SetOrderCondition(v, 3, AIOrder.OC_LOAD_PERCENTAGE));
+		Order(AIOrder.SetOrderCompareFunction(v, 3, AIOrder.CF_LESS_THAN));
+		Order(AIOrder.SetOrderCompareValue(v, 3, 10));
+		Order(AIOrder.AppendConditionalOrder(v, 0));
+		Order(AIOrder.SetOrderCondition(v, 4, AIOrder.OC_RELIABILITY));
+		Order(AIOrder.SetOrderCompareFunction(v, 4, AIOrder.CF_MORE_EQUALS));
+		Order(AIOrder.SetOrderCompareValue(v, 4, 50));
+		Order(AIOrder.AppendOrder(v, line.depot, AIOrder.OF_NONE));
+	} else if (line.extra == "nearest") {
+		/* Service at the nearest depot when needed, and age/lifetime conditions that always jump back. */
+		Order(AIOrder.AppendOrder(v, line.depot, AIOrder.OF_GOTO_NEAREST_DEPOT | AIOrder.OF_SERVICE_IF_NEEDED));
+		Order(AIOrder.AppendConditionalOrder(v, 0));
+		Order(AIOrder.SetOrderCondition(v, 3, AIOrder.OC_AGE));
+		Order(AIOrder.SetOrderCompareFunction(v, 3, AIOrder.CF_MORE_EQUALS));
+		Order(AIOrder.SetOrderCompareValue(v, 3, 0));
+		Order(AIOrder.AppendConditionalOrder(v, 1));
+		Order(AIOrder.SetOrderCondition(v, 4, AIOrder.OC_UNCONDITIONALLY));
+	}
 }
 
 /** Bus line in a town; the n-th line gets different order flags, and the first one a feeder line. */
@@ -150,6 +190,8 @@ function TestAI::BusLine(town, n)
 	if (n == 2) fa = AIOrder.OF_FULL_LOAD_ANY;
 	if (n == 3) fa = AIOrder.OF_NON_STOP_INTERMEDIATE | AIOrder.OF_NO_UNLOAD;
 	local line = NewLine("bus", depot, a, b, fa, fb, engine);
+	if (n == 1) line.extra = "service";
+	if (n == 5) line.extra = "via";
 	Log("bus line in " + AITown.GetName(town) + ": stops " + a + " " + b + " depot " + depot + " flags " + fa + " " + fb);
 	AddVehicle(line); AddVehicle(line);
 
@@ -193,6 +235,7 @@ function TestAI::AirRoute(t1, t2, type)
 	local engine = PickEngine(AIVehicle.VT_AIR, Passengers(), true);
 	if (engine == null) { Log("no plane"); return; }
 	local line = NewLine("air", AIAirport.GetHangarOfAirport(a), a, b, AIOrder.OF_NONE, AIOrder.OF_NONE, engine);
+	if (type == AIAirport.AT_SMALL) line.extra = "nearest";
 	/* A refit order at the second airport (the default planes cannot refit there, but the station refit runs). */
 	foreach (c, _ in AICargoList()) if (AICargo.HasCargoClass(c, AICargo.CC_MAIL)) line.refit_b = c;
 	line.max = type == AIAirport.AT_SMALL ? 6 : 8;
@@ -258,6 +301,7 @@ function TestAI::ShipRoute(towns)
 	if (engine == null) { Log("no ship"); return; }
 	local line = NewLine("ship", depot, d1, d2, AIOrder.OF_NONE, AIOrder.OF_NONE, engine);
 	line.max = 3;
+	line.extra = "nearest";
 	Log("ship route " + AITown.GetName(best[0]) + " - " + AITown.GetName(best[1]) + ": " + d1 + " " + d2 + " depot " + depot);
 	AddVehicle(line); AddVehicle(line);
 }
@@ -412,6 +456,7 @@ function TestAI::BuildRailLine(i, j, cargo)
 
 	local line = NewLine("rail", depot, src, dst, AIOrder.OF_FULL_LOAD_ANY, AIOrder.OF_UNLOAD | AIOrder.OF_NO_LOAD, trains[0]);
 	line.wagon = trains[1];
+	if (AICompany.ResolveCompanyID(AICompany.COMPANY_SELF) % 2 == 1) line.extra = "service";
 	line.cargo = cargo;
 	line.max = 2;
 	line.refit_a = AICargo.CT_AUTO_REFIT;

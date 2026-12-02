@@ -833,47 +833,12 @@ public:
 	void LeaveUnbunchingDepot();
 	bool IsWaitingForUnbunching() const;
 
-private:
-	/**
-	 * Advance cur_real_order_index to the next real order.
-	 * cur_implicit_order_index is not touched.
-	 */
-	void SkipToNextRealOrderIndex()
-	{
-		if (this->GetNumManualOrders() > 0) {
-			/* Advance to next real order */
-			do {
-				this->cur_real_order_index++;
-				if (this->cur_real_order_index >= this->GetNumOrders()) this->cur_real_order_index = 0;
-			} while (this->GetOrder(this->cur_real_order_index)->IsType(OT_IMPLICIT));
-		} else {
-			this->cur_real_order_index = 0;
-		}
-	}
-
-public:
 	/**
 	 * Increments cur_implicit_order_index, keeps care of the wrap-around and invalidates the GUI.
 	 * cur_real_order_index is incremented as well, if needed.
 	 * Note: current_order is not invalidated.
 	 */
-	void IncrementImplicitOrderIndex()
-	{
-		if (this->cur_implicit_order_index == this->cur_real_order_index) {
-			/* Increment real order index as well */
-			this->SkipToNextRealOrderIndex();
-		}
-
-		assert(this->cur_real_order_index == 0 || this->cur_real_order_index < this->GetNumOrders());
-
-		/* Advance to next implicit order */
-		do {
-			this->cur_implicit_order_index++;
-			if (this->cur_implicit_order_index >= this->GetNumOrders()) this->cur_implicit_order_index = 0;
-		} while (this->cur_implicit_order_index != this->cur_real_order_index && !this->GetOrder(this->cur_implicit_order_index)->IsType(OT_IMPLICIT));
-
-		InvalidateVehicleOrder(this, 0);
-	}
+	void IncrementImplicitOrderIndex();
 
 	/**
 	 * Advanced cur_real_order_index to the next real order, keeps care of the wrap-around and invalidates the GUI.
@@ -881,36 +846,15 @@ public:
 	 * but not any implicit orders.
 	 * Note: current_order is not invalidated.
 	 */
-	void IncrementRealOrderIndex()
-	{
-		if (this->cur_implicit_order_index == this->cur_real_order_index) {
-			/* Increment both real and implicit order */
-			this->IncrementImplicitOrderIndex();
-		} else {
-			/* Increment real order only */
-			this->SkipToNextRealOrderIndex();
-			InvalidateVehicleOrder(this, 0);
-		}
-	}
+	void IncrementRealOrderIndex();
 
 	/**
 	 * Skip implicit orders until cur_real_order_index is a non-implicit order.
 	 */
-	void UpdateRealOrderIndex()
-	{
-		/* Make sure the index is valid */
-		if (this->cur_real_order_index >= this->GetNumOrders()) this->cur_real_order_index = 0;
+	void UpdateRealOrderIndex();
 
-		if (this->GetNumManualOrders() > 0) {
-			/* Advance to next real order */
-			while (this->GetOrder(this->cur_real_order_index)->IsType(OT_IMPLICIT)) {
-				this->cur_real_order_index++;
-				if (this->cur_real_order_index >= this->GetNumOrders()) this->cur_real_order_index = 0;
-			}
-		} else {
-			this->cur_real_order_index = 0;
-		}
-	}
+	/** The order state of this vehicle, for the Rust order processing. */
+	struct RttdOrderVehicle RttdOrderView();
 
 	/**
 	 * Returns order 'index' of a vehicle or nullptr when it doesn't exists

@@ -19,6 +19,7 @@ pub mod ini;
 pub mod landscape;
 pub mod map;
 pub mod objects;
+pub mod order;
 pub mod pathfinder;
 pub mod rail;
 pub mod saveload;
