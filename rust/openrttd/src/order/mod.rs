@@ -117,6 +117,12 @@ impl Order {
     pub fn timetabled_travel(&self) -> u16 {
         if self.is_travel_timetabled() { self.travel_time } else { 0 }
     }
+    pub fn is_wait_timetabled(&self) -> bool {
+        if self.is_type(OT_CONDITIONAL) { self.wait_time > 0 } else { self.flags & 0x08 != 0 }
+    }
+    pub fn timetabled_wait(&self) -> u16 {
+        if self.is_wait_timetabled() { self.wait_time } else { 0 }
+    }
 
     /// `Order::Free`: type, flags and destination are cleared, the timetable is kept.
     pub fn free(&mut self) {
@@ -170,6 +176,10 @@ pub struct OrderVehicle {
     pub last_station_visited: *mut u16,
     pub cur_real_order_index: *mut u8,
     pub cur_implicit_order_index: *mut u8,
+    pub lateness_counter: *mut i32,
+    pub timetable_start: *mut u64,
+    /// `VehicleFlags`.
+    pub vehicle_flags: *mut u16,
     pub index: u32,
     pub vtype: u8,
 }
@@ -205,8 +215,14 @@ pub struct OrderHost {
     pub station_location: Option<unsafe extern "C" fn(v: *mut c_void, station: u16) -> u32>,
     /// `Vehicle::NeedsServicing`.
     pub needs_servicing: Option<unsafe extern "C" fn(v: *mut c_void) -> bool>,
-    /// `UpdateVehicleTimetable`.
-    pub update_timetable: Option<unsafe extern "C" fn(v: *mut c_void, travelling: bool)>,
+    /// `ChangeTimetable(v, order, val, mtf, timetabled)` with `MTF_WAIT_TIME` (0) or `MTF_TRAVEL_TIME` (1).
+    pub change_timetable: Option<unsafe extern "C" fn(v: *mut c_void, order: u8, val: u16, mtf: u8, timetabled: bool)>,
+    /// `SetWindowDirty(WindowClass::VehicleTimetable, v->index)`.
+    pub timetable_dirty: Option<unsafe extern "C" fn(v: *mut c_void)>,
+    /// `SetWindowDirty(WindowClass::VehicleTimetable, ...)` for all vehicles sharing the orders of `v`.
+    pub shared_timetable_dirty: Option<unsafe extern "C" fn(v: *mut c_void)>,
+    /// `OrderList::GetTimetableTotalDuration`.
+    pub timetable_total_duration: Option<unsafe extern "C" fn(v: *mut c_void) -> i32>,
     /// `InvalidateVehicleOrder`.
     pub invalidate_order: Option<unsafe extern "C" fn(v: *mut c_void, data: i32)>,
     /// `Vehicle::FindClosestDepot` (virtual).
@@ -237,6 +253,8 @@ pub struct OrderHost {
     pub moving_front_tile: Option<unsafe extern "C" fn(v: *mut c_void) -> u32>,
     /// `TimerGameEconomy::date_fract`.
     pub date_fract: *const u16,
+    /// `TimerGameTick::counter`.
+    pub tick_counter: *const u64,
 }
 
 static mut HOST: Option<OrderHost> = None;
@@ -253,17 +271,17 @@ macro_rules! call {
 }
 
 /// Access to the order state of one vehicle.
-pub struct Veh<'a>(&'a OrderVehicle);
+pub struct Veh<'a>(pub(crate) &'a OrderVehicle);
 
 impl Veh<'_> {
-    fn span(&self) -> OrderSpan {
+    pub(crate) fn span(&self) -> OrderSpan {
         call!(orders(self.0.v))
     }
-    fn num_orders(&self) -> u8 {
+    pub(crate) fn num_orders(&self) -> u8 {
         self.span().num_orders
     }
     /// `Vehicle::GetOrder`.
-    fn order(&self, index: u8) -> Option<Order> {
+    pub(crate) fn order(&self, index: u8) -> Option<Order> {
         let s = self.span();
         if s.orders.is_null() || index >= s.num_orders {
             return None;
@@ -272,7 +290,7 @@ impl Veh<'_> {
         Some(unsafe { *s.orders.add(index as usize) })
     }
     #[allow(clippy::mut_from_ref)] // The state lives in the C++ vehicle, not in self.
-    fn current_order(&self) -> &mut Order {
+    pub(crate) fn current_order(&self) -> &mut Order {
         unsafe { &mut *self.0.current_order }
     }
     fn dest_tile(&self) -> u32 {
@@ -282,7 +300,7 @@ impl Veh<'_> {
         call!(set_dest_tile(self.0.v, tile))
     }
     #[allow(clippy::mut_from_ref)] // The state lives in the C++ vehicle, not in self.
-    fn real(&self) -> &mut u8 {
+    pub(crate) fn real(&self) -> &mut u8 {
         unsafe { &mut *self.0.cur_real_order_index }
     }
     #[allow(clippy::mut_from_ref)] // The state lives in the C++ vehicle, not in self.
@@ -296,7 +314,7 @@ impl Veh<'_> {
         call!(invalidate_order(self.0.v, data))
     }
     fn update_timetable(&self, travelling: bool) {
-        call!(update_timetable(self.0.v, travelling))
+        timetable::update_vehicle_timetable(self, travelling)
     }
 
     /// `Vehicle::SkipToNextRealOrderIndex`: advance the real order index, the implicit one is not touched.
@@ -587,6 +605,9 @@ pub fn process_orders(v: &Veh) -> bool {
     update_order_dest(v, order, 0, false) && may_reverse
 }
 
+// After `call!`, which it uses.
+pub mod timetable;
+
 /// The pointers passed by C++ point to a live vehicle (`RttdOrderVehicle`, built by `Vehicle::RttdOrderView`) and
 /// to valid orders.
 #[allow(clippy::missing_safety_doc)]
@@ -627,6 +648,11 @@ pub mod ffi {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_order_update_real(v: *const OrderVehicle) {
         Veh(unsafe { &*v }).update_real_order_index()
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_order_update_timetable(v: *const OrderVehicle, travelling: bool) {
+        timetable::update_vehicle_timetable(&Veh(unsafe { &*v }), travelling)
     }
 
     #[unsafe(no_mangle)]

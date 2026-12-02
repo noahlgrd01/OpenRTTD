@@ -149,6 +149,9 @@ struct RttdOrderVehicle {
 	uint16_t *last_station_visited;
 	uint8_t *cur_real_order_index;
 	uint8_t *cur_implicit_order_index;
+	int32_t *lateness_counter;
+	uint64_t *timetable_start;
+	uint16_t *vehicle_flags;
 	uint32_t index;
 	uint8_t type;
 };
@@ -171,7 +174,10 @@ struct RttdOrderHost {
 	void (*set_dest_tile)(void *v, uint32_t tile);
 	uint32_t (*station_location)(void *v, uint16_t station);
 	bool (*needs_servicing)(void *v);
-	void (*update_timetable)(void *v, bool travelling);
+	void (*change_timetable)(void *v, uint8_t order, uint16_t val, uint8_t mtf, bool timetabled);
+	void (*timetable_dirty)(void *v);
+	void (*shared_timetable_dirty)(void *v);
+	int32_t (*timetable_total_duration)(void *v);
 	void (*invalidate_order)(void *v, int32_t data);
 	RttdClosestDepot (*find_closest_depot)(void *v);
 	void (*reverse_train)(void *v);
@@ -187,6 +193,7 @@ struct RttdOrderHost {
 	bool (*ship_station_empty)(uint16_t station);
 	uint32_t (*moving_front_tile)(void *v);
 	const uint16_t *date_fract;
+	const uint64_t *tick_counter;
 };
 
 extern "C" {
@@ -197,6 +204,7 @@ extern "C" {
 	void rttd_order_increment_implicit(const RttdOrderVehicle *v);
 	void rttd_order_increment_real(const RttdOrderVehicle *v);
 	void rttd_order_update_real(const RttdOrderVehicle *v);
+	void rttd_order_update_timetable(const RttdOrderVehicle *v, bool travelling);
 	bool rttd_order_equals(const Order *a, const Order *b);
 	bool rttd_order_should_stop_at_station(const Order *o, uint16_t last_station_visited, uint16_t station);
 	bool rttd_order_can_load_or_unload(const Order *o);

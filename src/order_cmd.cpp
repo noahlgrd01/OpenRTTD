@@ -1886,7 +1886,11 @@ static RttdOrderSpan OrderSpanOf(void *v)
 static void OrderSetDestTile(void *v, uint32_t tile) { OV(v)->SetDestTile(TileIndex{tile}); }
 static uint32_t OrderStationLocation(void *v, uint16_t station) { return OV(v)->GetOrderStationLocation(StationID{station}).base(); }
 static bool OrderNeedsServicing(void *v) { return OV(v)->NeedsServicing(); }
-static void OrderUpdateTimetable(void *v, bool travelling) { UpdateVehicleTimetable(OV(v), travelling); }
+/* Timetable callbacks, in timetable_cmd.cpp. */
+void TimetableChange(void *v, uint8_t order, uint16_t val, uint8_t mtf, bool timetabled);
+void TimetableDirty(void *v);
+void TimetableSharedDirty(void *v);
+int32_t TimetableTotalDuration(void *v);
 static void OrderInvalidate(void *v, int32_t data) { InvalidateVehicleOrder(OV(v), data); }
 
 static RttdClosestDepot OrderFindClosestDepot(void *v)
@@ -1947,19 +1951,21 @@ static uint32_t OrderMovingFrontTile(void *v) { return OV(v)->GetMovingFront()->
 static const struct OrderInit {
 	OrderInit()
 	{
-		rttd_order_init({OrderSpanOf, OrderSetDestTile, OrderStationLocation, OrderNeedsServicing, OrderUpdateTimetable, OrderInvalidate,
+		rttd_order_init({OrderSpanOf, OrderSetDestTile, OrderStationLocation, OrderNeedsServicing, TimetableChange, TimetableDirty, TimetableSharedDirty, TimetableTotalDuration, OrderInvalidate,
 				OrderFindClosestDepot, OrderReverseTrain, OrderAircraftNearestDepot, OrderAircraftDepotOrder, OrderDepotLocation,
 				OrderWaypointLocation, OrderConditionValue, OrderSuppressImplicitOrders, OrderDeleteUnreachedImplicitOrders,
 				OrderMissingAircraftOrders, OrderVehicleListsDirty, OrderShipStationEmpty, OrderMovingFrontTile,
-				&TimerGameEconomy::date_fract});
+				&TimerGameEconomy::date_fract, &TimerGameTick::counter});
 	}
 } _order_init;
 
 RttdOrderVehicle Vehicle::RttdOrderView()
 {
 	static_assert(sizeof(TileIndex) == sizeof(uint32_t) && sizeof(StationID) == sizeof(uint16_t) && sizeof(TimerGameTick::Ticks) == sizeof(int32_t));
+	static_assert(sizeof(VehicleFlags) == sizeof(uint16_t) && sizeof(TimerGameTick::TickCounter) == sizeof(uint64_t));
 	return {this, &this->current_order, reinterpret_cast<const uint32_t *>(&this->dest_tile), &this->current_order_time,
 			reinterpret_cast<uint16_t *>(&this->last_station_visited), &this->cur_real_order_index, &this->cur_implicit_order_index,
+			&this->lateness_counter, &this->timetable_start, reinterpret_cast<uint16_t *>(&this->vehicle_flags),
 			this->index.base(), to_underlying(this->type)};
 }
 

@@ -20,6 +20,8 @@
 
 #include "table/strings.h"
 
+#include "rust/rttd_ffi.h"
+
 #include "safeguards.h"
 
 /**
@@ -466,108 +468,30 @@ CommandCost CmdAutofillTimetable(DoCommandFlags flags, VehicleID veh, bool autof
  */
 void UpdateVehicleTimetable(Vehicle *v, bool travelling)
 {
-	TimerGameTick::Ticks time_taken = v->current_order_time;
+	RttdOrderVehicle view = v->RttdOrderView();
+	rttd_order_update_timetable(&view, travelling);
+}
 
-	v->current_order_time = 0;
+/* Callbacks of the Rust timetable update (rust/openrttd/src/order/timetable.rs). */
 
-	if (v->current_order.IsType(OT_IMPLICIT)) return; // no timetabling of auto orders
+void TimetableChange(void *v, uint8_t order, uint16_t val, uint8_t mtf, bool timetabled)
+{
+	ChangeTimetable(static_cast<Vehicle *>(v), order, val, static_cast<ModifyTimetableFlags>(mtf), timetabled);
+}
 
-	if (v->cur_real_order_index >= v->GetNumOrders()) return;
-	Order *real_current_order = v->GetOrder(v->cur_real_order_index);
-	assert(real_current_order != nullptr);
+void TimetableDirty(void *v)
+{
+	SetWindowDirty(WindowClass::VehicleTimetable, static_cast<Vehicle *>(v)->index);
+}
 
-	VehicleOrderID first_manual_order = 0;
-	for (const Order &o : v->Orders()) {
-		if (!o.IsType(OT_IMPLICIT)) break;
-		++first_manual_order;
+void TimetableSharedDirty(void *v)
+{
+	for (Vehicle *u = static_cast<Vehicle *>(v)->FirstShared(); u != nullptr; u = u->NextShared()) {
+		SetWindowDirty(WindowClass::VehicleTimetable, u->index);
 	}
+}
 
-	bool just_started = false;
-
-	/* This vehicle is arriving at the first destination in the timetable. */
-	if (v->cur_real_order_index == first_manual_order && travelling) {
-		/* If the start date hasn't been set, or it was set automatically when
-		 * the vehicle last arrived at the first destination, update it to the
-		 * current time. Otherwise set the late counter appropriately to when
-		 * the vehicle should have arrived. */
-		just_started = !v->vehicle_flags.Test(VehicleFlag::TimetableStarted);
-
-		if (v->timetable_start != 0) {
-			v->lateness_counter = TimerGameTick::counter - v->timetable_start;
-			v->timetable_start = 0;
-		}
-
-		v->vehicle_flags.Set(VehicleFlag::TimetableStarted);
-		SetWindowDirty(WindowClass::VehicleTimetable, v->index);
-	}
-
-	if (!v->vehicle_flags.Test(VehicleFlag::TimetableStarted)) return;
-
-	bool autofilling = v->vehicle_flags.Test(VehicleFlag::AutofillTimetable);
-	bool remeasure_wait_time = !real_current_order->IsWaitTimetabled() ||
-			(autofilling && !v->vehicle_flags.Test(VehicleFlag::AutofillPreserveWaitTime));
-
-	if (travelling && remeasure_wait_time) {
-		/* We just finished travelling and want to remeasure the loading time,
-		 * so do not apply any restrictions for the loading to finish. */
-		v->current_order.SetWaitTime(0);
-	}
-
-	if (just_started) return;
-
-	/* Before modifying waiting times, check whether we want to preserve bigger ones. */
-	if (!real_current_order->IsType(OT_CONDITIONAL) &&
-			(travelling || time_taken > real_current_order->GetWaitTime() || remeasure_wait_time)) {
-		/* Round up to the smallest unit of time commonly shown in the GUI (seconds) to avoid confusion.
-		 * Players timetabling in Ticks can adjust later.
-		 * For trains/aircraft multiple movement cycles are done in one
-		 * tick. This makes it possible to leave the station and process
-		 * e.g. a depot order in the same tick, causing it to not fill
-		 * the timetable entry like is done for road vehicles/ships.
-		 * Thus always make sure at least one tick is used between the
-		 * processing of different orders when filling the timetable. */
-		uint time_to_set = CeilDiv(std::max(time_taken, 1), Ticks::TICKS_PER_SECOND) * Ticks::TICKS_PER_SECOND;
-
-		if (travelling && (autofilling || !real_current_order->IsTravelTimetabled())) {
-			ChangeTimetable(v, v->cur_real_order_index, time_to_set, MTF_TRAVEL_TIME, autofilling);
-		} else if (!travelling && (autofilling || !real_current_order->IsWaitTimetabled())) {
-			ChangeTimetable(v, v->cur_real_order_index, time_to_set, MTF_WAIT_TIME, autofilling);
-		}
-	}
-
-	if (v->cur_real_order_index == first_manual_order && travelling) {
-		/* If we just started we would have returned earlier and have not reached
-		 * this code. So obviously, we have completed our round: So turn autofill
-		 * off again. */
-		v->vehicle_flags.Reset(VehicleFlag::AutofillTimetable);
-		v->vehicle_flags.Reset(VehicleFlag::AutofillPreserveWaitTime);
-	}
-
-	if (autofilling) return;
-
-	TimerGameTick::Ticks timetabled = travelling ? real_current_order->GetTimetabledTravel() :
-			real_current_order->GetTimetabledWait();
-
-	/* Vehicles will wait at stations if they arrive early even if they are not
-	 * timetabled to wait there, so make sure the lateness counter is updated
-	 * when this happens. */
-	if (timetabled == 0 && (travelling || v->lateness_counter >= 0)) return;
-
-	v->lateness_counter -= (timetabled - time_taken);
-
-	/* When we are more late than this timetabled bit takes we (somewhat expensively)
-	 * check how many ticks the (fully filled) timetable has. If a timetable cycle is
-	 * shorter than the amount of ticks we are late we reduce the lateness by the
-	 * length of a full cycle till lateness is less than the length of a timetable
-	 * cycle. When the timetable isn't fully filled the cycle will be Ticks::INVALID_TICKS. */
-	if (v->lateness_counter > timetabled) {
-		TimerGameTick::Ticks cycle = v->orders->GetTimetableTotalDuration();
-		if (cycle != Ticks::INVALID_TICKS && v->lateness_counter > cycle) {
-			v->lateness_counter %= cycle;
-		}
-	}
-
-	for (v = v->FirstShared(); v != nullptr; v = v->NextShared()) {
-		SetWindowDirty(WindowClass::VehicleTimetable, v->index);
-	}
+int32_t TimetableTotalDuration(void *v)
+{
+	return static_cast<Vehicle *>(v)->orders->GetTimetableTotalDuration();
 }
