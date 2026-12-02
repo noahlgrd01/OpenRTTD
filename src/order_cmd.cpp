@@ -314,29 +314,7 @@ void OrderList::FreeChain(bool keep_orderlist)
  */
 VehicleOrderID OrderList::GetNextDecisionNode(VehicleOrderID next, uint hops) const
 {
-	if (hops > this->GetNumOrders() || next >= this->GetNumOrders()) return INVALID_VEH_ORDER_ID;
-
-	const Order &order_next = this->orders[next];
-	if (order_next.IsType(OT_CONDITIONAL)) {
-		if (order_next.GetConditionVariable() != OrderConditionVariable::Unconditionally) return next;
-
-		/* We can evaluate trivial conditions right away. They're conceptually
-		 * the same as regular order progression. */
-		return this->GetNextDecisionNode(
-				order_next.GetConditionSkipToOrder(),
-				hops + 1);
-	}
-
-	if (order_next.IsType(OT_GOTO_DEPOT)) {
-		if (order_next.GetDepotActionType().Test(OrderDepotActionFlag::Halt)) return INVALID_VEH_ORDER_ID;
-		if (order_next.IsRefit()) return next;
-	}
-
-	if (!order_next.CanLoadOrUnload()) {
-		return this->GetNextDecisionNode(this->GetNext(next), hops + 1);
-	}
-
-	return next;
+	return rttd_order_next_decision_node(this->orders.data(), static_cast<uint8_t>(this->orders.size()), next, hops);
 }
 
 /**

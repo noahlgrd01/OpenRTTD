@@ -9,8 +9,10 @@
 
 //! Port of the link graph job calculation (cargodist): the demands (`src/linkgraph/demands.cpp`), the
 //! multi-commodity flow solver (`src/linkgraph/mcf.cpp`, `Path` of `linkgraphjob.cpp`) and the flow mapper
-//! (`src/linkgraph/flowmapper.cpp`). C++ copies the link graph into a job, runs it in a thread and merges the
-//! planned flows into the stations when the job is joined; the calculation in between is done here on a flat copy.
+//! (`src/linkgraph/flowmapper.cpp`), and the link refresher (`src/linkgraph/refresh.cpp`). C++ copies the link graph
+//! into a job, runs it in a thread and merges the planned flows into the stations when the job is joined; the
+//! calculation in between is done here on a flat copy.
 
 pub mod flowstat;
 pub mod job;
+pub mod refresh;

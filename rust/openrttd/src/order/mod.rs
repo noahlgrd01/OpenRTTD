@@ -125,6 +125,11 @@ impl Order {
         if self.is_wait_timetabled() { self.wait_time } else { 0 }
     }
 
+    /// `Order::IsRefit`: a refit to a cargo or an automatic refit.
+    pub fn is_refit(&self) -> bool {
+        self.refit_cargo < 64 || self.refit_cargo == 0xFD
+    }
+
     /// `Order::Free`: type, flags and destination are cleared, the timetable is kept.
     pub fn free(&mut self) {
         self.type_ = OT_NOTHING;
@@ -421,6 +426,37 @@ impl Veh<'_> {
     }
 }
 
+/// `OrderList::GetNextDecisionNode`: the next order, from `next` on, where the vehicle loads or unloads, is refit
+/// or takes a real decision (a conditional order); `INVALID_VEH_ORDER_ID` without one within the hops.
+pub fn next_decision_node(orders: &[Order], next: u8, hops: u32) -> u8 {
+    let num = orders.len() as u32;
+    if hops > num || next as u32 >= num {
+        return INVALID_VEH_ORDER_ID;
+    }
+    let order = &orders[next as usize];
+    if order.is_type(OT_CONDITIONAL) {
+        const UNCONDITIONALLY: u8 = 5;
+        if order.condition_variable() != UNCONDITIONALLY {
+            return next;
+        }
+        // Trivial conditions are evaluated right away, like regular order progression.
+        return next_decision_node(orders, order.condition_skip_to_order(), hops + 1);
+    }
+    if order.is_type(OT_GOTO_DEPOT) {
+        const ODATF_HALT: u8 = 1 << 0;
+        if order.depot_action_type() & ODATF_HALT != 0 {
+            return INVALID_VEH_ORDER_ID;
+        }
+        if order.is_refit() {
+            return next;
+        }
+    }
+    if !order.can_load_or_unload() {
+        return next_decision_node(orders, ((next as u32 + 1) % num) as u8, hops + 1);
+    }
+    next
+}
+
 /// `OrderConditionCompare`.
 fn condition_compare(occ: u8, variable: i32, value: i32) -> bool {
     match occ {
@@ -694,6 +730,12 @@ pub mod ffi {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_order_handle_loading(v: *const OrderVehicle, mode: bool) {
         stop::handle_loading(&Veh(unsafe { &*v }), mode)
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_order_next_decision_node(orders: *const Order, num_orders: u8, next: u8, hops: u32) -> u8 {
+        let orders = if orders.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(orders, num_orders as usize) } };
+        next_decision_node(orders, next, hops)
     }
 
     #[unsafe(no_mangle)]

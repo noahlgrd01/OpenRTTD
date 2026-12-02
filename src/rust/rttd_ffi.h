@@ -219,6 +219,7 @@ extern "C" {
 	void rttd_order_begin_loading(const RttdOrderVehicle *v);
 	void rttd_order_leave_station(const RttdOrderVehicle *v);
 	void rttd_order_handle_loading(const RttdOrderVehicle *v, bool mode);
+	uint8_t rttd_order_next_decision_node(const Order *orders, uint8_t num_orders, uint8_t next, uint32_t hops);
 	bool rttd_order_equals(const Order *a, const Order *b);
 	bool rttd_order_should_stop_at_station(const Order *o, uint16_t last_station_visited, uint16_t station);
 	bool rttd_order_can_load_or_unload(const Order *o);
@@ -262,7 +263,30 @@ struct RttdLgJobOutput {
 	void (*flow_stat)(void *ctx, uint16_t node, uint16_t origin, uint32_t unrestricted, const uint32_t *keys, const uint16_t *vias, uint32_t count);
 };
 
+/** A part of a consist whose links are refreshed (linkgraph::refresh::RefreshPart). */
+struct RttdRefreshPart {
+	void *v;
+	uint8_t cargo_type;
+	uint16_t cargo_cap;
+	uint16_t refit_cap;
+};
+/** A link refresh of a vehicle (linkgraph::refresh::RefreshHost). */
+struct RttdRefreshHost {
+	void *v;
+	const RttdRefreshPart *parts;
+	uint32_t num_parts;
+	const Order *orders;
+	uint8_t num_orders;
+	uint64_t valid_cargoes;
+	bool is_aircraft;
+	bool allow_merge;
+	bool is_full_loading;
+	int64_t (*refit_capacity)(void *part, uint8_t cargo, uint16_t *mail_capacity);
+	void (*refresh_stats)(void *v, uint8_t cur, uint8_t next, const uint32_t *capacities, bool allow_merge, bool is_full_loading);
+};
+
 extern "C" {
+	void rttd_linkgraph_refresh(const RttdRefreshHost *host, uint8_t cur_implicit_order_index, bool has_cargo);
 	bool rttd_linkgraph_run_job(const RttdLgJobInput *input, const RttdLgJobOutput *output);
 }
 

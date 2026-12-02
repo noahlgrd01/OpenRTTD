@@ -162,6 +162,8 @@ function TestAI::ExtraOrders(v, line)
 		Order(AIOrder.SetOrderCompareValue(v, 4, 50));
 		Order(AIOrder.AppendOrder(v, line.depot, AIOrder.OF_NONE));
 	} else if (line.extra == "nearest") {
+		/* Automatic refit at the second stop (ignored by vehicles that cannot refit). */
+		if (!AIOrder.SetOrderRefit(v, 1, AICargo.CT_AUTO_REFIT)) Log("autorefit order failed: " + AIError.GetLastErrorString());
 		/* Service at the nearest depot when needed, and age/lifetime conditions that always jump back. */
 		Order(AIOrder.AppendOrder(v, line.depot, AIOrder.OF_GOTO_NEAREST_DEPOT | AIOrder.OF_SERVICE_IF_NEEDED));
 		Order(AIOrder.AppendConditionalOrder(v, 0));
