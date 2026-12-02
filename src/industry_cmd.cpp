@@ -2686,6 +2686,93 @@ static void ReportNewsProductionChangeIndustry(Industry *ind, CargoType cargo, i
 static const uint PERCENT_TRANSPORTED_60 = 153;
 static const uint PERCENT_TRANSPORTED_80 = 204;
 
+/* Production changes are in Rust (rust/openrttd/src/industry/production.rs); these are its callbacks. */
+
+static Industry *PI(void *i) { return static_cast<Industry *>(i); }
+
+/** The NewGRF production change callback (monthly or random) of an industry. */
+static uint16_t ProductionGrfCallback(void *ind, bool monthly, uint32_t *custom_str, uint8_t *level)
+{
+	Industry *i = PI(ind);
+	const IndustrySpec *indspec = GetIndustrySpec(i->type);
+	std::array<int32_t, 1> regs100;
+	uint16_t res = GetIndustryCallback(monthly ? CBID_INDUSTRY_MONTHLYPROD_CHANGE : CBID_INDUSTRY_PRODUCTION_CHANGE, 0, Random(), i, i->type, i->location.tile, regs100);
+	if (res != CALLBACK_FAILED) {
+		/* Get the custom message if any */
+		if (HasBit(res, 8)) *custom_str = MapGRFStringID(indspec->grf_prop.grfid, GRFStringID(GB(regs100[0], 0, 16))).base();
+		if (GB(res, 0, 4) == 0xF) *level = GB(regs100[0], 16, 8);
+	}
+	return res;
+}
+
+static RttdProducedSlot ProductionProduced(void *ind, uint8_t slot)
+{
+	const Industry::ProducedCargo &p = PI(ind)->GetProduced(slot);
+	bool valid = IsValidCargoType(p.cargo);
+	return {p.cargo, valid, valid && p.cargo == GetCargoTypeByLabel(CT_PASSENGERS), p.rate, p.history[LAST_MONTH].PctTransported()};
+}
+
+static void ProductionSetRate(void *ind, uint8_t slot, uint8_t rate) { PI(ind)->produced[slot].rate = rate; }
+static void ProductionReportChange(void *ind, uint8_t cargo, int32_t percent) { ReportNewsProductionChangeIndustry(PI(ind), static_cast<CargoType>(cargo), percent); }
+static void ProductionRecomputeMultipliers(void *ind) { PI(ind)->RecomputeProductionMultipliers(); }
+static bool ProductionCloseDownProtected(void *ind) { return CheckIndustryCloseDownProtection(PI(ind)->type); }
+static void ProductionClosing(void *ind) { SetWindowDirty(WindowClass::IndustryView, PI(ind)->index); }
+
+/** The news of a production change or of a closure. */
+static void ProductionNews(void *ind, uint32_t str_id, bool closeit)
+{
+	Industry *i = PI(ind);
+	const IndustrySpec *indspec = GetIndustrySpec(i->type);
+	StringID str{str_id};
+	NewsType nt;
+	/* Compute news category */
+	if (closeit) {
+		switch (WhoCanServiceIndustry(i)) {
+			case 0: nt = NewsType::IndustryCloseNobody; break;
+			case 1: nt = NewsType::IndustryCloseOther; break;
+			case 2: nt = NewsType::IndustryCloseCompany; break;
+			default: NOT_REACHED();
+		}
+
+		AI::BroadcastNewEvent(new ScriptEventIndustryClose(i->index));
+		Game::NewEvent(new ScriptEventIndustryClose(i->index));
+	} else {
+		switch (WhoCanServiceIndustry(i)) {
+			case 0: nt = NewsType::IndustryNobody;  break;
+			case 1: nt = NewsType::IndustryOther;   break;
+			case 2: nt = NewsType::IndustryCompany; break;
+			default: NOT_REACHED();
+		}
+	}
+	/* Set parameters of news string */
+	EncodedString headline;
+	if (str > STR_LAST_STRINGID) {
+		headline = GetEncodedString(str, STR_TOWN_NAME, i->town->index, indspec->name);
+	} else if (closeit) {
+		headline = GetEncodedString(str, STR_FORMAT_INDUSTRY_NAME, i->town->index, indspec->name);
+	} else {
+		headline = GetEncodedString(str, i->index);
+	}
+	/* and report the news to the user */
+	if (closeit) {
+		AddTileNewsItem(std::move(headline), nt, i->location.tile + TileDiffXY(1, 1));
+	} else {
+		AddIndustryNewsItem(std::move(headline), nt, i->index);
+	}
+}
+
+/** Give the Rust production changes what they need from C++, before the game runs. */
+static const struct ProductionInit {
+	ProductionInit()
+	{
+		static_assert(sizeof(EconomyType) == 1 && sizeof(TimerGameEconomy::Year) == 4);
+		rttd_industry_production_init({&_random, ProductionGrfCallback, ProductionProduced, ProductionSetRate, ProductionReportChange,
+				ProductionRecomputeMultipliers, ProductionCloseDownProtected, ProductionClosing, ProductionNews,
+				reinterpret_cast<const uint8_t *>(&_settings_game.economy.type), reinterpret_cast<const uint8_t *>(&_settings_game.game_creation.landscape),
+				reinterpret_cast<const int32_t *>(&TimerGameEconomy::year)});
+	}
+} _production_init;
+
 /**
  * Change industry production or do closure
  * @param i Industry for which changes are performed
@@ -2693,211 +2780,13 @@ static const uint PERCENT_TRANSPORTED_80 = 204;
  */
 static void ChangeIndustryProduction(Industry *i, bool monthly)
 {
-	StringID str = STR_NULL;
-	bool closeit = false;
 	const IndustrySpec *indspec = GetIndustrySpec(i->type);
-	bool standard = false;
-	bool suppress_message = false;
-	bool recalculate_multipliers = false; ///< reinitialize production_rate to match prod_level
-	/* use original economy for industries using production related callbacks */
-	bool original_economy = indspec->UsesOriginalEconomy();
-	uint8_t div = 0;
-	uint8_t mul = 0;
-	int8_t increment = 0;
-
-	bool callback_enabled = indspec->callback_mask.Test(monthly ? IndustryCallbackMask::MonthlyProdChange : IndustryCallbackMask::ProductionChange);
-	if (callback_enabled) {
-		std::array<int32_t, 1> regs100;
-		uint16_t res = GetIndustryCallback(monthly ? CBID_INDUSTRY_MONTHLYPROD_CHANGE : CBID_INDUSTRY_PRODUCTION_CHANGE, 0, Random(), i, i->type, i->location.tile, regs100);
-		if (res != CALLBACK_FAILED) { // failed callback means "do nothing"
-			suppress_message = HasBit(res, 7);
-			/* Get the custom message if any */
-			if (HasBit(res, 8)) str = MapGRFStringID(indspec->grf_prop.grfid, GRFStringID(GB(regs100[0], 0, 16)));
-			res = GB(res, 0, 4);
-			switch (res) {
-				default: NOT_REACHED();
-				case 0x0: break;                  // Do nothing, but show the custom message if any
-				case 0x1: div = 1; break;         // Halve industry production. If production reaches the quarter of the default, the industry is closed instead.
-				case 0x2: mul = 1; break;         // Double industry production if it hasn't reached eight times of the original yet.
-				case 0x3: closeit = true; break;  // The industry announces imminent closure, and is physically removed from the map next month.
-				case 0x4: standard = true; break; // Do the standard random production change as if this industry was a primary one.
-				case 0x5: case 0x6: case 0x7:     // Divide production by 4, 8, 16
-				case 0x8: div = res - 0x3; break; // Divide production by 32
-				case 0x9: case 0xA: case 0xB:     // Multiply production by 4, 8, 16
-				case 0xC: mul = res - 0x7; break; // Multiply production by 32
-				case 0xD:                         // decrement production
-				case 0xE:                         // increment production
-					increment = res == 0x0D ? -1 : 1;
-					break;
-				case 0xF:                         // Set production to third byte of register 0x100
-					i->prod_level = Clamp(GB(regs100[0], 16, 8), PRODLEVEL_MINIMUM, PRODLEVEL_MAXIMUM);
-					recalculate_multipliers = true;
-					break;
-			}
-		}
-	} else {
-		if (monthly == original_economy) return;
-		if (!original_economy && _settings_game.economy.type == EconomyType::Frozen) return;
-		if (indspec->life_type == INDUSTRYLIFE_BLACK_HOLE) return;
-	}
-
-	if (standard || (!callback_enabled && indspec->life_type.Any({IndustryLifeType::Organic, IndustryLifeType::Extractive}))) {
-		/* decrease or increase */
-		bool only_decrease = indspec->behaviour.Test(IndustryBehaviour::DontIncrProd) && _settings_game.game_creation.landscape == LandscapeType::Temperate;
-
-		if (original_economy) {
-			if (only_decrease || Chance16(1, 3)) {
-				/* If more than 60% transported, 66% chance of increase, else 33% chance of increase */
-				if (!only_decrease && (i->GetProduced(0).history[LAST_MONTH].PctTransported() > PERCENT_TRANSPORTED_60) != Chance16(1, 3)) {
-					mul = 1; // Increase production
-				} else {
-					div = 1; // Decrease production
-				}
-			}
-		} else if (_settings_game.economy.type == EconomyType::Smooth) {
-			closeit = !i->ctlflags.Any({IndustryControlFlag::NoClosure, IndustryControlFlag::NoProductionDecrease});
-			for (auto &p : i->produced) {
-				if (!IsValidCargoType(p.cargo)) continue;
-				uint32_t r = Random();
-				int old_prod, new_prod, percent;
-				new_prod = old_prod = p.rate;
-
-				/* 1 in 22 chance to change production rate, randomly up/down depending on percent transported last month */
-				if (Chance16I(1, 22, r >> 16)) {
-					int prod_change_direction;
-					if (only_decrease) {
-						prod_change_direction = -1;
-					} else if (p.history[LAST_MONTH].PctTransported() <= PERCENT_TRANSPORTED_60) {
-						prod_change_direction = Chance16I(1, 3, r) ? 1 : -1;
-					} else if (p.history[LAST_MONTH].PctTransported() <= PERCENT_TRANSPORTED_80) {
-						prod_change_direction = Chance16I(2, 3, r) ? 1 : -1;
-					} else {
-						prod_change_direction = Chance16I(5, 6, r) ? 1 : -1;
-					}
-					new_prod += prod_change_direction * (std::max(((RandomRange(50) + 10) * old_prod) >> 8, 1U));
-				}
-
-				/* Prevent production to overflow or Oil Rig passengers to be over-"produced" */
-				new_prod = Clamp(new_prod, 1, 255);
-				if (IsValidCargoType(p.cargo) && p.cargo == GetCargoTypeByLabel(CT_PASSENGERS) && !indspec->behaviour.Test(IndustryBehaviour::NoPaxProdClamp)) {
-					new_prod = Clamp(new_prod, 0, 16);
-				}
-
-				/* If override flags are set, prevent actually changing production if any was decided on */
-				if (i->ctlflags.Test(IndustryControlFlag::NoProductionDecrease) && new_prod < old_prod) continue;
-				if (i->ctlflags.Test(IndustryControlFlag::NoProductionIncrease) && new_prod > old_prod) continue;
-
-				/* Do not stop closing the industry when it has the lowest possible production rate */
-				if (new_prod == old_prod && old_prod > 1) {
-					closeit = false;
-					continue;
-				}
-
-				percent = (old_prod == 0) ? 100 : (new_prod * 100 / old_prod - 100);
-				p.rate = new_prod;
-
-				/* Close the industry when it has the lowest possible production rate */
-				if (new_prod > 1) closeit = false;
-
-				if (abs(percent) >= 10) {
-					ReportNewsProductionChangeIndustry(i, p.cargo, percent);
-				}
-			}
-		}
-	}
-
-	/* If override flags are set, prevent actually changing production if any was decided on */
-	if (i->ctlflags.Test(IndustryControlFlag::NoProductionDecrease) && (div > 0 || increment < 0)) return;
-	if (i->ctlflags.Test(IndustryControlFlag::NoProductionIncrease) && (mul > 0 || increment > 0)) return;
-	if (i->ctlflags.Test(IndustryControlFlag::ExternalProdLevel)) {
-		div = 0;
-		mul = 0;
-		increment = 0;
-	}
-
-	if (!callback_enabled && indspec->life_type.Test(IndustryLifeType::Processing)) {
-		if (TimerGameEconomy::year - i->last_prod_year >= PROCESSING_INDUSTRY_ABANDONMENT_YEARS && Chance16(1, original_economy ? 2 : 180)) {
-			closeit = true;
-		}
-	}
-
-	/* Increase if needed */
-	while (mul-- != 0 && i->prod_level < PRODLEVEL_MAXIMUM) {
-		i->prod_level = std::min<int>(i->prod_level * 2, PRODLEVEL_MAXIMUM);
-		recalculate_multipliers = true;
-		if (str == STR_NULL) str = indspec->production_up_text;
-	}
-
-	/* Decrease if needed */
-	while (div-- != 0 && !closeit) {
-		if (i->prod_level == PRODLEVEL_MINIMUM) {
-			closeit = true;
-			break;
-		} else {
-			i->prod_level = std::max<int>(i->prod_level / 2, PRODLEVEL_MINIMUM);
-			recalculate_multipliers = true;
-			if (str == STR_NULL) str = indspec->production_down_text;
-		}
-	}
-
-	/* Increase or Decreasing the production level if needed */
-	if (increment != 0) {
-		if (increment < 0 && i->prod_level == PRODLEVEL_MINIMUM) {
-			closeit = true;
-		} else {
-			i->prod_level = ClampU(i->prod_level + increment, PRODLEVEL_MINIMUM, PRODLEVEL_MAXIMUM);
-			recalculate_multipliers = true;
-		}
-	}
-
-	/* Recalculate production_rate
-	 * For non-smooth economy these should always be synchronized with prod_level */
-	if (recalculate_multipliers) i->RecomputeProductionMultipliers();
-
-	/* Close if needed and allowed */
-	if (closeit && !CheckIndustryCloseDownProtection(i->type) && !i->ctlflags.Test(IndustryControlFlag::NoClosure)) {
-		i->prod_level = PRODLEVEL_CLOSURE;
-		SetWindowDirty(WindowClass::IndustryView, i->index);
-		str = indspec->closure_text;
-	}
-
-	if (!suppress_message && str != STR_NULL) {
-		NewsType nt;
-		/* Compute news category */
-		if (closeit) {
-			switch (WhoCanServiceIndustry(i)) {
-				case 0: nt = NewsType::IndustryCloseNobody; break;
-				case 1: nt = NewsType::IndustryCloseOther; break;
-				case 2: nt = NewsType::IndustryCloseCompany; break;
-				default: NOT_REACHED();
-			}
-
-			AI::BroadcastNewEvent(new ScriptEventIndustryClose(i->index));
-			Game::NewEvent(new ScriptEventIndustryClose(i->index));
-		} else {
-			switch (WhoCanServiceIndustry(i)) {
-				case 0: nt = NewsType::IndustryNobody;  break;
-				case 1: nt = NewsType::IndustryOther;   break;
-				case 2: nt = NewsType::IndustryCompany; break;
-				default: NOT_REACHED();
-			}
-		}
-		/* Set parameters of news string */
-		EncodedString headline;
-		if (str > STR_LAST_STRINGID) {
-			headline = GetEncodedString(str, STR_TOWN_NAME, i->town->index, indspec->name);
-		} else if (closeit) {
-			headline = GetEncodedString(str, STR_FORMAT_INDUSTRY_NAME, i->town->index, indspec->name);
-		} else {
-			headline = GetEncodedString(str, i->index);
-		}
-		/* and report the news to the user */
-		if (closeit) {
-			AddTileNewsItem(std::move(headline), nt, i->location.tile + TileDiffXY(1, 1));
-		} else {
-			AddIndustryNewsItem(std::move(headline), nt, i->index);
-		}
-	}
+	RttdProductionSpec spec{indspec->production_up_text.base(), indspec->production_down_text.base(), indspec->closure_text.base(),
+			indspec->life_type.base(), indspec->UsesOriginalEconomy(), indspec->callback_mask.Test(IndustryCallbackMask::MonthlyProdChange),
+			indspec->callback_mask.Test(IndustryCallbackMask::ProductionChange), indspec->behaviour.Test(IndustryBehaviour::DontIncrProd),
+			indspec->behaviour.Test(IndustryBehaviour::NoPaxProdClamp)};
+	RttdProductionIndustry ind{i, &i->prod_level, i->last_prod_year.base(), i->ctlflags.base(), static_cast<uint8_t>(i->produced.size()), spec};
+	rttd_industry_change_production(&ind, monthly);
 }
 
 /**

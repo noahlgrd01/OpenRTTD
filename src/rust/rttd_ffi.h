@@ -484,4 +484,55 @@ extern "C" {
 	void rttd_industry_builder_daily(RttdIndustryBuildData *builder, uint16_t change_loop);
 }
 
+/* rust/openrttd/src/industry/production.rs */
+/** The industry spec properties used by the production changes (industry::production::ProductionSpec). */
+struct RttdProductionSpec {
+	uint32_t production_up_text;
+	uint32_t production_down_text;
+	uint32_t closure_text;
+	uint8_t life_type;
+	bool original_economy;
+	bool monthly_callback;
+	bool random_callback;
+	bool dont_increase_production;
+	bool no_pax_production_clamp;
+};
+/** A produced cargo slot (industry::production::ProducedSlot). */
+struct RttdProducedSlot {
+	uint8_t cargo;
+	bool valid;
+	bool passengers;
+	uint8_t rate;
+	uint8_t pct_transported_last_month;
+};
+/** The industry whose production changes (industry::production::ProductionIndustry). */
+struct RttdProductionIndustry {
+	void *industry;
+	uint8_t *prod_level;
+	int32_t last_prod_year;
+	uint8_t ctlflags;
+	uint8_t num_produced;
+	RttdProductionSpec spec;
+};
+/** What the production changes need from C++ (industry::production::ProductionHost). */
+struct RttdProductionHost {
+	Randomizer *random;
+	uint16_t (*grf_callback)(void *industry, bool monthly, uint32_t *custom_str, uint8_t *level);
+	RttdProducedSlot (*produced)(void *industry, uint8_t slot);
+	void (*set_rate)(void *industry, uint8_t slot, uint8_t rate);
+	void (*report_change)(void *industry, uint8_t cargo, int32_t percent);
+	void (*recompute_multipliers)(void *industry);
+	bool (*close_down_protected)(void *industry);
+	void (*closing)(void *industry);
+	void (*news)(void *industry, uint32_t str, bool closeit);
+	const uint8_t *economy_type;
+	const uint8_t *landscape;
+	const int32_t *economy_year;
+};
+
+extern "C" {
+	void rttd_industry_production_init(RttdProductionHost h);
+	void rttd_industry_change_production(const RttdProductionIndustry *i, bool monthly);
+}
+
 #endif /* RTTD_FFI_H */
