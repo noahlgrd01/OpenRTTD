@@ -969,4 +969,23 @@ extern "C" {
 	void rttd_plant_random_farm_field(uint32_t location, uint16_t w, uint16_t h, uint16_t industry, const RttdFieldEnv *env, struct Randomizer *random);
 }
 
+
+/* Road tile loop (rust/openrttd/src/map/road.rs). */
+/** The settings and C++ parts of the road tile loop (map::road::RoadLoopHost). */
+struct RttdRoadLoopHost {
+	uint8_t landscape;
+	uint8_t snow_line;
+	bool mod_road_rebuild;
+	bool (*foundation_flat)(uint32_t tile);
+	bool (*town)(uint32_t tile, uint32_t *xy, uint8_t *road_build_months, uint8_t *zone);
+	bool (*no_vehicle)(uint32_t tile);
+	void (*road_works_started)(uint32_t tile);
+	bool (*clean_up_road)(uint32_t tile);
+	void (*update_road_type)(uint32_t tile);
+	void (*mark_dirty)(uint32_t tile);
+};
+extern "C" {
+	void rttd_tile_loop_road(uint32_t tile, const RttdRoadLoopHost *h, struct Randomizer *random);
+}
+
 #endif /* RTTD_FFI_H */

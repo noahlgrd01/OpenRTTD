@@ -8,6 +8,7 @@
 /** @file road_cmd.cpp Commands related to road tiles. */
 
 #include "stdafx.h"
+#include "rust/rttd_ffi.h"
 #include "bridge.h"
 #include "road.h"
 #include "road_internal.h"
@@ -1985,6 +1986,8 @@ static int GetSlopePixelZ_Road(TileIndex tile, uint x, uint y, [[maybe_unused]] 
 	}
 }
 
+
+
 /** @copydoc GetFoundationProc */
 static Foundation GetFoundation_Road(TileIndex tile, Slope tileh)
 {
@@ -1995,130 +1998,47 @@ static Foundation GetFoundation_Road(TileIndex tile, Slope tileh)
 	}
 }
 
-static const Roadside _town_road_types[][2] = {
-	{ Roadside::Grass,        Roadside::Grass },
-	{ Roadside::Paved,        Roadside::Paved },
-	{ Roadside::Paved,        Roadside::Paved },
-	{ Roadside::Trees,        Roadside::Trees },
-	{ Roadside::StreetLights, Roadside::Paved }
-};
-
-static_assert(lengthof(_town_road_types) == NUM_HOUSE_ZONES);
-
-static const Roadside _town_road_types_2[][2] = {
-	{ Roadside::Grass,        Roadside::Grass },
-	{ Roadside::Paved,        Roadside::Paved },
-	{ Roadside::StreetLights, Roadside::Paved },
-	{ Roadside::StreetLights, Roadside::Paved },
-	{ Roadside::StreetLights, Roadside::Paved }
-};
-
-static_assert(lengthof(_town_road_types_2) == NUM_HOUSE_ZONES);
-
-
 /** @copydoc TileLoopProc */
 static void TileLoop_Road(TileIndex tile)
 {
-	switch (_settings_game.game_creation.landscape) {
-		case LandscapeType::Arctic: {
-			/* Roads use the snow level of their maximum height minus one, unless flat. */
-			int tile_z = (std::get<Slope>(GetFoundationSlope(tile)) == SLOPE_FLAT) ? GetTileMaxZ(tile) : GetTileMaxZ(tile) - 1;
-			if (IsOnSnowOrDesert(tile) != (tile_z > GetSnowLine())) {
-				ToggleSnowOrDesert(tile);
-				MarkTileDirtyByTile(tile);
-			}
-			break;
-		}
-
-		case LandscapeType::Tropic:
-			if (GetTropicZone(tile) == TropicZone::Desert && !IsOnSnowOrDesert(tile)) {
-				ToggleSnowOrDesert(tile);
-				MarkTileDirtyByTile(tile);
-			}
-			break;
-
-		default:
-			break;
-	}
-
-	if (IsRoadDepot(tile)) return;
-
-	const Town *t = ClosestTownFromTile(tile, UINT_MAX);
-	if (!HasRoadWorks(tile)) {
-		HouseZone grp = HouseZone::TownEdge;
-
-		if (t != nullptr) {
-			grp = GetTownRadiusGroup(t, tile);
-
-			/* Show an animation to indicate road work */
-			if (t->road_build_months != 0 &&
-					(DistanceManhattan(t->xy, tile) < 8 || grp != HouseZone::TownEdge) &&
-					IsNormalRoad(tile) && GetAllRoadBits(tile).Count() > 1) {
-				if (std::get<Slope>(GetFoundationSlope(tile)) == SLOPE_FLAT && EnsureNoVehicleOnGround(tile).Succeeded() && Chance16(1, 40)) {
-					StartRoadWorks(tile);
-
-					if (_settings_client.sound.ambient) SndPlayTileFx(SND_21_ROAD_WORKS, tile);
-					CreateEffectVehicleAbove(
-						TileX(tile) * TILE_SIZE + 7,
-						TileY(tile) * TILE_SIZE + 7,
-						0,
-						EV_BULLDOZER);
-					MarkTileDirtyByTile(tile);
-					return;
-				}
-			}
-		}
-
-		{
-			/* Adjust road ground type depending on 'grp' (grp is the distance to the center) */
-			const Roadside *new_rs = (_settings_game.game_creation.landscape == LandscapeType::Toyland) ? _town_road_types_2[to_underlying(grp)] : _town_road_types[to_underlying(grp)];
-			Roadside cur_rs = GetRoadside(tile);
-
-			/* We have our desired type, do nothing */
-			if (cur_rs == new_rs[0]) return;
-
-			/* We have the pre-type of the desired type, switch to the desired type */
-			if (cur_rs == new_rs[1]) {
-				cur_rs = new_rs[0];
-			/* We have barren land, install the pre-type */
-			} else if (cur_rs == Roadside::Barren) {
-				cur_rs = new_rs[1];
-			/* We're totally off limits, remove any installation and make barren land */
-			} else {
-				cur_rs = Roadside::Barren;
-			}
-			SetRoadside(tile, cur_rs);
-			MarkTileDirtyByTile(tile);
-		}
-	} else if (IncreaseRoadWorksCounter(tile)) {
-		TerminateRoadWorks(tile);
-
-		if (_settings_game.economy.mod_road_rebuild) {
-			/* Generate a nicer town surface */
+	/* The tile loop is in Rust: rust/openrttd/src/map/road.rs. */
+	static_assert(to_underlying(Roadside::PavedRoadWorks) == 7 && to_underlying(HouseZone::TownCentre) == 4);
+	RttdRoadLoopHost host{
+		to_underlying(_settings_game.game_creation.landscape), GetSnowLine(), _settings_game.economy.mod_road_rebuild,
+		[](uint32_t t) { return std::get<Slope>(GetFoundationSlope(TileIndex{t})) == SLOPE_FLAT; },
+		[](uint32_t t, uint32_t *xy, uint8_t *months, uint8_t *zone) {
+			const Town *town = ClosestTownFromTile(TileIndex{t}, UINT_MAX);
+			if (town == nullptr) return false;
+			*xy = town->xy.base();
+			*months = town->road_build_months;
+			*zone = to_underlying(GetTownRadiusGroup(town, TileIndex{t}));
+			return true;
+		},
+		[](uint32_t t) { return EnsureNoVehicleOnGround(TileIndex{t}).Succeeded(); },
+		[](uint32_t t) {
+			TileIndex tile{t};
+			if (_settings_client.sound.ambient) SndPlayTileFx(SND_21_ROAD_WORKS, tile);
+			CreateEffectVehicleAbove(TileX(tile) * TILE_SIZE + 7, TileY(tile) * TILE_SIZE + 7, 0, EV_BULLDOZER);
+		},
+		[](uint32_t t) {
+			TileIndex tile{t};
 			RoadBits old_rb = GetAnyRoadBits(tile, RoadTramType::Road);
 			RoadBits new_rb = CleanUpRoadBits(tile, old_rb);
-
-			if (old_rb != new_rb) {
-				RemoveRoad(tile, {DoCommandFlag::Execute, DoCommandFlag::Auto, DoCommandFlag::NoWater}, old_rb.Flip(new_rb), RoadTramType::Road, true);
-
-				/* If new_rb is 0, there are now no road pieces left and the tile is no longer a road tile */
-				if (new_rb.None()) {
-					MarkTileDirtyByTile(tile);
-					return;
-				}
+			if (old_rb == new_rb) return false;
+			RemoveRoad(tile, {DoCommandFlag::Execute, DoCommandFlag::Auto, DoCommandFlag::NoWater}, old_rb.Flip(new_rb), RoadTramType::Road, true);
+			/* If new_rb is 0, there are now no road pieces left and the tile is no longer a road tile */
+			return new_rb.None();
+		},
+		[](uint32_t t) {
+			TileIndex tile{t};
+			if (GetRoadOwner(tile, RoadTramType::Road) == OWNER_TOWN) {
+				RoadType rt = GetTownRoadType();
+				if (rt != GetRoadTypeRoad(tile)) SetRoadType(tile, RoadTramType::Road, rt);
 			}
-		}
-
-		/* Possibly change road type */
-		if (GetRoadOwner(tile, RoadTramType::Road) == OWNER_TOWN) {
-			RoadType rt = GetTownRoadType();
-			if (rt != GetRoadTypeRoad(tile)) {
-				SetRoadType(tile, RoadTramType::Road, rt);
-			}
-		}
-
-		MarkTileDirtyByTile(tile);
-	}
+		},
+		[](uint32_t t) { MarkTileDirtyByTile(TileIndex{t}); },
+	};
+	rttd_tile_loop_road(tile.base(), &host, &_random);
 }
 
 /** @copydoc ClickTileProc */
