@@ -8,6 +8,7 @@
 /** @file terraform_cmd.cpp Commands related to terraforming. */
 
 #include "stdafx.h"
+#include "rust/rttd_ffi.h"
 #include "command_func.h"
 #include "tilearea_type.h"
 #include "tunnel_map.h"
@@ -28,137 +29,34 @@
 #include "safeguards.h"
 
 /** Set of tiles. */
-typedef std::set<TileIndex> TileIndexSet;
-/** Mapping of tiles to their height. */
-typedef std::map<TileIndex, int> TileIndexToHeightMap;
+/* The landscape model of the terraforming is in Rust: rust/openrttd/src/landscape/terraform.rs. */
 
-/** State of the terraforming. */
+/** The model of a terraforming, owned by Rust. */
 struct TerraformerState {
-	TileIndexSet dirty_tiles;                ///< The tiles that need to be redrawn.
-	TileIndexToHeightMap tile_to_new_height; ///< The tiles for which the height has changed.
+	RttdTerraformer *model; ///< The Rust model.
+
+	~TerraformerState() { rttd_terraform_free(this->model); }
+
+	/** The tiles to check and redraw. */
+	std::span<const TileIndex> DirtyTiles() const
+	{
+		size_t len;
+		const uint32_t *tiles = rttd_terraform_dirty(this->model, &len);
+		return {reinterpret_cast<const TileIndex *>(tiles), len};
+	}
+
+	/** The new heights, as (tile, height) pairs. */
+	std::span<const RttdTerraformHeight> NewHeights() const
+	{
+		size_t len;
+		const RttdTerraformHeight *heights = rttd_terraform_heights(this->model, &len);
+		return {heights, len};
+	}
 };
 
-/**
- * Gets the TileHeight (height of north corner) of a tile as of current terraforming progress.
- *
- * @param ts TerraformerState.
- * @param tile Tile.
- * @return TileHeight.
- */
 static int TerraformGetHeightOfTile(const TerraformerState *ts, TileIndex tile)
 {
-	TileIndexToHeightMap::const_iterator it = ts->tile_to_new_height.find(tile);
-	return it != ts->tile_to_new_height.end() ? it->second : TileHeight(tile);
-}
-
-/**
- * Stores the TileHeight (height of north corner) of a tile in a TerraformerState.
- *
- * @param ts TerraformerState.
- * @param tile Tile.
- * @param height New TileHeight.
- */
-static void TerraformSetHeightOfTile(TerraformerState *ts, TileIndex tile, int height)
-{
-	ts->tile_to_new_height[tile] = height;
-}
-
-/**
- * Adds a tile to the "tile_table" in a TerraformerState.
- *
- * @param ts TerraformerState.
- * @param tile Tile.
- * @ingroup dirty
- */
-static void TerraformAddDirtyTile(TerraformerState *ts, TileIndex tile)
-{
-	ts->dirty_tiles.insert(tile);
-}
-
-/**
- * Adds all tiles that incident with the north corner of a specific tile to the "tile_table" in a TerraformerState.
- *
- * @param ts TerraformerState.
- * @param tile Tile.
- * @ingroup dirty
- */
-static void TerraformAddDirtyTileAround(TerraformerState *ts, TileIndex tile)
-{
-	/* Make sure all tiles passed to TerraformAddDirtyTile are within [0, Map::Size()] */
-	if (TileY(tile) >= 1) TerraformAddDirtyTile(ts, tile + TileDiffXY( 0, -1));
-	if (TileY(tile) >= 1 && TileX(tile) >= 1) TerraformAddDirtyTile(ts, tile + TileDiffXY(-1, -1));
-	if (TileX(tile) >= 1) TerraformAddDirtyTile(ts, tile + TileDiffXY(-1,  0));
-	TerraformAddDirtyTile(ts, tile);
-}
-
-/**
- * Terraform the north corner of a tile to a specific height.
- *
- * @param ts TerraformerState.
- * @param tile Tile.
- * @param height Aimed height.
- * @return Error code or cost.
- */
-static std::tuple<CommandCost, TileIndex> TerraformTileHeight(TerraformerState *ts, TileIndex tile, int height)
-{
-	assert(tile < Map::Size());
-
-	/* Check range of destination height */
-	if (height < 0) return { CommandCost(STR_ERROR_ALREADY_AT_SEA_LEVEL), INVALID_TILE };
-	if (height > _settings_game.construction.map_height_limit) return { CommandCost(STR_ERROR_TOO_HIGH), INVALID_TILE };
-
-	/*
-	 * Check if the terraforming has any effect.
-	 * This can only be true, if multiple corners of the start-tile are terraformed (i.e. the terraforming is done by towns/industries etc.).
-	 * In this case the terraforming should fail. (Don't know why.)
-	 */
-	if (height == TerraformGetHeightOfTile(ts, tile)) return { CMD_ERROR, INVALID_TILE };
-
-	/* Check "too close to edge of map". Only possible when freeform-edges is off. */
-	uint x = TileX(tile);
-	uint y = TileY(tile);
-	if (!_settings_game.construction.freeform_edges && ((x <= 1) || (y <= 1) || (x >= Map::MaxX() - 1) || (y >= Map::MaxY() - 1))) {
-		/*
-		 * Determine a sensible error tile
-		 */
-		if (x == 1) x = 0;
-		if (y == 1) y = 0;
-		return { CommandCost(STR_ERROR_TOO_CLOSE_TO_EDGE_OF_MAP), TileXY(x, y) };
-	}
-
-	/* Mark incident tiles that are involved in the terraforming. */
-	TerraformAddDirtyTileAround(ts, tile);
-
-	/* Store the height modification */
-	TerraformSetHeightOfTile(ts, tile, height);
-
-	CommandCost total_cost(ExpensesType::Construction);
-
-	/* Increment cost */
-	total_cost.AddCost(_price[Price::Terraform]);
-
-	/* Recurse to neighboured corners if height difference is larger than 1 */
-	for (DiagDirection dir : EnumRange(DiagDirection::End)) {
-		TileIndex neighbour_tile = AddTileIndexDiffCWrap(tile, TileIndexDiffCByDiagDir(dir));
-
-		/* Not using IsValidTile as we want to also change TileType::Void tiles, which IsValidTile excludes. */
-		if (neighbour_tile == INVALID_TILE) continue;
-
-		/* Get TileHeight of neighboured tile as of current terraform progress */
-		int r = TerraformGetHeightOfTile(ts, neighbour_tile);
-		int height_diff = height - r;
-
-		/* Is the height difference to the neighboured corner greater than 1? */
-		if (abs(height_diff) > 1) {
-			/* Terraform the neighboured corner. The resulting height difference should be 1. */
-			height_diff += (height_diff < 0 ? 1 : -1);
-			auto [cost, err_tile] = TerraformTileHeight(ts, neighbour_tile, r + height_diff);
-			if (cost.Failed()) return { cost, err_tile };
-			total_cost.AddCost(cost.GetCost());
-		}
-	}
-
-	return { total_cost, INVALID_TILE };
+	return rttd_terraform_height(ts->model, tile.base());
 }
 
 /**
@@ -173,42 +71,25 @@ std::tuple<CommandCost, Money, TileIndex> CmdTerraformLand(DoCommandFlags flags,
 {
 	CommandCost total_cost(ExpensesType::Construction);
 	int direction = (dir_up ? 1 : -1);
-	TerraformerState ts;
 
 	/* Compute the costs and the terraforming result in a model of the landscape */
-	if ((slope & SLOPE_W) != 0 && tile + TileDiffXY(1, 0) < Map::Size()) {
-		TileIndex t = tile + TileDiffXY(1, 0);
-		auto [cost, err_tile] = TerraformTileHeight(&ts, t, TileHeight(t) + direction);
-		if (cost.Failed()) return { cost, 0, err_tile };
-		total_cost.AddCost(cost.GetCost());
+	RttdTerraformResult res;
+	TerraformerState ts{rttd_terraform_model(tile.base(), to_underlying(slope), dir_up, _settings_game.construction.map_height_limit,
+			_settings_game.construction.freeform_edges, _price[Price::Terraform].base(), &res)};
+	switch (res.error) {
+		case 0: break;
+		case 1: return { CommandCost(STR_ERROR_ALREADY_AT_SEA_LEVEL), 0, TileIndex{res.error_tile} };
+		case 2: return { CommandCost(STR_ERROR_TOO_HIGH), 0, TileIndex{res.error_tile} };
+		case 3: return { CMD_ERROR, 0, TileIndex{res.error_tile} };
+		default: return { CommandCost(STR_ERROR_TOO_CLOSE_TO_EDGE_OF_MAP), 0, TileIndex{res.error_tile} };
 	}
-
-	if ((slope & SLOPE_S) != 0 && tile + TileDiffXY(1, 1) < Map::Size()) {
-		TileIndex t = tile + TileDiffXY(1, 1);
-		auto [cost, err_tile] = TerraformTileHeight(&ts, t, TileHeight(t) + direction);
-		if (cost.Failed()) return { cost, 0, err_tile };
-		total_cost.AddCost(cost.GetCost());
-	}
-
-	if ((slope & SLOPE_E) != 0 && tile + TileDiffXY(0, 1) < Map::Size()) {
-		TileIndex t = tile + TileDiffXY(0, 1);
-		auto [cost, err_tile] = TerraformTileHeight(&ts, t, TileHeight(t) + direction);
-		if (cost.Failed()) return { cost, 0, err_tile };
-		total_cost.AddCost(cost.GetCost());
-	}
-
-	if ((slope & SLOPE_N) != 0) {
-		TileIndex t = tile + TileDiffXY(0, 0);
-		auto [cost, err_tile] = TerraformTileHeight(&ts, t, TileHeight(t) + direction);
-		if (cost.Failed()) return { cost, 0, err_tile };
-		total_cost.AddCost(cost.GetCost());
-	}
+	total_cost.AddCost(res.cost);
 
 	/* Check if the terraforming is valid wrt. tunnels, bridges and objects on the surface
 	 * Pass == 0: Collect tileareas which are caused to be auto-cleared.
 	 * Pass == 1: Collect the actual cost. */
 	for (int pass = 0; pass < 2; pass++) {
-		for (const auto &t : ts.dirty_tiles) {
+		for (const TileIndex &t : ts.DirtyTiles()) {
 			assert(t < Map::Size());
 			/* TileType::Void tiles can be terraformed but as tunnels and bridges
 			 * cannot go under / over these tiles they don't need checking. */
@@ -287,28 +168,29 @@ std::tuple<CommandCost, Money, TileIndex> CmdTerraformLand(DoCommandFlags flags,
 	}
 
 	Company *c = Company::GetIfValid(_current_company);
-	if (c != nullptr && GB(c->terraform_limit, 16, 16) < ts.tile_to_new_height.size()) {
+	if (c != nullptr && GB(c->terraform_limit, 16, 16) < ts.NewHeights().size()) {
 		return { CommandCost(STR_ERROR_TERRAFORM_LIMIT_REACHED), 0, INVALID_TILE };
 	}
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		/* Mark affected areas dirty. */
-		for (const auto &t : ts.dirty_tiles) {
+		for (const TileIndex &t : ts.DirtyTiles()) {
 			MarkTileDirtyByTile(t);
-			TileIndexToHeightMap::const_iterator new_height = ts.tile_to_new_height.find(t);
-			if (new_height == ts.tile_to_new_height.end()) continue;
-			MarkTileDirtyByTile(t, 0, new_height->second);
+			auto heights = ts.NewHeights();
+			auto new_height = std::ranges::lower_bound(heights, t.base(), {}, &RttdTerraformHeight::tile);
+			if (new_height == heights.end() || new_height->tile != t.base()) continue;
+			MarkTileDirtyByTile(t, 0, new_height->height);
 		}
 
 		/* change the height */
-		for (const auto &it : ts.tile_to_new_height) {
-			TileIndex t = it.first;
-			int height = it.second;
+		for (const auto &it : ts.NewHeights()) {
+			TileIndex t{it.tile};
+			int height = it.height;
 
 			SetTileHeight(t, (uint)height);
 		}
 
-		if (c != nullptr) c->terraform_limit -= (uint32_t)ts.tile_to_new_height.size() << 16;
+		if (c != nullptr) c->terraform_limit -= (uint32_t)ts.NewHeights().size() << 16;
 	}
 	return { total_cost, 0, total_cost.Succeeded() ? tile : INVALID_TILE };
 }

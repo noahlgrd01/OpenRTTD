@@ -879,4 +879,26 @@ extern "C" {
 	int32_t rttd_train_stop_location(int32_t station_length, int32_t total_length, uint8_t order_location, uint8_t front_length, bool driving_backwards);
 }
 
+
+/* Terraforming model (rust/openrttd/src/landscape/terraform.rs). */
+struct RttdTerraformer; ///< The state of a terraforming in Rust.
+/** The outcome of the terraforming model (landscape::terraform::TerraformResult). */
+struct RttdTerraformResult {
+	uint8_t error; ///< 0: none, 1: sea level, 2: too high, 3: same height, 4: edge of the map.
+	uint32_t error_tile;
+	int64_t cost;
+};
+/** A new height (tile, height). */
+struct RttdTerraformHeight {
+	uint32_t tile;
+	int32_t height;
+};
+extern "C" {
+	RttdTerraformer *rttd_terraform_model(uint32_t tile, uint8_t slope, bool dir_up, int32_t height_limit, bool freeform_edges, int64_t price, RttdTerraformResult *result);
+	void rttd_terraform_free(RttdTerraformer *ts);
+	int32_t rttd_terraform_height(const RttdTerraformer *ts, uint32_t tile);
+	const uint32_t *rttd_terraform_dirty(const RttdTerraformer *ts, size_t *len);
+	const RttdTerraformHeight *rttd_terraform_heights(const RttdTerraformer *ts, size_t *len);
+}
+
 #endif /* RTTD_FFI_H */
