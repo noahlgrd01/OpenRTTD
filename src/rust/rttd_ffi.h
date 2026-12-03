@@ -641,6 +641,9 @@ struct RttdLinksHost {
 	bool (*can_allocate_packet)();
 	CargoPacket *(*create_packet)(uint16_t station, uint16_t amount, uint16_t source_id, uint8_t source_type);
 	void (*new_cargo)(void *st, uint8_t cargo, bool first_rating);
+	RttdGoods *(*station_goods_if_valid)(uint16_t station, uint8_t cargo);
+	void (*clear_data)(RttdGoods *ge);
+	void (*invalidate_view)(uint16_t station, uint8_t cargo);
 	const int32_t *date;
 	const bool *selectgoods;
 };
@@ -654,8 +657,22 @@ struct RttdMoveStation {
 	bool exclusive_other;
 };
 
+/** A node of a finished link graph job (station::links::JobNode). */
+struct RttdJobNode {
+	uint16_t station;
+	RttdFlowStatMap *flows;
+	uint32_t edge_start;
+	uint32_t edge_count;
+};
+/** The planned flow over an edge of a finished link graph job (station::links::JobEdge). */
+struct RttdJobEdge {
+	uint16_t dest_node;
+	uint32_t flow;
+};
+
 extern "C" {
 	void rttd_station_links_init(RttdLinksHost h);
+	void rttd_linkgraph_finalise_job(uint16_t lg, uint8_t cargo, bool manual, const RttdJobNode *nodes, size_t n_nodes, const RttdJobEdge *edges, size_t n_edges);
 	void rttd_station_reroute_cargo(uint16_t station, uint8_t cargo, uint16_t avoid, uint16_t avoid2);
 	void rttd_station_delete_stale_links(uint16_t station);
 	void rttd_station_increase_stats(uint16_t station, uint8_t cargo, uint16_t next, uint32_t capacity, uint32_t usage, uint32_t time, uint8_t modes);

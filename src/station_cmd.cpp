@@ -4021,6 +4021,12 @@ static const struct StationLinksInit {
 				SetWindowDirty(WindowClass::StationView, st->index);
 				st->MarkTilesDirty(true);
 			},
+			[](uint16_t station, uint8_t cargo) -> RttdGoods * {
+				Station *st = Station::GetIfValid(station);
+				return st == nullptr ? nullptr : RG(st->goods[cargo]);
+			},
+			[](RttdGoods *ge) { GG(ge).ClearData(); },
+			[](uint16_t station, uint8_t cargo) { InvalidateWindowData(WindowClass::StationView, station, cargo); },
 			reinterpret_cast<const int32_t *>(&TimerGameEconomy::date),
 			&_settings_game.order.selectgoods,
 		});

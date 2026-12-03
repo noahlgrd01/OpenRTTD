@@ -8,7 +8,8 @@
  */
 
 //! Port of the cargo and link handling of stations in `src/station_cmd.cpp`: `MoveGoodsToStation`,
-//! `CanMoveGoodsToStation`, `UpdateStationWaiting`, `IncreaseStats`, `DeleteStaleLinks` and `RerouteCargo`.
+//! `CanMoveGoodsToStation`, `UpdateStationWaiting`, `IncreaseStats`, `DeleteStaleLinks` and `RerouteCargo`, and the
+//! merge of the results of a link graph job into the stations (`LinkGraphJob::~LinkGraphJob`).
 //! The link graph pool (creating, scheduling, merging, compressing), the order lists and the link refresher of
 //! the vehicles, cargo packet creation, the cargo of loading vehicles, NewGRF triggers and redraws are C++
 //! callbacks.
@@ -79,6 +80,12 @@ pub struct LinksHost {
     pub create_packet: unsafe extern "C" fn(station: u16, amount: u16, source_id: u16, source_type: u8) -> *mut CargoPacket,
     /// What follows new cargo at a station: the station list, the NewGRF triggers and redraws.
     pub new_cargo: unsafe extern "C" fn(st: *mut c_void, cargo: u8, first_rating: bool),
+    /// The goods entry of a cargo of a station (`Station::GetIfValid`), or null.
+    pub station_goods_if_valid: unsafe extern "C" fn(station: u16, cargo: u8) -> *mut Goods,
+    /// `GoodsEntry::ClearData`.
+    pub clear_data: unsafe extern "C" fn(ge: *mut Goods),
+    /// `InvalidateWindowData` of the station view for a cargo.
+    pub invalidate_view: unsafe extern "C" fn(station: u16, cargo: u8),
     /// `TimerGameEconomy::date`.
     pub date: *const i32,
     /// `_settings_game.order.selectgoods`.
@@ -444,6 +451,119 @@ pub fn move_goods_to_station(cargo: u8, amount: u32, source_id: u16, source_type
     moved
 }
 
+/// A node of a finished link graph job: its station, planned flows and edge annotations.
+#[repr(C)]
+pub struct JobNode {
+    pub station: u16,
+    pub flows: *mut FlowStatMap,
+    pub edge_start: u32,
+    pub edge_count: u32,
+}
+
+/// The planned flow over an edge of a finished link graph job.
+#[repr(C)]
+pub struct JobEdge {
+    pub dest_node: u16,
+    pub flow: u32,
+}
+
+/// The end of `LinkGraphJob::~LinkGraphJob`: merge the planned flows of a finished job into the flows of the
+/// stations, dropping flows over links and stations that disappeared meanwhile.
+pub fn finalise_job(lg_id: u16, cargo: u8, manual: bool, nodes: &[JobNode], edges: &[JobEdge]) {
+    // SAFETY: the flows of the job nodes are live and distinct from the flows of the stations.
+    let job_flows = |n: &JobNode| unsafe { &mut *n.flows };
+    let erase_flows = |from: u16| {
+        for n in nodes {
+            job_flows(n).erase(from);
+        }
+    };
+
+    for (node_id, from) in nodes.iter().enumerate() {
+        let ge = call!(station_goods_if_valid(from.station, cargo));
+        // The station can have been deleted. Remove all flows originating from it then.
+        if ge.is_null() {
+            erase_flows(from.station);
+            continue;
+        }
+        // SAFETY: the goods entry of a live station.
+        let ge = unsafe { &mut *ge };
+        // Link graph merging and station deletion may change around ids. Make sure that everything is still
+        // consistent or ignore it otherwise.
+        if ge.link_graph != lg_id || ge.node as usize != node_id {
+            erase_flows(from.station);
+            continue;
+        }
+
+        let flows = job_flows(from);
+        call!(create_data(ge));
+        // The station flows; a pointer as rerouting below reaches them too.
+        let gf: *mut FlowStatMap = call!(goods_flows(ge));
+        // SAFETY: the live flows of the station, only used between other accesses.
+        let gfm = || unsafe { &mut *gf };
+
+        for e in &edges[from.edge_start as usize..(from.edge_start + from.edge_count) as usize] {
+            if e.flow == 0 {
+                continue;
+            }
+            let dest_id = e.dest_node;
+            let to = nodes[dest_id as usize].station;
+            let ge2 = call!(station_goods_if_valid(to, cargo));
+            let g = graph(lg_id).unwrap();
+            let edge = g.nodes[node_id].edges.iter().find(|x| x.dest_node == dest_id).copied();
+            // SAFETY: the goods entry of a live station.
+            let consistent = !ge2.is_null() && unsafe { (*ge2).link_graph == lg_id && (*ge2).node == dest_id };
+            match edge {
+                Some(edge) if consistent && last_update(&edge) != INVALID_DATE => {
+                    if edge.last_unrestricted_update == INVALID_DATE {
+                        // Edge is fully restricted.
+                        flows.restrict_flows(to);
+                    }
+                }
+                _ => {
+                    // Edge has been removed. Delete flows.
+                    let erased = flows.delete_flows(to);
+                    // Delete old flows for source stations which have been deleted from the new flows. This avoids
+                    // flow cycles between old and new flows.
+                    for station in erased {
+                        gfm().erase(station);
+                    }
+                }
+            }
+        }
+
+        // Swap shares and invalidate ones that are completely deleted. Don't really delete them as the cargo
+        // still needs to be routed.
+        let mut i = 0;
+        while i < gfm().entries.len() {
+            let origin = gfm().entries[i].0;
+            match flows.get_mut(origin) {
+                None => {
+                    if !manual {
+                        gfm().entries[i].1.invalidate();
+                        i += 1;
+                    } else {
+                        let shares = gfm().entries[i].1.shares.clone();
+                        gfm().erase(origin);
+                        for share in shares {
+                            reroute_cargo(from.station, cargo, share.via, from.station);
+                        }
+                    }
+                }
+                Some(new_flows) => {
+                    std::mem::swap(&mut *gfm().entries[i].1, new_flows);
+                    flows.erase(origin);
+                    i += 1;
+                }
+            }
+        }
+        gfm().insert_missing(std::mem::take(flows));
+        if ge.total_count() == 0 && gfm().entries.is_empty() {
+            call!(clear_data(ge));
+        }
+        call!(invalidate_view(from.station, cargo));
+    }
+}
+
 /// The C ABI of the station cargo and link handling.
 #[allow(clippy::missing_safety_doc)]
 pub mod ffi {
@@ -453,6 +573,21 @@ pub mod ffi {
     #[unsafe(no_mangle)]
     pub extern "C" fn rttd_station_links_init(h: LinksHost) {
         unsafe { *(&raw mut HOST) = Some(h) };
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_linkgraph_finalise_job(
+        lg: u16,
+        cargo: u8,
+        manual: bool,
+        nodes: *const JobNode,
+        n_nodes: usize,
+        edges: *const JobEdge,
+        n_edges: usize,
+    ) {
+        let nodes = if n_nodes == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(nodes, n_nodes) } };
+        let edges = if n_edges == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(edges, n_edges) } };
+        finalise_job(lg, cargo, manual, nodes, edges);
     }
 
     #[unsafe(no_mangle)]

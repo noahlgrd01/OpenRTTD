@@ -47,12 +47,6 @@ LinkGraphJob::LinkGraphJob(LinkGraphJobID index, const LinkGraph &orig) :
  * Erase all flows originating at a specific station.
  * @param from StationID to erase flows for.
  */
-void LinkGraphJob::EraseFlows(StationID from)
-{
-	for (NodeID node_id = 0; node_id < this->Size(); ++node_id) {
-		(*this)[node_id].flows.erase(from);
-	}
-}
 
 /**
  * Spawn a thread if possible and run the link graph job in the thread. If
@@ -101,78 +95,16 @@ LinkGraphJob::~LinkGraphJob()
 	/* Link graph has been merged into another one. */
 	if (!LinkGraph::IsValidID(this->link_graph.index)) return;
 
-	uint16_t size = this->Size();
-	for (NodeID node_id = 0; node_id < size; ++node_id) {
-		NodeAnnotation &from = this->nodes[node_id];
-
-		/* The station can have been deleted. Remove all flows originating from it then. */
-		Station *st = Station::GetIfValid(from.base.station);
-		if (st == nullptr) {
-			this->EraseFlows(from.base.station);
-			continue;
-		}
-
-		/* Link graph merging and station deletion may change around IDs. Make
-		 * sure that everything is still consistent or ignore it otherwise. */
-		GoodsEntry &ge = st->goods[this->Cargo()];
-		if (ge.link_graph != this->link_graph.index || ge.node != node_id) {
-			this->EraseFlows(from.base.station);
-			continue;
-		}
-
-		LinkGraph *lg = LinkGraph::Get(ge.link_graph);
-		FlowStatMap &flows = from.flows;
-		FlowStatMap &geflows = ge.GetOrCreateData().flows;
-
-		for (const auto &edge : from.edges) {
-			if (edge.Flow() == 0) continue;
-			NodeID dest_id = edge.base.dest_node;
-			StationID to = this->nodes[dest_id].base.station;
-			Station *st2 = Station::GetIfValid(to);
-			if (st2 == nullptr || st2->goods[this->Cargo()].link_graph != this->link_graph.index ||
-					st2->goods[this->Cargo()].node != dest_id ||
-					!(*lg)[node_id].HasEdgeTo(dest_id) ||
-					(*lg)[node_id][dest_id].LastUpdate() == EconomyTime::INVALID_DATE) {
-				/* Edge has been removed. Delete flows. */
-				std::vector<StationID> erased = flows.DeleteFlows(to);
-				/* Delete old flows for source stations which have been deleted
-				 * from the new flows. This avoids flow cycles between old and
-				 * new flows. */
-				for (const StationID &station : erased) geflows.erase(station);
-			} else if ((*lg)[node_id][dest_id].last_unrestricted_update == EconomyTime::INVALID_DATE) {
-				/* Edge is fully restricted. */
-				flows.RestrictFlows(to);
-			}
-		}
-
-		/* Swap shares and invalidate ones that are completely deleted. Don't
-		 * really delete them as we could then end up with unroutable cargo
-		 * somewhere. Do delete them and also reroute relevant cargo if
-		 * automatic distribution has been turned off for that cargo. */
-		for (size_t i = 0; i < geflows.size();) {
-			auto [origin, old_flows] = *FlowStatMap::Iterator(geflows.Rust(), i);
-			FlowStat *new_flows = flows.find(origin);
-			if (new_flows == nullptr) {
-				if (_settings_game.linkgraph.GetDistributionType(this->Cargo()) != DistributionType::Manual) {
-					old_flows.Invalidate();
-					++i;
-				} else {
-					FlowStatCopy shares(old_flows);
-					geflows.erase(origin);
-					for (const FlowShare &share : shares->GetShares()) {
-						RerouteCargo(st, this->Cargo(), share.second, st->index);
-					}
-				}
-			} else {
-				old_flows.SwapShares(*new_flows);
-				flows.erase(origin);
-				++i;
-			}
-		}
-		geflows.InsertMissing(flows);
-		if (ge.GetData().IsEmpty()) ge.ClearData();
-		InvalidateWindowData(WindowClass::StationView, st->index, this->Cargo());
+	/* The merge of the planned flows into the stations is in Rust: rust/openrttd/src/station/links.rs. */
+	std::vector<RttdJobNode> nodes;
+	std::vector<RttdJobEdge> edges;
+	nodes.reserve(this->Size());
+	for (NodeAnnotation &node : this->nodes) {
+		nodes.push_back({node.base.station.base(), node.flows.Rust(), static_cast<uint32_t>(edges.size()), static_cast<uint32_t>(node.edges.size())});
+		for (const EdgeAnnotation &edge : node.edges) edges.push_back({edge.base.dest_node, edge.flow});
 	}
+	rttd_linkgraph_finalise_job(this->link_graph.index.base(), this->Cargo(), _settings_game.linkgraph.GetDistributionType(this->Cargo()) == DistributionType::Manual,
+			nodes.data(), nodes.size(), edges.data(), edges.size());
 }
 
 /**
