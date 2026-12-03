@@ -201,9 +201,10 @@ pub unsafe fn find_close_to(h: &RoadHost, v: Veh, x: i32, y: i32, dir: u8, updat
             let tile = (*m).tile;
             let other = (h.other_tunnel_bridge_end)(tile);
             let on = |t: u32| hash.on_tile(t, map().tile_x(t), map().tile_y(t));
-            find_blocking_in(&q, on(tile).chain(on(other)).map(candidate))
+            // Only road vehicles can block: skip the others before reading their state.
+            find_blocking_in(&q, on(tile).chain(on(other)).filter(|(_, n)| n.vtype == VEH_ROAD).map(candidate))
         } else {
-            find_blocking_in(&q, hash.near(x, y, CLOSE_DISTANCE).map(candidate))
+            find_blocking_in(&q, hash.near(x, y, CLOSE_DISTANCE).filter(|(_, n)| n.vtype == VEH_ROAD).map(candidate))
         };
 
         match best {

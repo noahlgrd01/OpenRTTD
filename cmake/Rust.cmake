@@ -14,6 +14,29 @@ else()
     set(RUST_PROFILE_DIR "release")
 endif()
 
+# Link time optimisation across Rust and C++: the C++ objects and the Rust static library are LLVM bitcode, optimised
+# together when linking with the lld of the Rust toolchain (its LLVM reads the bitcode of both compilers). The calls
+# between both languages, many of them in hot loops, can then be inlined. This needs clang for the C++ code.
+set(RUST_EXTRA_ENV "")
+if(OPTION_RUST_CROSS_LTO)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "OPTION_RUST_CROSS_LTO needs clang as C++ compiler (CXX=clang++)")
+    endif()
+    find_program(RUSTC_EXECUTABLE rustc HINTS "$ENV{CARGO_HOME}/bin" "$ENV{HOME}/.cargo/bin" REQUIRED)
+    execute_process(COMMAND "${RUSTC_EXECUTABLE}" --print sysroot OUTPUT_VARIABLE RUST_SYSROOT OUTPUT_STRIP_TRAILING_WHITESPACE)
+    execute_process(COMMAND "${RUSTC_EXECUTABLE}" -vV OUTPUT_VARIABLE RUSTC_VERSION_INFO)
+    string(REGEX MATCH "host: ([^\n]+)" _ "${RUSTC_VERSION_INFO}")
+    set(RUST_HOST_TRIPLE "${CMAKE_MATCH_1}")
+    set(RUST_LLD "${RUST_SYSROOT}/lib/rustlib/${RUST_HOST_TRIPLE}/bin/gcc-ld/ld.lld")
+    if(NOT EXISTS "${RUST_LLD}")
+        message(FATAL_ERROR "OPTION_RUST_CROSS_LTO needs the lld of the Rust toolchain, not found at ${RUST_LLD}")
+    endif()
+    add_compile_options(-flto=thin)
+    add_link_options(-flto=thin "--ld-path=${RUST_LLD}")
+    set(RUST_EXTRA_ENV "RUSTFLAGS=-Clinker-plugin-lto")
+    message(STATUS "Rust cross-language LTO with ${RUST_LLD}")
+endif()
+
 set(RUST_BIN_DIR "${RUST_TARGET_DIR}/${RUST_PROFILE_DIR}")
 set(RUST_STATIC_LIB "${RUST_BIN_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}openrttd${CMAKE_STATIC_LIBRARY_SUFFIX}")
 
@@ -34,7 +57,7 @@ list(APPEND RUST_SOURCES
 add_custom_command(
     OUTPUT "${RUST_STATIC_LIB}"
     BYPRODUCTS "${SETTINGSGEN_EXECUTABLE}" "${STRGEN_EXECUTABLE}"
-    COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${RUST_TARGET_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${RUST_TARGET_DIR}" ${RUST_EXTRA_ENV}
             "${CARGO_EXECUTABLE}" build ${RUST_PROFILE_ARG} --manifest-path "${RUST_SOURCE_DIR}/Cargo.toml" -p openrttd
     DEPENDS ${RUST_SOURCES}
     WORKING_DIRECTORY "${RUST_SOURCE_DIR}"
