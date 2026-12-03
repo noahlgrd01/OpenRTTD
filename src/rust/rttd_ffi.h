@@ -988,4 +988,19 @@ extern "C" {
 	void rttd_tile_loop_road(uint32_t tile, const RttdRoadLoopHost *h, struct Randomizer *random);
 }
 
+
+/* Rail tile loop (rust/openrttd/src/map/rail_ground.rs). */
+/** The settings and C++ parts of the rail tile loop (map::rail_ground::RailLoopHost). */
+struct RttdRailLoopHost {
+	uint8_t landscape;
+	uint8_t snow_line;
+	void (*tile_loop_water)(uint32_t tile);
+	uint8_t (*rail_foundation)(uint8_t slope, uint8_t tracks);
+	bool (*is_owned_land)(uint32_t tile);
+	void (*mark_dirty)(uint32_t tile);
+};
+extern "C" {
+	void rttd_tile_loop_rail(uint32_t tile, const RttdRailLoopHost *h);
+}
+
 #endif /* RTTD_FFI_H */

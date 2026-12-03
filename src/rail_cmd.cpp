@@ -2664,127 +2664,16 @@ static Foundation GetFoundation_Rail(TileIndex tile, Slope tileh)
 /** @copydoc TileLoopProc */
 static void TileLoop_Rail(TileIndex tile)
 {
-	RailGroundType old_ground = GetRailGroundType(tile);
-	RailGroundType new_ground;
-
-	if (old_ground == RailGroundType::HalfTileWater) {
-		TileLoop_Water(tile);
-		return;
-	}
-
-	switch (_settings_game.game_creation.landscape) {
-		case LandscapeType::Arctic: {
-			auto [slope, z] = GetTileSlopeZ(tile);
-			bool half = false;
-
-			/* for non-flat track, use lower part of track
-			 * in other cases, use the highest part with track */
-			if (IsPlainRail(tile)) {
-				TrackBits track = GetTrackBits(tile);
-				Foundation f = GetRailFoundation(slope, track);
-
-				switch (f) {
-					case Foundation::None:
-						/* no foundation - is the track on the upper side of three corners raised tile? */
-						if (IsSlopeWithThreeCornersRaised(slope)) z++;
-						break;
-
-					case Foundation::InclinedX:
-					case Foundation::InclinedY:
-						/* sloped track - is it on a steep slope? */
-						if (IsSteepSlope(slope)) z++;
-						break;
-
-					case Foundation::SteepLower:
-						/* only lower part of steep slope */
-						z++;
-						break;
-
-					default:
-						/* if it is a steep slope, then there is a track on higher part */
-						if (IsSteepSlope(slope)) z++;
-						z++;
-						break;
-				}
-
-				half = IsNonContinuousFoundation(f);
-			} else {
-				/* is the depot on a non-flat tile? */
-				if (slope != SLOPE_FLAT) z++;
-			}
-
-			/* 'z' is now the lowest part of the highest track bit -
-			 * for sloped track, it is 'z' of lower part
-			 * for two track bits, it is 'z' of higher track bit
-			 * For non-continuous foundations (and STEEP_BOTH), 'half' is set */
-			if (z > GetSnowLine()) {
-				if (half && z - GetSnowLine() == 1) {
-					/* track on non-continuous foundation, lower part is not under snow */
-					new_ground = RailGroundType::HalfTileSnow;
-				} else {
-					new_ground = RailGroundType::SnowOrDesert;
-				}
-				goto set_ground;
-			}
-			break;
-			}
-
-		case LandscapeType::Tropic:
-			if (GetTropicZone(tile) == TropicZone::Desert) {
-				new_ground = RailGroundType::SnowOrDesert;
-				goto set_ground;
-			}
-			break;
-
-		default:
-			break;
-	}
-
-	new_ground = RailGroundType::Grass;
-
-	if (IsPlainRail(tile) && old_ground != RailGroundType::Barren) { // wait until bottom is green
-		/* determine direction of fence */
-		TrackBits rail = GetTrackBits(tile);
-
-		Owner owner = GetTileOwner(tile);
-		DiagDirections fences{};
-
-		for (DiagDirection d : EnumRange(DiagDirection::End)) {
-			static constexpr DiagDirectionIndexArray<TrackBits> dir_to_trackbits{TRACK_BIT_3WAY_NE, TRACK_BIT_3WAY_SE, TRACK_BIT_3WAY_SW, TRACK_BIT_3WAY_NW};
-
-			/* Track bit on this edge => no fence. */
-			if (rail.Any(dir_to_trackbits[d])) continue;
-
-			TileIndex tile2 = tile + TileOffsByDiagDir(d);
-
-			/* Show fences if it's a house, industry, object, road, tunnelbridge or not owned by us. */
-			if (!IsValidTile(tile2) || IsTileType(tile2, TileType::House) || IsTileType(tile2, TileType::Industry) ||
-					IsTileType(tile2, TileType::Road) || (IsTileType(tile2, TileType::Object) && !IsObjectType(tile2, OBJECT_OWNED_LAND)) || IsTileType(tile2, TileType::TunnelBridge) || !IsTileOwner(tile2, owner)) {
-				fences.Set(d);
-			}
-		}
-
-		switch (fences.base()) {
-			case DiagDirections{}.base(): break;
-			case DiagDirections{DiagDirection::NE}.base(): new_ground = RailGroundType::FenceNE; break;
-			case DiagDirections{DiagDirection::SE}.base(): new_ground = RailGroundType::FenceSE; break;
-			case DiagDirections{DiagDirection::SW}.base(): new_ground = RailGroundType::FenceSW; break;
-			case DiagDirections{DiagDirection::NW}.base(): new_ground = RailGroundType::FenceNW; break;
-			case DiagDirections{DiagDirection::NE, DiagDirection::SW}.base(): new_ground = RailGroundType::FenceNESW; break;
-			case DiagDirections{DiagDirection::SE, DiagDirection::NW}.base(): new_ground = RailGroundType::FenceSENW; break;
-			case DiagDirections{DiagDirection::NE, DiagDirection::SE}.base(): new_ground = RailGroundType::FenceVert1; break;
-			case DiagDirections{DiagDirection::NE, DiagDirection::NW}.base(): new_ground = RailGroundType::FenceHoriz2; break;
-			case DiagDirections{DiagDirection::SE, DiagDirection::SW}.base(): new_ground = RailGroundType::FenceHoriz1; break;
-			case DiagDirections{DiagDirection::SW, DiagDirection::NW}.base(): new_ground = RailGroundType::FenceVert2; break;
-			default: NOT_REACHED();
-		}
-	}
-
-set_ground:
-	if (old_ground != new_ground) {
-		SetRailGroundType(tile, new_ground);
-		MarkTileDirtyByTile(tile);
-	}
+	/* The ground of the tracks is updated in Rust: rust/openrttd/src/map/rail_ground.rs. */
+	static_assert(to_underlying(RailGroundType::HalfTileSnow) == 14 && to_underlying(Foundation::HalfTileEnd) == 10);
+	RttdRailLoopHost host{
+		to_underlying(_settings_game.game_creation.landscape), GetSnowLine(),
+		[](uint32_t t) { TileLoop_Water(TileIndex{t}); },
+		[](uint8_t slope, uint8_t tracks) -> uint8_t { return to_underlying(GetRailFoundation(static_cast<Slope>(slope), TrackBits{tracks})); },
+		[](uint32_t t) { return IsObjectType(TileIndex{t}, OBJECT_OWNED_LAND); },
+		[](uint32_t t) { MarkTileDirtyByTile(TileIndex{t}); },
+	};
+	rttd_tile_loop_rail(tile.base(), &host);
 }
 
 

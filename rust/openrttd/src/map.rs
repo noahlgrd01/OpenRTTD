@@ -19,6 +19,7 @@
 use std::ptr;
 
 pub mod clear;
+pub mod rail_ground;
 pub mod road;
 pub mod tile;
 pub mod tileloop;
