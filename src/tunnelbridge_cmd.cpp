@@ -11,6 +11,7 @@
  */
 
 #include "stdafx.h"
+#include "rust/rttd_ffi.h"
 #include "bridge.h"
 #include "viewport_func.h"
 #include "command_func.h"
@@ -1824,30 +1825,8 @@ static void GetTileDesc_TunnelBridge(TileIndex tile, TileDesc &td)
 /** @copydoc TileLoopProc */
 static void TileLoop_TunnelBridge(TileIndex tile)
 {
-	bool snow_or_desert = HasTunnelBridgeSnowOrDesert(tile);
-	switch (_settings_game.game_creation.landscape) {
-		case LandscapeType::Arctic: {
-			/* As long as we do not have a snow density, we want to use the density
-			 * from the entry edge. For tunnels this is the lowest point for bridges the highest point.
-			 * (Independent of foundations) */
-			int z = IsBridge(tile) ? GetTileMaxZ(tile) : GetTileZ(tile);
-			if (snow_or_desert != (z > GetSnowLine())) {
-				SetTunnelBridgeSnowOrDesert(tile, !snow_or_desert);
-				MarkTileDirtyByTile(tile);
-			}
-			break;
-		}
-
-		case LandscapeType::Tropic:
-			if (GetTropicZone(tile) == TropicZone::Desert && !snow_or_desert) {
-				SetTunnelBridgeSnowOrDesert(tile, true);
-				MarkTileDirtyByTile(tile);
-			}
-			break;
-
-		default:
-			break;
-	}
+	/* In Rust: rust/openrttd/src/map/road.rs. */
+	rttd_tile_loop_tunnel_bridge(tile.base(), to_underlying(_settings_game.game_creation.landscape), GetSnowLine(), [](uint32_t t) { MarkTileDirtyByTile(TileIndex{t}); });
 }
 
 /** @copydoc GetTileTrackStatusProc */

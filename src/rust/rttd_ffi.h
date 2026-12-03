@@ -986,6 +986,7 @@ struct RttdRoadLoopHost {
 };
 extern "C" {
 	void rttd_tile_loop_road(uint32_t tile, const RttdRoadLoopHost *h, struct Randomizer *random);
+	void rttd_tile_loop_tunnel_bridge(uint32_t tile, uint8_t landscape, uint8_t snow_line, void (*mark_dirty)(uint32_t tile));
 }
 
 

@@ -10,7 +10,8 @@
 //! Port of the tile loop of road tiles (`TileLoop_Road` in `src/road_cmd.cpp`) and of the road map accessors it
 //! uses (`src/road_map.h`): snow and desert under roads, road works of towns and the roadside decorations by the
 //! distance to the town centre. The closest town, vehicles on the tile, foundations, removing road pieces, town road
-//! types, sounds and effects are C++ callbacks.
+//! types, sounds and effects are C++ callbacks. Also the snow and desert of tunnels and bridges
+//! (`TileLoop_TunnelBridge` in `src/tunnelbridge_cmd.cpp`).
 
 #![allow(clippy::deref_addrof)]
 
@@ -209,10 +210,36 @@ pub fn tile_loop_road(tile: TileIndex, h: &RoadLoopHost, random: &mut Randomizer
     }
 }
 
+/// `TileLoop_TunnelBridge`: snow on tunnel and bridge heads (the highest corner for bridges), desert.
+pub fn tile_loop_tunnel_bridge(tile: TileIndex, landscape: u8, snow_line: u8, mark_dirty: unsafe extern "C" fn(tile: u32)) {
+    let m = map();
+    let snow_or_desert = m.ext(tile).m7 & (1 << 5) != 0;
+    let set = match landscape {
+        LANDSCAPE_ARCTIC => {
+            // As long as there is no snow density, use the density of the highest corner for bridges.
+            let z = if m.is_tunnel(tile) { m.tile_slope_z(tile).1 } else { m.tile_max_z(tile) };
+            let snow = z > snow_line as i32;
+            (snow != snow_or_desert).then_some(snow)
+        }
+        LANDSCAPE_TROPIC => (m.tropic_zone(tile) == TROPIC_DESERT && !snow_or_desert).then_some(true),
+        _ => None,
+    };
+    if let Some(b) = set {
+        let m7 = &mut m.ext_mut(tile).m7;
+        *m7 = (*m7 & !(1 << 5)) | ((b as u8) << 5);
+        unsafe { mark_dirty(tile) };
+    }
+}
+
 /// The C ABI of the road tile loop.
 #[allow(clippy::missing_safety_doc)]
 pub mod ffi {
     use super::*;
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rttd_tile_loop_tunnel_bridge(tile: u32, landscape: u8, snow_line: u8, mark_dirty: unsafe extern "C" fn(tile: u32)) {
+        tile_loop_tunnel_bridge(tile, landscape, snow_line, mark_dirty);
+    }
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_tile_loop_road(tile: u32, h: *const RoadLoopHost, random: *mut Randomizer) {
