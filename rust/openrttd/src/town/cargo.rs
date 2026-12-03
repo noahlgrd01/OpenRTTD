@@ -106,6 +106,29 @@ pub fn generate_binomial(sink: &TownCargoSink, cargoes: &[TownCargo], rate: u8, 
     }
 }
 
+/// The passengers and mail of a company headquarters of a size level (1 to 5), from `TileLoop_Object`
+/// (`src/object_cmd.cpp`): `sink` receives each amount with the cargo `passengers` or `mail` (`INVALID_CARGO`
+/// when the cargo does not exist).
+pub fn headquarters_cargo(sink: &TownCargoSink, level: u32, passengers: u8, mail: u8, random: &mut Randomizer) {
+    const INVALID_CARGO: u8 = 0xFF;
+    let r = random.next();
+    // Top town buildings generate 250, so the top HQ type makes 256; the top town building generates 90 mail, the
+    // HQ up to 196.
+    for (cargo, part, max) in [(passengers, r & 0xFF, 256), (mail, (r >> 8) & 0xFF, 196)] {
+        if cargo == INVALID_CARGO || part >= max / 4 / (6 - level) {
+            continue;
+        }
+        let mut amt = part / 8 / 4 + 1;
+        // Production is halved during recessions.
+        if sink.recession {
+            amt = (amt + 1) >> 1;
+        }
+        // Scale by cargo scale setting.
+        let amt = scale_by_cargo_scale(amt, &sink.scale, random);
+        unsafe { (sink.generate)(sink.ctx, cargo, amt) };
+    }
+}
+
 /// The C ABI of the town cargo generation.
 #[allow(clippy::missing_safety_doc)]
 pub mod ffi {
@@ -114,6 +137,11 @@ pub mod ffi {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_scale_by_cargo_scale(num: u32, s: *const CargoScale, random: *mut Randomizer) -> u32 {
         unsafe { scale_by_cargo_scale(num, &*s, &mut *random) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_headquarters_cargo(sink: *const TownCargoSink, level: u32, passengers: u8, mail: u8, random: *mut Randomizer) {
+        unsafe { headquarters_cargo(&*sink, level, passengers, mail, &mut *random) }
     }
 
     #[unsafe(no_mangle)]

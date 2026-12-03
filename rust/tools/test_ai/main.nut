@@ -504,6 +504,16 @@ function TestAI::Start()
 		BusLine(t, n);
 		if (++n == 6) break;
 	}
+	/* A headquarters next to the biggest town: it produces passengers and mail for the bus stations around. */
+	if (first != null) {
+		local loc = AITown.GetLocation(first);
+		local built = false;
+		for (local d = 3; d < 12 && !built; d++) {
+			foreach (o in [[d, 0], [0, d], [-d, 0], [0, -d], [d, d], [-d, -d]]) {
+				if (AICompany.BuildCompanyHQ(loc + AIMap.GetTileIndex(o[0], o[1]))) { built = true; Log("headquarters built"); break; }
+			}
+		}
+	}
 	for (local k = 0; k < 30 && rail_lines == 0; k++) RailLine();
 	if (second != null) AirRoute(first, second, AIAirport.AT_SMALL);
 	if (fourth != null) AirRoute(third, fourth, BiggestAirport());

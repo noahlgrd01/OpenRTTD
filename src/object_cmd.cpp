@@ -8,6 +8,7 @@
 /** @file object_cmd.cpp Handling of object tiles. */
 
 #include "stdafx.h"
+#include "rust/rttd_ffi.h"
 #include "bridge.h"
 #include "landscape.h"
 #include "command_func.h"
@@ -699,36 +700,17 @@ static void TileLoop_Object(TileIndex tile)
 
 	StationFinder stations(TileArea(tile, 2, 2));
 
-	uint r = Random();
-	/* Top town buildings generate 250, so the top HQ type makes 256. */
-	CargoType pass = GetCargoTypeByLabel(CT_PASSENGERS);
-	if (IsValidCargoType(pass) && GB(r, 0, 8) < (256 / 4 / (6 - level))) {
-		uint amt = GB(r, 0, 8) / 8 / 4 + 1;
-
-		/* Production is halved during recessions. */
-		if (EconomyIsInRecession()) amt = (amt + 1) >> 1;
-
-		/* Scale by cargo scale setting. */
-		amt = ScaleByCargoScale(amt, true);
-
-		MoveGoodsToStation(pass, amt, {GetTileOwner(tile), SourceType::Headquarters}, stations.GetStations());
-	}
-
-	/* Top town building generates 90, HQ can make up to 196. The
-	 * proportion passengers:mail is about the same as in the acceptance
-	 * equations. */
-	CargoType mail = GetCargoTypeByLabel(CT_MAIL);
-	if (IsValidCargoType(mail) && GB(r, 8, 8) < (196 / 4 / (6 - level))) {
-		uint amt = GB(r, 8, 8) / 8 / 4 + 1;
-
-		/* Production is halved during recessions. */
-		if (EconomyIsInRecession()) amt = (amt + 1) >> 1;
-
-		/* Scale by cargo scale setting. */
-		amt = ScaleByCargoScale(amt, true);
-
-		MoveGoodsToStation(mail, amt, {GetTileOwner(tile), SourceType::Headquarters}, stations.GetStations());
-	}
+	/* The amounts are computed in Rust: rust/openrttd/src/town/cargo.rs. MoveGoodsToStation is called even
+	 * when the amount is scaled down to 0, as before. */
+	struct Target {
+		StationFinder &stations;
+		Owner owner;
+	} target{stations, GetTileOwner(tile)};
+	RttdTownCargoSink sink{&target, [](void *ctx, uint8_t cargo, uint32_t amount) {
+		Target &target = *static_cast<Target *>(ctx);
+		MoveGoodsToStation(static_cast<CargoType>(cargo), amount, {target.owner, SourceType::Headquarters}, target.stations.GetStations());
+	}, EconomyIsInRecession(), _settings_game.economy.town_cargo_scale, _game_mode == GameMode::Menu};
+	rttd_headquarters_cargo(&sink, level, GetCargoTypeByLabel(CT_PASSENGERS), GetCargoTypeByLabel(CT_MAIL), &_random);
 }
 
 

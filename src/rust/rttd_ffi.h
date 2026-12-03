@@ -827,6 +827,7 @@ struct RttdTownCargoSink {
 	bool scale_menu; ///< RttdCargoScale::menu.
 };
 extern "C" {
+	void rttd_headquarters_cargo(const RttdTownCargoSink *sink, uint32_t level, uint8_t passengers, uint8_t mail, struct Randomizer *random);
 	void rttd_town_generate_cargo(const RttdTownCargoSink *sink, uint8_t cargo, uint32_t amount, bool affected_by_recession, struct Randomizer *random);
 	void rttd_town_generate_house_cargo(const RttdTownCargoSink *sink, const RttdTownCargo *cargoes, size_t n, uint8_t rate, bool binomial, struct Randomizer *random);
 }
