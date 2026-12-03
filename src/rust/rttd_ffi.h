@@ -863,4 +863,20 @@ extern "C" {
 	RttdEngineStartup rttd_engine_startup_random(uint32_t intro_seed, uint32_t reliability_seed, int32_t base_life);
 }
 
+
+/* Train speed limits (rust/openrttd/src/vehicle/train_speed.rs). */
+/** The curve properties of a train (vehicle::train_speed::CurveInput). */
+struct RttdCurveInput {
+	const uint8_t *directions;
+	const uint8_t *lengths;
+	size_t count;
+	uint8_t curve_speed;
+	bool tilt;
+	int16_t curve_speed_mod;
+};
+extern "C" {
+	uint16_t rttd_train_curve_speed_limit(const RttdCurveInput *i);
+	int32_t rttd_train_stop_location(int32_t station_length, int32_t total_length, uint8_t order_location, uint8_t front_length, bool driving_backwards);
+}
+
 #endif /* RTTD_FFI_H */

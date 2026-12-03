@@ -21,3 +21,4 @@ pub mod road_controller;
 pub mod ship_controller;
 pub mod tile_hash;
 pub mod train_controller;
+pub mod train_speed;

@@ -281,38 +281,13 @@ int GetTrainStopLocation(StationID station_id, TileIndex tile, const Train *movi
 	*station_ahead  = st->GetPlatformLength(tile, DirToDiagDir(moving_front->GetMovingDirection())) * TILE_SIZE;
 	*station_length = st->GetPlatformLength(tile) * TILE_SIZE;
 
-	/* Default to the middle of the station for stations stops that are not in
-	 * the order list like intermediate stations when non-stop is disabled */
+	/* The stop location is computed in Rust: rust/openrttd/src/vehicle/train_speed.rs. Stations stops that are not
+	 * in the order list (or that are for another station) stop in the middle of the platform. */
 	OrderStopLocation osl = OrderStopLocation::Middle;
-	if (consist->gcache.cached_total_length >= *station_length) {
-		/* The train is longer than the station, make it stop at the far end of the platform */
-		osl = OrderStopLocation::FarEnd;
-	} else if (consist->current_order.IsType(OT_GOTO_STATION) && consist->current_order.GetDestination() == station_id) {
+	if (consist->current_order.IsType(OT_GOTO_STATION) && consist->current_order.GetDestination() == station_id) {
 		osl = consist->current_order.GetStopLocation();
 	}
-
-	/* The stop location of the FRONT! of the train */
-	int stop;
-	switch (osl) {
-		default: NOT_REACHED();
-
-		case OrderStopLocation::NearEnd:
-			stop = consist->gcache.cached_total_length;
-			break;
-
-		case OrderStopLocation::Middle:
-			stop = *station_length - (*station_length - consist->gcache.cached_total_length) / 2;
-			break;
-
-		case OrderStopLocation::FarEnd:
-			stop = *station_length;
-			break;
-	}
-
-	/* Subtract half the front vehicle length of the train so we get the real
-	 * stop location of the train. */
-	uint8_t rounding = consist->IsDrivingBackwards() ? 2 : 1;
-	return stop - (consist->gcache.cached_veh_length + rounding) / 2;
+	return rttd_train_stop_location(*station_length, consist->gcache.cached_total_length, to_underlying(osl), consist->gcache.cached_veh_length, consist->IsDrivingBackwards());
 }
 
 
@@ -329,66 +304,16 @@ uint16_t Train::GetCurveSpeedLimit() const
 
 	if (_settings_game.vehicle.train_acceleration_model == AccelerationModel::Original) return max_speed;
 
-	int curvecount[2] = {0, 0};
-
-	/* first find the curve speed limit */
-	int numcurve = 0;
-	int sum = 0;
-	int pos = 0;
-	int lastpos = -1;
-	for (const Train *u = this; u->Next() != nullptr; u = u->Next(), pos += u->gcache.cached_veh_length) {
-		Direction this_dir = u->direction;
-		Direction next_dir = u->Next()->direction;
-
-		DirDiff dirdiff = DirDifference(this_dir, next_dir);
-		if (dirdiff == DirDiff::Same) continue;
-
-		if (dirdiff == DirDiff::Left45) curvecount[0]++;
-		if (dirdiff == DirDiff::Right45) curvecount[1]++;
-		if (dirdiff == DirDiff::Left45 || dirdiff == DirDiff::Right45) {
-			if (lastpos != -1) {
-				numcurve++;
-				sum += pos - lastpos;
-				if (pos - lastpos <= static_cast<int>(VEHICLE_LENGTH) && max_speed > 88) {
-					max_speed = 88;
-				}
-			}
-			lastpos = pos;
-		}
-
-		/* if we have a 90 degree turn, fix the speed limit to 60 */
-		if (dirdiff == DirDiff::Left90 || dirdiff == DirDiff::Right90) {
-			max_speed = 61;
-		}
+	/* The curve speed limit is computed in Rust: rust/openrttd/src/vehicle/train_speed.rs. */
+	std::vector<uint8_t> directions;
+	std::vector<uint8_t> lengths;
+	for (const Train *u = this; u != nullptr; u = u->Next()) {
+		directions.push_back(to_underlying(u->direction));
+		lengths.push_back(u->gcache.cached_veh_length);
 	}
-
-	if (numcurve > 0 && max_speed > 88) {
-		if (curvecount[0] == 1 && curvecount[1] == 1) {
-			max_speed = absolute_max_speed;
-		} else {
-			sum = CeilDiv(sum, VEHICLE_LENGTH);
-			sum /= numcurve;
-			max_speed = 232 - (13 - Clamp(sum, 1, 12)) * (13 - Clamp(sum, 1, 12));
-		}
-	}
-
-	if (max_speed != absolute_max_speed) {
-		/* Apply the current railtype's curve speed advantage */
-		const RailTypeInfo *rti = GetRailTypeInfo(GetRailType(this->tile));
-		max_speed += (max_speed / 2) * rti->curve_speed;
-
-		if (this->tcache.cached_tilt) {
-			/* Apply max_speed bonus of 20% for a tilting train */
-			max_speed += max_speed / 5;
-		}
-
-		/* Apply max_speed modifier (cached value is fixed-point binary with 8 fractional bits)
-		 * and clamp the result to an acceptable range. */
-		max_speed += (max_speed * this->tcache.cached_curve_speed_mod) / 256;
-		max_speed = Clamp(max_speed, 2, absolute_max_speed);
-	}
-
-	return static_cast<uint16_t>(max_speed);
+	RttdCurveInput input{directions.data(), lengths.data(), directions.size(), GetRailTypeInfo(GetRailType(this->tile))->curve_speed,
+			this->tcache.cached_tilt, this->tcache.cached_curve_speed_mod};
+	return rttd_train_curve_speed_limit(&input);
 }
 
 /**
