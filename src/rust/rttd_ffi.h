@@ -685,4 +685,38 @@ extern "C" {
 	uint32_t rttd_station_move_goods(uint8_t cargo, uint32_t amount, uint16_t source_id, uint8_t source_type, const RttdMoveStation *stations, size_t n, uint8_t exclusivity, bool passengers);
 }
 
+
+/* Train path reservation (rust/openrttd/src/rail/reserve.rs). */
+/** The C++ parts of the train path reservation (rail::reserve::ReserveHost). */
+struct RttdReserveHost {
+	bool (*tunnel_bridge_is_free)(uint32_t tile, uint32_t end, const void *v);
+};
+/** The state of a train to free its reservation (rail::reserve::FreeReservationTrain). */
+struct RttdFreeReservationTrain {
+	const void *v;
+	uint8_t owner;
+	uint64_t railtypes;
+	uint32_t tile;
+	uint8_t trackdir;
+	bool entering_depot;
+};
+/** The result of extending a reservation (rail::reserve::ExtendResult). */
+struct RttdExtendResult {
+	struct {
+		uint32_t tile;
+		uint8_t trackdir;
+		bool okay;
+	} info; ///< A PBSTileInfo.
+	uint8_t new_tracks;
+	uint8_t enterdir;
+	bool choice;
+};
+
+extern "C" {
+	void rttd_train_reserve_init(RttdReserveHost h);
+	void rttd_train_clear_path_reservation(const void *v, uint32_t tile, uint8_t trackdir);
+	void rttd_train_free_reservation(const RttdFreeReservationTrain *t);
+	RttdExtendResult rttd_train_extend_reservation(uint8_t owner, uint64_t railtypes, uint64_t safe_railtypes, uint32_t tile, uint8_t trackdir, bool forbid_90deg);
+}
+
 #endif /* RTTD_FFI_H */

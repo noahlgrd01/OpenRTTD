@@ -456,11 +456,16 @@ function TestAI::BuildRailLine(i, j, cargo)
 		if (presignals && !AIRail.BuildSignal(end + dy + o, end + o, AIRail.SIGNALTYPE_EXIT)) Log("signal failed: " + AIError.GetLastErrorString());
 	}
 
+	/* Two-way path signals along the line, so trains reserve, wait and free paths between blocks. */
+	for (local k = 4; k < path.len() - 4; k += 6) {
+		if (!AIRail.BuildSignal(path[k], path[k + 1], AIRail.SIGNALTYPE_PBS)) Log("line signal failed: " + AIError.GetLastErrorString());
+	}
+
 	local line = NewLine("rail", depot, src, dst, AIOrder.OF_FULL_LOAD_ANY, AIOrder.OF_UNLOAD | AIOrder.OF_NO_LOAD, trains[0]);
 	line.wagon = trains[1];
 	if (AICompany.ResolveCompanyID(AICompany.COMPANY_SELF) % 2 == 1) line.extra = "service";
 	line.cargo = cargo;
-	line.max = 2;
+	line.max = 3;
 	line.refit_a = AICargo.CT_AUTO_REFIT;
 	rail_lines++;
 	Log("rail line " + AIIndustry.GetName(i) + " - " + AIIndustry.GetName(j) + " cargo " + AICargo.GetCargoLabel(cargo) + ": " + src + " " + dst + " depot " + depot + " length " + path.len());

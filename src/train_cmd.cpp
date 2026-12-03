@@ -9,6 +9,7 @@
 
 #include "stdafx.h"
 #include "rust/rttd_vehicle.h"
+#include "rust/rttd_ffi.h"
 #include "error.h"
 #include "articulated_vehicles.h"
 #include "command_func.h"
@@ -2432,41 +2433,19 @@ static bool CheckTrainStayInDepot(Train *v)
  * @param tile Tile with reservation to clear.
  * @param track_dir Track direction to clear.
  */
+/* ClearPathReservation, FreeTrainTrackReservation and ExtendTrainReservation are in Rust: rust/openrttd/src/rail/reserve.rs. */
+static const struct TrainReserveInit {
+	TrainReserveInit()
+	{
+		rttd_train_reserve_init({
+			[](uint32_t tile, uint32_t end, const void *v) { return TunnelBridgeIsFree(TileIndex{tile}, TileIndex{end}, static_cast<const Vehicle *>(v)).Succeeded(); },
+		});
+	}
+} _train_reserve_init;
+
 static void ClearPathReservation(const Train *v, TileIndex tile, Trackdir track_dir)
 {
-	DiagDirection dir = TrackdirToExitdir(track_dir);
-
-	if (IsTileType(tile, TileType::TunnelBridge)) {
-		/* Are we just leaving a tunnel/bridge? */
-		if (GetTunnelBridgeDirection(tile) == ReverseDiagDir(dir)) {
-			TileIndex end = GetOtherTunnelBridgeEnd(tile);
-
-			if (TunnelBridgeIsFree(tile, end, v).Succeeded()) {
-				/* Free the reservation only if no other train is on the tiles. */
-				SetTunnelBridgeReservation(tile, false);
-				SetTunnelBridgeReservation(end, false);
-
-				if (_settings_client.gui.show_track_reservation) {
-					if (IsBridge(tile)) {
-						MarkBridgeDirty(tile);
-					} else {
-						MarkTileDirtyByTile(tile);
-						MarkTileDirtyByTile(end);
-					}
-				}
-			}
-		}
-	} else if (IsRailStationTile(tile)) {
-		TileIndex new_tile = TileAddByDiagDir(tile, dir);
-		/* If the new tile is not a further tile of the same station, we
-		 * clear the reservation for the whole platform. */
-		if (!IsCompatibleTrainStationTile(new_tile, tile)) {
-			SetRailStationPlatformReservation(tile, ReverseDiagDir(dir), false);
-		}
-	} else {
-		/* Any other tile */
-		UnreserveRailTrack(tile, TrackdirToTrack(track_dir));
-	}
+	rttd_train_clear_path_reservation(v, tile.base(), to_underlying(track_dir));
 }
 
 /**
@@ -2478,61 +2457,19 @@ void FreeTrainTrackReservation(const Train *consist)
 	assert(consist->IsFrontEngine());
 
 	const Train *moving_front = consist->GetMovingFront();
-	TileIndex tile = moving_front->tile;
-	Trackdir td = moving_front->GetVehicleTrackdir();
-	bool free_tile = tile != moving_front->tile || !(IsRailStationTile(moving_front->tile) || IsTileType(moving_front->tile, TileType::TunnelBridge));
-	StationID station_id = IsRailStationTile(moving_front->tile) ? GetStationIndex(moving_front->tile) : StationID::Invalid();
-
-	/* Can't be holding a reservation if we enter a depot. */
-	if (IsRailDepotTile(tile) && TrackdirToExitdir(td) != GetRailDepotDirection(tile)) return;
+	bool entering_depot = false;
 	if (moving_front->track == Track::Depot) {
 		/* Front engine is in a depot. We enter if some part is not in the depot. */
 		for (const Train *u = consist; u != nullptr; u = u->Next()) {
-			if (u->track != Track::Depot || u->tile != consist->tile) return;
-		}
-	}
-	/* Don't free reservation if it's not ours. */
-	if (TracksOverlap(GetReservedTrackbits(tile) | TrackdirToTrack(td))) return;
-
-	CFollowTrackRail ft(consist, GetAllCompatibleRailTypes(consist->railtypes));
-	while (ft.Follow(tile, td)) {
-		tile = ft.new_tile;
-		TrackdirBits bits = ft.new_td_bits & TrackBitsToTrackdirBits(GetReservedTrackbits(tile));
-		td = RemoveFirstTrackdir(bits);
-		assert(bits.None());
-
-		if (!IsValidTrackdir(td)) break;
-
-		if (IsTileType(tile, TileType::Railway)) {
-			if (HasSignalOnTrackdir(tile, td) && !IsPbsSignal(GetSignalType(tile, TrackdirToTrack(td)))) {
-				/* Conventional signal along trackdir: remove reservation and stop. */
-				UnreserveRailTrack(tile, TrackdirToTrack(td));
-				break;
-			}
-			if (HasPbsSignalOnTrackdir(tile, td)) {
-				if (GetSignalStateByTrackdir(tile, td) == SignalState::Red) {
-					/* Red PBS signal? Can't be our reservation, would be green then. */
-					break;
-				} else {
-					/* Turn the signal back to red. */
-					SetSignalStateByTrackdir(tile, td, SignalState::Red);
-					MarkTileDirtyByTile(tile);
-				}
-			} else if (HasPbsSignalOnTrackdir(tile, ReverseTrackdir(td))) {
-				/* Reservation passes an opposing path signal. Mark signal for update to re-establish the proper default state. */
-				AddSideToSignalBuffer(tile, TrackdirToExitdir(ReverseTrackdir(td)), consist->owner);
-			} else if (HasSignalOnTrackdir(tile, ReverseTrackdir(td)) && IsOnewaySignal(tile, TrackdirToTrack(td))) {
+			if (u->track != Track::Depot || u->tile != consist->tile) {
+				entering_depot = true;
 				break;
 			}
 		}
-
-		/* Don't free first station/bridge/tunnel if we are on it. */
-		if (free_tile || (!(ft.is_station && GetStationIndex(ft.new_tile) == station_id) && !ft.is_tunnel && !ft.is_bridge)) ClearPathReservation(consist, tile, td);
-
-		free_tile = true;
 	}
-
-	UpdateSignalsInBuffer();
+	RttdFreeReservationTrain t{consist, consist->owner.base(), GetAllCompatibleRailTypes(consist->railtypes).base(),
+			moving_front->tile.base(), to_underlying(moving_front->GetVehicleTrackdir()), entering_depot};
+	rttd_train_free_reservation(&t);
 }
 
 /**
@@ -2565,104 +2502,13 @@ static Track DoTrainPathfind(const Train *v, TileIndex tile, DiagDirection enter
 static PBSTileInfo ExtendTrainReservation(const Train *v, TrackBits *new_tracks, DiagDirection *enterdir)
 {
 	PBSTileInfo origin = FollowTrainReservation(v);
-
-	CFollowTrackRail ft(v);
-
-	std::vector<std::pair<TileIndex, Trackdir>> signals_set_to_red;
-
-	TileIndex tile = origin.tile;
-	Trackdir  cur_td = origin.trackdir;
-	while (ft.Follow(tile, cur_td)) {
-		if (ft.new_td_bits.Count() == 1) {
-			/* Possible signal tile. */
-			if (HasOnewaySignalBlockingTrackdir(ft.new_tile, FindFirstTrackdir(ft.new_td_bits))) break;
-		}
-
-		if (Rail90DegTurnDisallowed(GetTileRailType(ft.old_tile), GetTileRailType(ft.new_tile))) {
-			ft.new_td_bits.Reset(TrackdirCrossesTrackdirs(ft.old_td));
-			if (ft.new_td_bits.None()) break;
-		}
-
-		/* Station, depot or waypoint are a possible target. */
-		bool target_seen = ft.is_station || (IsTileType(ft.new_tile, TileType::Railway) && !IsPlainRail(ft.new_tile));
-		if (target_seen || ft.new_td_bits.Count() > 1) {
-			/* Choice found or possible target encountered.
-			 * On finding a possible target, we need to stop and let the pathfinder handle the
-			 * remaining path. This is because we don't know if this target is in one of our
-			 * orders, so we might cause pathfinding to fail later on if we find a choice.
-			 * This failure would cause a bogus call to TryReserveSafePath which might reserve
-			 * a wrong path not leading to our next destination. */
-			if (HasReservedTracks(ft.new_tile, TrackdirBitsToTrackBits(TrackdirReachesTrackdirs(ft.old_td)))) break;
-
-			/* If we did skip some tiles, backtrack to the first skipped tile so the pathfinder
-			 * actually starts its search at the first unreserved tile. */
-			if (ft.tiles_skipped != 0) ft.new_tile -= TileOffsByDiagDir(ft.exitdir) * ft.tiles_skipped;
-
-			/* Choice found, path valid but not okay. Save info about the choice tile as well. */
-			if (new_tracks != nullptr) *new_tracks = TrackdirBitsToTrackBits(ft.new_td_bits);
-			if (enterdir != nullptr) *enterdir = ft.exitdir;
-			return PBSTileInfo(ft.new_tile, ft.old_td, false);
-		}
-
-		tile = ft.new_tile;
-		cur_td = FindFirstTrackdir(ft.new_td_bits);
-
-		Trackdir rev_td = ReverseTrackdir(cur_td);
-		if (IsSafeWaitingPosition(v, tile, cur_td, true, _settings_game.pf.forbid_90_deg)) {
-			bool wp_free = IsWaitingPositionFree(v, tile, cur_td, _settings_game.pf.forbid_90_deg);
-			if (!(wp_free && TryReserveRailTrack(tile, TrackdirToTrack(cur_td)))) break;
-			/* Green path signal opposing the path? Turn to red. */
-			if (HasPbsSignalOnTrackdir(tile, rev_td) && GetSignalStateByTrackdir(tile, rev_td) == SignalState::Green) {
-				signals_set_to_red.emplace_back(tile, rev_td);
-				SetSignalStateByTrackdir(tile, rev_td, SignalState::Red);
-				MarkTileDirtyByTile(tile);
-			}
-			/* Safe position is all good, path valid and okay. */
-			return PBSTileInfo(tile, cur_td, true);
-		}
-
-		if (!TryReserveRailTrack(tile, TrackdirToTrack(cur_td))) break;
-
-		/* Green path signal opposing the path? Turn to red. */
-		if (HasPbsSignalOnTrackdir(tile, rev_td) && GetSignalStateByTrackdir(tile, rev_td) == SignalState::Green) {
-			signals_set_to_red.emplace_back(tile, rev_td);
-			SetSignalStateByTrackdir(tile, rev_td, SignalState::Red);
-			MarkTileDirtyByTile(tile);
-		}
+	RttdExtendResult res = rttd_train_extend_reservation(v->owner.base(), v->compatible_railtypes.base(), GetAllCompatibleRailTypes(v->railtypes).base(),
+			origin.tile.base(), to_underlying(origin.trackdir), _settings_game.pf.forbid_90_deg);
+	if (res.choice) {
+		if (new_tracks != nullptr) *new_tracks = TrackBits{res.new_tracks};
+		if (enterdir != nullptr) *enterdir = static_cast<DiagDirection>(res.enterdir);
 	}
-
-	if (ft.err == CFollowTrackRail::ErrorCode::Owner || ft.err == CFollowTrackRail::ErrorCode::NoWay) {
-		/* End of line, path valid and okay. */
-		return PBSTileInfo(ft.old_tile, ft.old_td, true);
-	}
-
-	/* Sorry, can't reserve path, back out. */
-	tile = origin.tile;
-	cur_td = origin.trackdir;
-	TileIndex stopped = ft.old_tile;
-	Trackdir  stopped_td = ft.old_td;
-	while (tile != stopped || cur_td != stopped_td) {
-		if (!ft.Follow(tile, cur_td)) break;
-
-		if (Rail90DegTurnDisallowed(GetTileRailType(ft.old_tile), GetTileRailType(ft.new_tile))) {
-			ft.new_td_bits.Reset(TrackdirCrossesTrackdirs(ft.old_td));
-			assert(ft.new_td_bits.Any());
-		}
-		assert(ft.new_td_bits.Count() == 1);
-
-		tile = ft.new_tile;
-		cur_td = FindFirstTrackdir(ft.new_td_bits);
-
-		UnreserveRailTrack(tile, TrackdirToTrack(cur_td));
-	}
-
-	/* Re-instate green signals we turned to red. */
-	for (auto [sig_tile, td] : signals_set_to_red) {
-		SetSignalStateByTrackdir(sig_tile, td, SignalState::Green);
-	}
-
-	/* Path invalid. */
-	return PBSTileInfo();
+	return PBSTileInfo(TileIndex{res.info.tile}, static_cast<Trackdir>(res.info.trackdir), res.info.okay);
 }
 
 /**

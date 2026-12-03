@@ -29,13 +29,13 @@ pub struct PbsTileInfo {
 }
 
 /// A rail follower for an owner and rail types (90 degree turns allowed, like `CFollowTrackRail`).
-fn follower(owner: u8, railtypes: u64) -> RailFollower<'static> {
+pub(crate) fn follower(owner: u8, railtypes: u64) -> RailFollower<'static> {
     let t = rail_types();
     RailFollower { owner, railtypes, allow_90deg: true, compatible: &t.compatible, flags_90deg: &t.flags_90deg }
 }
 
 /// `HasReservedTracks`.
-fn has_reserved_tracks(m: &MapState, tile: TileIndex, tracks: u8) -> bool {
+pub(crate) fn has_reserved_tracks(m: &MapState, tile: TileIndex, tracks: u8) -> bool {
     m.reserved_trackbits(tile) & tracks != 0
 }
 
@@ -45,7 +45,7 @@ fn has_block_signal_on_trackdir(m: &MapState, tile: TileIndex, td: u8) -> bool {
 }
 
 /// `HasPbsSignalOnTrackdir`.
-fn has_pbs_signal_on_trackdir(m: &MapState, tile: TileIndex, td: u8) -> bool {
+pub(crate) fn has_pbs_signal_on_trackdir(m: &MapState, tile: TileIndex, td: u8) -> bool {
     m.is_tile_type(tile, TileType::Railway) && m.has_signal_on_trackdir(tile, td) && is_pbs_signal(m.signal_type(tile, td & 7))
 }
 
@@ -209,7 +209,7 @@ fn set_track_reservation(m: &mut MapState, tile: TileIndex, bits: u8) {
 }
 
 /// Mark a tile whose reservation changed, when reservations are shown.
-fn mark_reservation_dirty(m: &MapState, tile: TileIndex) {
+pub(crate) fn mark_reservation_dirty(m: &MapState, tile: TileIndex) {
     let show = host().show_track_reservation;
     if !show.is_null() && unsafe { *show } {
         if m.is_bridge_tile(tile) {

@@ -19,6 +19,7 @@ use crate::vehicle::tile_hash;
 use std::ffi::c_void;
 
 pub mod pbs;
+pub mod reserve;
 pub mod signal;
 
 /// What the railway code needs from C++, set once at start-up.

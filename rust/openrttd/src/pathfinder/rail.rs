@@ -257,8 +257,10 @@ impl MapState {
 pub enum FollowError {
     /// Incompatible rail type (`ErrorCode::RailRoadType`).
     RailType,
-    /// Any other reason: no way, 90 degree turn, reserved.
+    /// No way on (`ErrorCode::NoWay`): no reachable track, wrong side of a depot, tunnel or bridge, other owner.
     Other,
+    /// Only 90 degree turns left (`ErrorCode::SharpTurn`).
+    SharpTurn,
 }
 
 /// The result of a successful rail follow.
@@ -269,6 +271,8 @@ pub struct RailFollowed {
     pub new_td_bits: u16,
     pub exitdir: u8,
     pub is_station: bool,
+    pub is_tunnel: bool,
+    pub is_bridge: bool,
     pub tiles_skipped: u32,
 }
 
@@ -313,6 +317,8 @@ impl RailFollower<'_> {
                     new_td_bits: 1 << reverse_trackdir(old_td),
                     exitdir: depot_dir,
                     is_station: false,
+                    is_tunnel: false,
+                    is_bridge: false,
                     tiles_skipped: 0,
                 });
             }
@@ -378,10 +384,10 @@ impl RailFollower<'_> {
         if self.turn_90deg_disallowed(m.tile_rail_type(old_tile), m.tile_rail_type(new_tile), !self.allow_90deg) {
             new_td_bits &= !crosses_trackdirs(old_td);
             if new_td_bits == 0 {
-                return Err(FollowError::Other);
+                return Err(FollowError::SharpTurn);
             }
         }
-        Ok(RailFollowed { old_tile, new_tile, new_td_bits, exitdir, is_station, tiles_skipped })
+        Ok(RailFollowed { old_tile, new_tile, new_td_bits, exitdir, is_station, is_tunnel, is_bridge, tiles_skipped })
     }
 
     /// `MaskReservedTracks`: remove the reserved trackdirs and those crossing a reservation; false when none
