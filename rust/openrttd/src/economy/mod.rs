@@ -9,6 +9,7 @@
 
 //! Port of the economy code (`src/economy.cpp`).
 
+pub mod company;
 pub mod income;
 pub mod prices;
 pub mod score;

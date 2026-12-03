@@ -472,33 +472,21 @@ static void CompanyCheckBankrupt(Company *c)
 	/* If "Infinite money" setting is on, companies should not go bankrupt. */
 	if (_settings_game.difficulty.infinite_money) return;
 
-	/*  If the company has money again, it does not go bankrupt */
-	if (c->money - c->current_loan >= -c->GetMaxLoan()) {
-		int previous_months_of_bankruptcy = CeilDiv(c->months_of_bankruptcy, 3);
-		c->months_of_bankruptcy = 0;
-		c->bankrupt_asked = CompanyMask{};
-		if (previous_months_of_bankruptcy != 0) CompanyAdminUpdate(c);
-		return;
-	}
+	/* The state of the bankruptcy is computed in Rust: rust/openrttd/src/economy/company.rs. */
+	RttdBankruptStep step = rttd_company_bankrupt_step(false, c->money.base(), c->current_loan.base(), c->GetMaxLoan().base(), &c->months_of_bankruptcy);
+	switch (step.action) {
+		/* The company has money again */
+		case 1:
+			c->bankrupt_asked = CompanyMask{};
+			if (step.admin_update) CompanyAdminUpdate(c);
+			return;
 
-	c->months_of_bankruptcy++;
-
-	switch (c->months_of_bankruptcy) {
 		/* All the boring cases (months) with a bad balance where no action is taken */
 		case 0:
-		case 1:
-		case 2:
-		case 3:
-
-		case 5:
-		case 6:
-
-		case 8:
-		case 9:
 			break;
 
 		/* Warn about bankruptcy after 3 months */
-		case 4: {
+		case 2: {
 			auto cni = std::make_unique<CompanyNewsInformation>(STR_NEWS_COMPANY_IN_TROUBLE_TITLE, c);
 			EncodedString headline = GetEncodedString(STR_NEWS_COMPANY_IN_TROUBLE_DESCRIPTION, cni->company_name);
 			AddCompanyNewsItem(std::move(headline), std::move(cni));
@@ -508,7 +496,7 @@ static void CompanyCheckBankrupt(Company *c)
 		}
 
 		/* Offer company for sale after 6 months */
-		case 7: {
+		case 3: {
 			/* Don't consider the loan */
 			Money val = CalculateCompanyValue(c, false);
 
@@ -523,8 +511,7 @@ static void CompanyCheckBankrupt(Company *c)
 
 		/* Bankrupt company after 6 months (if the company has no value) or latest
 		 * after 9 months (if it still had value after 6 months) */
-		default:
-		case 10: {
+		default: {
 			if (!_networking && _local_company == c->index) {
 				/* If we are in singleplayer mode, leave the company playing. Eg. there
 				 * is no THE-END, otherwise mark the client as spectator to make sure
@@ -551,7 +538,7 @@ static void CompanyCheckBankrupt(Company *c)
 		}
 	}
 
-	if (CeilDiv(c->months_of_bankruptcy, 3) != CeilDiv(c->months_of_bankruptcy - 1, 3)) CompanyAdminUpdate(c);
+	if (step.admin_update) CompanyAdminUpdate(c);
 }
 
 /**
@@ -569,20 +556,22 @@ static void CompaniesGenStatistics()
 	if (_settings_game.economy.infrastructure_maintenance) {
 		/* Improved monthly infrastructure costs. */
 		for (const Company *c : Company::Iterate()) {
-			CommandCost cost(ExpensesType::Property);
-			uint32_t rail_total = c->infrastructure.GetRailTotal();
-			for (RailType rt : EnumRange(RAILTYPE_END)) {
-				if (c->infrastructure.rail[rt] != 0) cost.AddCost(RailMaintenanceCost(rt, c->infrastructure.rail[rt], rail_total));
-			}
-			cost.AddCost(SignalMaintenanceCost(c->infrastructure.signal));
-			uint32_t road_total = c->infrastructure.GetRoadTotal();
-			uint32_t tram_total = c->infrastructure.GetTramTotal();
+			/* The costs are computed in Rust: rust/openrttd/src/economy/company.rs. */
+			std::array<uint16_t, RAILTYPE_END> rail_multipliers;
+			for (RailType rt : EnumRange(RAILTYPE_END)) rail_multipliers[rt] = GetRailTypeInfo(rt)->maintenance_multiplier;
+			std::array<uint16_t, ROADTYPE_END> road_multipliers;
+			uint64_t road_is_road = 0;
 			for (RoadType rt : EnumRange(ROADTYPE_END)) {
-				if (c->infrastructure.road[rt] != 0) cost.AddCost(RoadMaintenanceCost(rt, c->infrastructure.road[rt], RoadTypeIsRoad(rt) ? road_total : tram_total));
+				road_multipliers[rt] = GetRoadTypeInfo(rt)->maintenance_multiplier;
+				if (RoadTypeIsRoad(rt)) road_is_road |= uint64_t{1} << rt;
 			}
-			cost.AddCost(CanalMaintenanceCost(c->infrastructure.water));
-			cost.AddCost(StationMaintenanceCost(c->infrastructure.station));
-			cost.AddCost(AirportMaintenanceCost(c->index));
+			RttdMaintenanceInput input{
+				c->infrastructure.rail.data(), c->infrastructure.road.data(), c->infrastructure.signal, c->infrastructure.water, c->infrastructure.station,
+				rail_multipliers.data(), road_multipliers.data(), road_is_road, RAILTYPE_END, ROADTYPE_END,
+				_price[Price::InfrastructureRail].base(), _price[Price::InfrastructureRoad].base(), _price[Price::InfrastructureWater].base(),
+				_price[Price::InfrastructureStation].base(), AirportMaintenanceCost(c->index).base(),
+			};
+			CommandCost cost(ExpensesType::Property, rttd_company_maintenance(&input));
 
 			SubtractMoneyFromCompany(c->index, cost);
 		}
@@ -592,12 +581,9 @@ static void CompaniesGenStatistics()
 	if (!HasBit(1 << 0 | 1 << 3 | 1 << 6 | 1 << 9, TimerGameEconomy::month)) return;
 
 	for (Company *c : Company::Iterate()) {
-		/* Drop the oldest history off the end */
-		std::copy_backward(c->old_economy.data(), c->old_economy.data() + MAX_HISTORY_QUARTERS - 1, c->old_economy.data() + MAX_HISTORY_QUARTERS);
-		c->old_economy[0] = c->cur_economy;
-		c->cur_economy = {};
-
-		if (c->num_valid_stat_ent != MAX_HISTORY_QUARTERS) c->num_valid_stat_ent++;
+		/* Drop the oldest history off the end; in Rust: rust/openrttd/src/economy/company.rs. */
+		rttd_company_quarter_rollover(reinterpret_cast<RttdCompanyEconomyEntry (*)[MAX_HISTORY_QUARTERS]>(c->old_economy.data()),
+				reinterpret_cast<RttdCompanyEconomyEntry *>(&c->cur_economy), &c->num_valid_stat_ent);
 
 		UpdateCompanyRatingAndValue(c, true);
 		if (c->block_preview != 0) c->block_preview--;

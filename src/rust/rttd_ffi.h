@@ -746,4 +746,35 @@ extern "C" {
 	int32_t rttd_company_score(const RttdScoreInput *i, const RttdCompanyEconomyEntry *old_economy, size_t n, int64_t (*parts)[10]);
 }
 
+
+/* Monthly company statistics (rust/openrttd/src/economy/company.rs). */
+/** The infrastructure of a company and its maintenance prices (economy::company::MaintenanceInput). */
+struct RttdMaintenanceInput {
+	const uint32_t *rail;
+	const uint32_t *road;
+	uint32_t signal;
+	uint32_t water;
+	uint32_t station;
+	const uint16_t *rail_multipliers;
+	const uint16_t *road_multipliers;
+	uint64_t road_is_road;
+	uint32_t rail_types;
+	uint32_t road_types;
+	int64_t price_rail;
+	int64_t price_road;
+	int64_t price_water;
+	int64_t price_station;
+	int64_t airport;
+};
+/** A month of bankruptcy (economy::company::BankruptStep). */
+struct RttdBankruptStep {
+	uint8_t action;
+	bool admin_update;
+};
+extern "C" {
+	int64_t rttd_company_maintenance(const RttdMaintenanceInput *i);
+	RttdBankruptStep rttd_company_bankrupt_step(bool infinite_money, int64_t money, int64_t loan, int64_t max_loan, uint8_t *months);
+	void rttd_company_quarter_rollover(RttdCompanyEconomyEntry (*old)[24], RttdCompanyEconomyEntry *cur, uint8_t *num_valid);
+}
+
 #endif /* RTTD_FFI_H */
