@@ -13,5 +13,6 @@
 #![allow(clippy::deref_addrof)]
 
 pub mod build;
+pub mod fields;
 pub mod produce;
 pub mod production;

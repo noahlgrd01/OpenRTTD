@@ -955,4 +955,18 @@ extern "C" {
 	uint32_t rttd_town_statue_position(const uint32_t *tiles, size_t n, void *ctx, bool (*can_clear)(void *ctx, uint32_t tile));
 }
 
+
+/* Farm fields (rust/openrttd/src/industry/fields.rs). */
+/** The environment of the farm fields (industry::fields::FieldEnv). */
+struct RttdFieldEnv {
+	uint8_t landscape;
+	uint8_t snow_line;
+	bool freeform_edges;
+	void (*mark_dirty)(uint32_t tile);
+};
+extern "C" {
+	void rttd_plant_farm_field(uint32_t tile, uint16_t industry, const RttdFieldEnv *env, struct Randomizer *random);
+	void rttd_plant_random_farm_field(uint32_t location, uint16_t w, uint16_t h, uint16_t industry, const RttdFieldEnv *env, struct Randomizer *random);
+}
+
 #endif /* RTTD_FFI_H */

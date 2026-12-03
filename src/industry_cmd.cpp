@@ -981,121 +981,17 @@ bool IsTileForestIndustry(TileIndex tile)
 	return std::any_of(std::begin(ind->produced), std::end(ind->produced), [](const auto &p) { return IsValidCargoType(p.cargo) && CargoSpec::Get(p.cargo)->label == CT_WOOD; });
 }
 
-static const uint8_t _plantfarmfield_type[] = {1, 1, 1, 1, 1, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6};
+/* The farm fields are planted in Rust: rust/openrttd/src/industry/fields.rs. */
 
 /**
- * Check whether the tile can be replaced by a farm field.
- * @param tile The tile to investigate.
- * @param allow_fields Can we replace an existing field?
- * @param allow_rough Can we build on rough tiles? (clear or trees)
- * @return true if the tile can become a farm field
+ * Plant a farm field at a random place around an industry.
+ * @param i The industry.
  */
-static bool IsSuitableForFarmField(TileIndex tile, bool allow_fields, bool allow_rough)
-{
-	switch (GetTileType(tile)) {
-		case TileType::Clear:
-			if (IsSnowTile(tile)) return false;
-			switch (GetClearGround(tile)) {
-				case ClearGround::Desert: return false;
-				case ClearGround::Rough: return allow_rough;
-				case ClearGround::Fields: return allow_fields;
-				default: return true;
-			}
-		case TileType::Trees: return GetTreeGround(tile) != TreeGround::Shore && (allow_rough || GetTreeGround(tile) != TreeGround::Rough);
-		default:       return false;
-	}
-}
-
-/**
- * Build farm field fence
- * @param tile the tile to position the fence on
- * @param size the size of the field being planted in tiles
- * @param type type of fence to set
- * @param side the side of the tile to attempt placement
- */
-static void SetupFarmFieldFence(TileIndex tile, int size, uint8_t type, DiagDirection side)
-{
-	TileIndexDiff diff = TileOffsByAxis(OtherAxis(DiagDirToAxis(side)));
-	TileIndexDiff neighbour_diff = TileOffsByDiagDir(side);
-
-	do {
-		tile = Map::WrapToMap(tile);
-
-		if (IsTileType(tile, TileType::Clear) && IsClearGround(tile, ClearGround::Fields)) {
-			TileIndex neighbour = tile + neighbour_diff;
-			if (!IsTileType(neighbour, TileType::Clear) || !IsClearGround(neighbour, ClearGround::Fields) || GetFence(neighbour, ReverseDiagDir(side)) == 0) {
-				/* Add fence as long as neighbouring tile does not already have a fence in the same position. */
-				uint8_t or_ = type;
-
-				if (or_ == 1 && Chance16(1, 7)) or_ = 2;
-
-				SetFence(tile, side, or_);
-			}
-		}
-
-		tile += diff;
-	} while (--size);
-}
-
-static void PlantFarmField(TileIndex tile, IndustryID industry)
-{
-	if (_settings_game.game_creation.landscape == LandscapeType::Arctic) {
-		if (GetTileZ(tile) + 2 >= GetSnowLine()) return;
-	}
-
-	/* determine field size */
-	uint32_t r = (Random() & 0x303) + 0x404;
-	if (_settings_game.game_creation.landscape == LandscapeType::Arctic) r += 0x404;
-	uint size_x = GB(r, 0, 8);
-	uint size_y = GB(r, 8, 8);
-
-	TileArea ta(tile - TileDiffXY(std::min(TileX(tile), size_x / 2), std::min(TileY(tile), size_y / 2)), size_x, size_y);
-	ta.ClampToMap();
-
-	if (ta.w == 0 || ta.h == 0) return;
-
-	/* check the amount of bad tiles */
-	int count = 0;
-	for (TileIndex cur_tile : ta) {
-		assert(cur_tile < Map::Size());
-		count += IsSuitableForFarmField(cur_tile, false, false);
-	}
-	if (count * 2 < ta.w * ta.h) return;
-
-	/* determine type of field */
-	r = Random();
-	uint counter = GB(r, 5, 3);
-	uint field_type = GB(r, 8, 8) * 9 >> 8;
-
-	/* make field */
-	for (TileIndex cur_tile : ta) {
-		assert(cur_tile < Map::Size());
-		if (IsSuitableForFarmField(cur_tile, true, true)) {
-			MakeField(cur_tile, field_type, industry);
-			SetClearCounter(cur_tile, counter);
-			MarkTileDirtyByTile(cur_tile);
-		}
-	}
-
-	int type = 3;
-	if (_settings_game.game_creation.landscape != LandscapeType::Arctic && _settings_game.game_creation.landscape != LandscapeType::Tropic) {
-		type = _plantfarmfield_type[Random() & 0xF];
-	}
-
-	SetupFarmFieldFence(ta.tile, ta.h, type, DiagDirection::NE);
-	SetupFarmFieldFence(ta.tile, ta.w, type, DiagDirection::NW);
-	SetupFarmFieldFence(ta.tile + TileDiffXY(ta.w - 1, 0), ta.h, type, DiagDirection::SW);
-	SetupFarmFieldFence(ta.tile + TileDiffXY(0, ta.h - 1), ta.w, type, DiagDirection::SE);
-}
-
 void PlantRandomFarmField(const Industry *i)
 {
-	int x = i->location.w / 2 + Random() % 31 - 16;
-	int y = i->location.h / 2 + Random() % 31 - 16;
-
-	TileIndex tile = TileAddWrap(i->location.tile, x, y);
-
-	if (tile != INVALID_TILE) PlantFarmField(tile, i->index);
+	RttdFieldEnv env{to_underlying(_settings_game.game_creation.landscape), static_cast<uint8_t>(GetSnowLine()), _settings_game.construction.freeform_edges,
+			[](uint32_t tile) { MarkTileDirtyByTile(TileIndex{tile}); }};
+	rttd_plant_random_farm_field(i->location.tile.base(), i->location.w, i->location.h, i->index.base(), &env, &_random);
 }
 
 /**
