@@ -92,6 +92,8 @@ const EnumIndexArray<ScoreInfo, ScoreID, ScoreID::End> _score_info = {
 
 TypedIndexContainer<std::array<EnumIndexArray<int64_t, ScoreID, ScoreID::End>, MAX_COMPANIES>, CompanyID> _score_part;
 Economy _economy;
+static_assert(sizeof(Economy) == 56 && offsetof(Economy, fluct) == 8 && offsetof(Economy, infl_amount_pr) == 12 && offsetof(Economy, industry_daily_change_counter) == 16 &&
+		offsetof(Economy, inflation_prices) == 24 && offsetof(Economy, old_max_loan_unround_fract) == 48);
 Prices _price;
 static PriceMultipliers _price_base_multiplier;
 
@@ -685,37 +687,8 @@ static void CompaniesGenStatistics()
  */
 bool AddInflation(bool check_year)
 {
-	/* The cargo payment inflation differs from the normal inflation, so the
-	 * relative amount of money you make with a transport decreases slowly over
-	 * the 170 years. After a few hundred years we reach a level in which the
-	 * games will become unplayable as the maximum income will be less than
-	 * the minimum running cost.
-	 *
-	 * Furthermore there are a lot of inflation related overflows all over the
-	 * place. Solving them is hardly possible because inflation will always
-	 * reach the overflow threshold some day. So we'll just perform the
-	 * inflation mechanism during the first 170 years (the amount of years that
-	 * one had in the original TTD) and stop doing the inflation after that
-	 * because it only causes problems that can't be solved nicely and the
-	 * inflation doesn't add anything after that either; it even makes playing
-	 * it impossible due to the diverging cost and income rates.
-	 */
-	if (check_year && (TimerGameCalendar::year < CalendarTime::ORIGINAL_BASE_YEAR || TimerGameCalendar::year >= CalendarTime::ORIGINAL_MAX_YEAR)) return true;
-
-	if (_economy.inflation_prices == MAX_INFLATION || _economy.inflation_payment == MAX_INFLATION) return true;
-
-	/* Approximation for (100 + infl_amount)% ** (1 / 12) - 100%
-	 * scaled by 65536
-	 * 12 -> months per year
-	 * This is only a good approximation for small values
-	 */
-	_economy.inflation_prices  += (_economy.inflation_prices  * _economy.infl_amount    * 54) >> 16;
-	_economy.inflation_payment += (_economy.inflation_payment * _economy.infl_amount_pr * 54) >> 16;
-
-	if (_economy.inflation_prices > MAX_INFLATION) _economy.inflation_prices = MAX_INFLATION;
-	if (_economy.inflation_payment > MAX_INFLATION) _economy.inflation_payment = MAX_INFLATION;
-
-	return false;
+	/* The inflation is computed in Rust: rust/openrttd/src/economy/prices.rs. */
+	return rttd_economy_add_inflation(reinterpret_cast<RttdEconomy *>(&_economy), check_year, TimerGameCalendar::year.base());
 }
 
 /**
@@ -723,57 +696,11 @@ bool AddInflation(bool check_year)
  */
 void RecomputePrices()
 {
-	/* Setup maximum loan as a rounded down multiple of LOAN_INTERVAL. */
-	_economy.max_loan = ClampTo<int64_t>(((uint64_t)_settings_game.difficulty.max_loan * _economy.inflation_prices >> 16) / LOAN_INTERVAL * LOAN_INTERVAL);
-
-	/* Setup price bases */
-	for (Price i : EnumRange(Price::End)) {
-		Money price = _price_base_specs[i].start_price;
-
-		/* Apply difficulty settings */
-		uint mod = 1;
-		switch (_price_base_specs[i].category) {
-			case PriceCategory::Running:
-				mod = _settings_game.difficulty.vehicle_costs;
-				break;
-
-			case PriceCategory::Construction:
-				mod = _settings_game.difficulty.construction_cost;
-				break;
-
-			default: break;
-		}
-		switch (mod) {
-			case 0: price *= 6; break;
-			case 1: price *= 8; break; // normalised to 1 below
-			case 2: price *= 9; break;
-			default: NOT_REACHED();
-		}
-
-		/* Apply inflation */
-		price *= ClampTo<int64_t>(_economy.inflation_prices);
-
-		/* Apply newgrf modifiers, remove fractional part of inflation, and normalise on medium difficulty. */
-		int shift = _price_base_multiplier[i] - 16 - 3;
-		if (shift >= 0) {
-			price <<= shift;
-		} else {
-			price >>= -shift;
-		}
-
-		/* Make sure the price does not get reduced to zero.
-		 * Zero breaks quite a few commands that use a zero
-		 * cost to see whether something got changed or not
-		 * and based on that cause an error. When the price
-		 * is zero that fails even when things are done. */
-		if (price == 0) {
-			price = Clamp(_price_base_specs[i].start_price, -1, 1);
-			/* No base price should be zero, but be sure. */
-			assert(price != 0);
-		}
-		/* Store value */
-		_price[i] = price;
-	}
+	/* The maximum loan and the prices are computed in Rust: rust/openrttd/src/economy/prices.rs. */
+	static_assert(sizeof(PriceBaseSpec) == 16 && sizeof(Money) == 8 && sizeof(_price_base_multiplier[Price::Begin]) == 1);
+	rttd_economy_recompute_prices(reinterpret_cast<RttdEconomy *>(&_economy), _settings_game.difficulty.max_loan, _settings_game.difficulty.vehicle_costs,
+			_settings_game.difficulty.construction_cost, reinterpret_cast<const RttdPriceBaseSpec *>(&_price_base_specs[Price::Begin]),
+			&_price_base_multiplier[Price::Begin], reinterpret_cast<int64_t *>(&_price[Price::Begin]), to_underlying(Price::End));
 
 	/* Setup cargo payment */
 	for (CargoSpec *cs : CargoSpec::Iterate()) {
@@ -791,53 +718,22 @@ void RecomputePrices()
 static void CompaniesPayInterest()
 {
 	for (const Company *c : Company::Iterate()) {
-		/* Over a year the paid interest should be "loan * interest percentage",
-		 * but... as that number is likely not dividable by 12 (pay each month),
-		 * one needs to account for that in the monthly fee calculations.
-		 *
-		 * To easily calculate what one should pay "this" month, you calculate
-		 * what (total) should have been paid up to this month and you subtract
-		 * whatever has been paid in the previous months. This will mean one month
-		 * it'll be a bit more and the other it'll be a bit less than the average
-		 * monthly fee, but on average it will be exact.
-		 *
-		 * In order to prevent cheating or abuse (just not paying interest by not
-		 * taking a loan) we make companies pay interest on negative cash as well,
-		 * except if infinite money is enabled.
-		 */
-		Money yearly_fee = c->current_loan * _economy.interest_rate / 100;
-		Money available_money = GetAvailableMoney(c->index);
-		if (available_money < 0) {
-			yearly_fee += -available_money * _economy.interest_rate / 100;
-		}
-		Money up_to_previous_month = yearly_fee * TimerGameEconomy::month / 12;
-		Money up_to_this_month = yearly_fee * (TimerGameEconomy::month + 1) / 12;
-
-		SubtractMoneyFromCompany(c->index, CommandCost(ExpensesType::LoanInterest, up_to_this_month - up_to_previous_month));
-
-		SubtractMoneyFromCompany(c->index, CommandCost(ExpensesType::Other, _price[Price::StationValue] >> 2));
+		/* The amounts are computed in Rust: rust/openrttd/src/economy/prices.rs. */
+		int64_t other;
+		Money fee = rttd_economy_interest(c->current_loan.base(), GetAvailableMoney(c->index).base(), _economy.interest_rate, TimerGameEconomy::month,
+				_price[Price::StationValue].base(), &other);
+		SubtractMoneyFromCompany(c->index, CommandCost(ExpensesType::LoanInterest, fee));
+		SubtractMoneyFromCompany(c->index, CommandCost(ExpensesType::Other, other));
 	}
 }
 
 static void HandleEconomyFluctuations()
 {
-	if (_settings_game.difficulty.economy != 0) {
-		/* When economy is Fluctuating, decrease counter */
-		_economy.fluct--;
-	} else if (EconomyIsInRecession()) {
-		/* When it's Steady and we are in recession, end it now */
-		_economy.fluct = -12;
-	} else {
-		/* No need to do anything else in other cases */
-		return;
-	}
-
-	if (_economy.fluct == 0) {
-		_economy.fluct = -(int)GB(Random(), 0, 2);
-		AddNewsItem(GetEncodedString(STR_NEWS_BEGIN_OF_RECESSION), NewsType::Economy, NewsStyle::Normal, {});
-	} else if (_economy.fluct == -12) {
-		_economy.fluct = GB(Random(), 0, 8) + 312;
-		AddNewsItem(GetEncodedString(STR_NEWS_END_OF_RECESSION), NewsType::Economy, NewsStyle::Normal, {});
+	/* The fluctuations are computed in Rust: rust/openrttd/src/economy/prices.rs. */
+	switch (rttd_economy_fluctuations(reinterpret_cast<RttdEconomy *>(&_economy), _settings_game.difficulty.economy != 0, &_random)) {
+		case 1: AddNewsItem(GetEncodedString(STR_NEWS_BEGIN_OF_RECESSION), NewsType::Economy, NewsStyle::Normal, {}); break;
+		case 2: AddNewsItem(GetEncodedString(STR_NEWS_END_OF_RECESSION), NewsType::Economy, NewsStyle::Normal, {}); break;
+		default: break;
 	}
 }
 

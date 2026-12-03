@@ -719,4 +719,15 @@ extern "C" {
 	RttdExtendResult rttd_train_extend_reservation(uint8_t owner, uint64_t railtypes, uint64_t safe_railtypes, uint32_t tile, uint8_t trackdir, bool forbid_90deg);
 }
 
+
+/* General economy (rust/openrttd/src/economy/prices.rs). */
+struct RttdEconomy; ///< An Economy.
+struct RttdPriceBaseSpec; ///< A PriceBaseSpec.
+extern "C" {
+	bool rttd_economy_add_inflation(RttdEconomy *e, bool check_year, int32_t year);
+	void rttd_economy_recompute_prices(RttdEconomy *e, uint32_t max_loan, uint8_t vehicle_costs, uint8_t construction_cost, const RttdPriceBaseSpec *specs, const int8_t *multipliers, int64_t *prices, size_t n);
+	uint8_t rttd_economy_fluctuations(RttdEconomy *e, bool fluctuating, struct Randomizer *random);
+	int64_t rttd_economy_interest(int64_t loan, int64_t available_money, uint8_t interest_rate, uint8_t month, int64_t station_value, int64_t *other);
+}
+
 #endif /* RTTD_FFI_H */
