@@ -23,7 +23,14 @@ for seed in $SEEDS; do
 		d="$WORK/$seed-$b"; rm -rf "$d"; mkdir -p "$d/ai"
 		cp -r "$HERE/test_ai" "$d/ai/testai"
 		printf '[misc]\nsavegame_format = none\n[gui]\nautosave_on_exit = true\nautosave = off\n[difficulty]\nmax_no_competitors = 2\ncompetitors_interval = 1\n[ai_players]\ntestai =\ntestai =\n' > "$d/openttd.cfg"
-		if [ -n "${CFG_EXTRA:-}" ]; then printf "$CFG_EXTRA\n" >> "$d/openttd.cfg"; fi
+		if [ -n "${CFG_EXTRA:-}" ]; then
+			printf "$CFG_EXTRA\n" >> "$d/openttd.cfg"
+			# OpenTTD only reads the first group of a name: merge repeated sections into the first one.
+			awk '/^\[/ { sec = $0; if (!(sec in seen)) { seen[sec] = 1; order[++n] = sec } next }
+				{ body[sec] = body[sec] $0 "\n" }
+				END { for (i = 1; i <= n; i++) printf "%s\n%s", order[i], body[order[i]] }' "$d/openttd.cfg" > "$d/openttd.cfg.merged"
+			mv "$d/openttd.cfg.merged" "$d/openttd.cfg"
+		fi
 		(cd "$d" && "$bin" -x -c openttd.cfg -g -G "$seed" -v null:ticks="$TICKS" -s null -m null -d script=4 > run.log 2>&1)
 		grep -F "] [I] " "$d/run.log" | sed 's/.*\] \[I\] //' > "$d/ai.log"
 	done

@@ -473,6 +473,21 @@ function TestAI::BuildRailLine(i, j, cargo)
 	return true;
 }
 
+function TestAI::TownAction(town, n)
+{
+	if (town == null) return;
+	/* The most expensive actions first, so they are used whenever the company can afford them. */
+	local actions = [AITown.TOWN_ACTION_BUILD_STATUE, AITown.TOWN_ACTION_BUY_RIGHTS, AITown.TOWN_ACTION_FUND_BUILDINGS,
+			AITown.TOWN_ACTION_BRIBE, AITown.TOWN_ACTION_ROAD_REBUILD, AITown.TOWN_ACTION_ADVERTISE_LARGE,
+			AITown.TOWN_ACTION_ADVERTISE_MEDIUM, AITown.TOWN_ACTION_ADVERTISE_SMALL];
+	for (local k = 0; k < actions.len(); k++) {
+		local action = actions[(n + k) % actions.len()];
+		if (!AITown.IsActionAvailable(town, action)) continue;
+		if (!AITown.PerformTownAction(town, action)) Log("town action " + action + " failed: " + AIError.GetLastErrorString()); else Log("town action " + action + " done");
+		return;
+	}
+}
+
 function TestAI::Start()
 {
 	AICompany.SetName("TestAI");
@@ -501,6 +516,8 @@ function TestAI::Start()
 		round++;
 		AICompany.SetLoanAmount(AICompany.GetMaxLoanAmount());
 		if (rail_lines < 2 && rail_attempts < 40 && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 60000) RailLine();
+		/* Use the local authority actions of the biggest towns each round, before buying vehicles. */
+		TownAction(round % 2 == 0 ? first : second, round);
 		foreach (line in lines) {
 			if (line.vehicles.len() < line.max && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);
 		}
