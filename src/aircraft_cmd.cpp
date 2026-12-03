@@ -10,6 +10,7 @@
 #include "stdafx.h"
 #include "aircraft.h"
 #include "rust/rttd_vehicle.h"
+#include "rust/rttd_ffi.h"
 #include "landscape.h"
 #include "news_func.h"
 #include "newgrf_engine.h"
@@ -80,10 +81,6 @@ void Aircraft::UpdateDeltaXY()
 	}
 }
 
-static bool AirportMove(Aircraft *v, const AirportFTAClass *apc);
-static bool AirportHasBlock(Aircraft *v, const AirportFTAClass *apc);
-static bool AirportFindFreeTerminal(Aircraft *v, const AirportFTAClass *apc);
-static bool AirportFindFreeHelipad(Aircraft *v, const AirportFTAClass *apc);
 static void CrashAirplane(Aircraft *v);
 
 static const SpriteID _aircraft_sprite[] = {
@@ -1405,380 +1402,6 @@ void AircraftLeaveHangar(Aircraft *v, Direction exit_dir)
 ///////////////////   AIRCRAFT MOVEMENT SCHEME  ////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////
 
-/** Aircraft arrives at the terminal. @copydoc AircraftStateHandler */
-static void AircraftEventHandler_EnterTerminal(Aircraft *v, const AirportFTAClass *apc)
-{
-	AircraftEntersTerminal(v);
-	v->state = apc->layout[v->pos].heading;
-}
-
-/** Aircraft arrived in an airport hangar. @copydoc AircraftStateHandler */
-static void AircraftEventHandler_EnterHangar(Aircraft *v, const AirportFTAClass *apc)
-{
-	VehicleEnterDepot(v);
-	v->state = apc->layout[v->pos].heading;
-}
-
-/** Handle aircraft movement/decision making in an airport hangar. @copydoc AircraftStateHandler */
-static void AircraftEventHandler_InHangar(Aircraft *v, const AirportFTAClass *apc)
-{
-	/* if we just arrived, execute EnterHangar first */
-	if (v->previous_pos != v->pos) {
-		AircraftEventHandler_EnterHangar(v, apc);
-		return;
-	}
-
-	/* if we were sent to the depot, stay there */
-	if (v->current_order.IsType(OT_GOTO_DEPOT) && v->vehstatus.Test(VehState::Stopped)) {
-		v->current_order.Free();
-		return;
-	}
-
-	/* Check if we should wait here for unbunching. */
-	if (v->IsWaitingForUnbunching()) return;
-
-	if (!v->current_order.IsType(OT_GOTO_STATION) &&
-			!v->current_order.IsType(OT_GOTO_DEPOT))
-		return;
-
-	/* We are leaving a hangar, but have to go to the exact same one; re-enter */
-	if (v->current_order.IsType(OT_GOTO_DEPOT) && v->current_order.GetDestination() == v->targetairport) {
-		VehicleEnterDepot(v);
-		return;
-	}
-
-	/* if the block of the next position is busy, stay put */
-	if (AirportHasBlock(v, apc)) return;
-
-	/* We are already at the target airport, we need to find a terminal */
-	if (v->current_order.GetDestination() == v->targetairport) {
-		/* FindFreeTerminal:
-		 * 1. Find a free terminal, 2. Occupy it, 3. Set the vehicle's state to that terminal */
-		if (v->subtype == AIR_HELICOPTER) {
-			if (!AirportFindFreeHelipad(v, apc)) return; // helicopter
-		} else {
-			if (!AirportFindFreeTerminal(v, apc)) return; // airplane
-		}
-	} else { // Else prepare for launch.
-		/* airplane goto state takeoff, helicopter to helitakeoff */
-		v->state = (v->subtype == AIR_HELICOPTER) ? HELITAKEOFF : TAKEOFF;
-	}
-	const Station *st = Station::GetByTile(v->tile);
-	AircraftLeaveHangar(v, st->airport.GetHangarExitDirection(v->tile));
-	AirportMove(v, apc);
-}
-
-/** At one of the Airport's Terminals. @copydoc AircraftStateHandler */
-static void AircraftEventHandler_AtTerminal(Aircraft *v, const AirportFTAClass *apc)
-{
-	/* if we just arrived, execute EnterTerminal first */
-	if (v->previous_pos != v->pos) {
-		AircraftEventHandler_EnterTerminal(v, apc);
-		/* on an airport with helipads, a helicopter will always land there
-		 * and get serviced at the same time - setting */
-		if (_settings_game.order.serviceathelipad) {
-			if (v->subtype == AIR_HELICOPTER && apc->num_helipads > 0) {
-				/* an excerpt of ServiceAircraft, without the invisibility stuff */
-				v->date_of_last_service = TimerGameEconomy::date;
-				v->date_of_last_service_newgrf = TimerGameCalendar::date;
-				v->breakdowns_since_last_service = 0;
-				v->reliability = v->GetEngine()->reliability;
-				SetWindowDirty(WindowClass::VehicleDetails, v->index);
-			}
-		}
-		return;
-	}
-
-	if (v->current_order.IsType(OT_NOTHING)) return;
-
-	/* if the block of the next position is busy, stay put */
-	if (AirportHasBlock(v, apc)) return;
-
-	/* airport-road is free. We either have to go to another airport, or to the hangar
-	 * ---> start moving */
-
-	bool go_to_hangar = false;
-	switch (v->current_order.GetType()) {
-		case OT_GOTO_STATION: // ready to fly to another airport
-			break;
-		case OT_GOTO_DEPOT:   // visit hangar for servicing, sale, etc.
-			go_to_hangar = v->current_order.GetDestination() == v->targetairport;
-			break;
-		case OT_CONDITIONAL:
-			/* In case of a conditional order we just have to wait a tick
-			 * longer, so the conditional order can actually be processed;
-			 * we should not clear the order as that makes us go nowhere. */
-			return;
-		default:  // orders have been deleted (no orders), goto depot and don't bother us
-			v->current_order.Free();
-			go_to_hangar = true;
-	}
-
-	if (go_to_hangar && Station::Get(v->targetairport)->airport.HasHangar()) {
-		v->state = HANGAR;
-	} else {
-		/* airplane goto state takeoff, helicopter to helitakeoff */
-		v->state = (v->subtype == AIR_HELICOPTER) ? HELITAKEOFF : TAKEOFF;
-	}
-	AirportMove(v, apc);
-}
-
-/** Aircraft is taking off (rolling). @copydoc AircraftStateHandler */
-static void AircraftEventHandler_TakeOff(Aircraft *v, [[maybe_unused]] const AirportFTAClass *apc)
-{
-	PlayAircraftSound(v); // play takeoffsound for airplanes
-	v->state = STARTTAKEOFF;
-}
-
-/** Aircraft is taking off (rotation). @copydoc AircraftStateHandler */
-static void AircraftEventHandler_StartTakeOff(Aircraft *v, [[maybe_unused]] const AirportFTAClass *apc)
-{
-	v->state = ENDTAKEOFF;
-	v->UpdateDeltaXY();
-}
-
-/** Aircraft has taken off. @copydoc AircraftStateHandler */
-static void AircraftEventHandler_EndTakeOff(Aircraft *v, [[maybe_unused]] const AirportFTAClass *apc)
-{
-	v->state = FLYING;
-	/* get the next position to go to, differs per airport */
-	AircraftNextAirportPos_and_Order(v);
-}
-
-/** Helicopter takes off. @copydoc AircraftStateHandler */
-static void AircraftEventHandler_HeliTakeOff(Aircraft *v, [[maybe_unused]] const AirportFTAClass *apc)
-{
-	v->state = FLYING;
-	v->UpdateDeltaXY();
-
-	/* get the next position to go to, differs per airport */
-	AircraftNextAirportPos_and_Order(v);
-
-	/* Send the helicopter to a hangar if needed for replacement */
-	if (v->NeedsAutomaticServicing()) {
-		AutoRestoreBackup cur_company(_current_company, v->owner);
-		Command<Commands::SendVehicleToDepot>::Do(DoCommandFlag::Execute, v->index, DepotCommandFlag::Service, {});
-	}
-}
-
-/** Aircraft is flying around. @copydoc AircraftStateHandler */
-static void AircraftEventHandler_Flying(Aircraft *v, const AirportFTAClass *apc)
-{
-	Station *st = Station::Get(v->targetairport);
-
-	/* Runway busy, not allowed to use this airstation or closed, circle. */
-	if (CanVehicleUseStation(v, st) && (st->owner == OWNER_NONE || st->owner == v->owner) && !st->airport.blocks.Test(AirportBlock::AirportClosed)) {
-		/* {32,FLYING,AirportBlock::Nothing,37}, {32,LANDING,N,33}, {32,HELILANDING,N,41},
-		 * if it is an airplane, look for LANDING, for helicopter HELILANDING
-		 * it is possible to choose from multiple landing runways, so loop until a free one is found */
-		uint8_t landingtype = (v->subtype == AIR_HELICOPTER) ? HELILANDING : LANDING;
-		uint64_t blocks = st->airport.blocks.base();
-		if (rttd_airport_choose_landing(apc->rust, &v->pos, landingtype, &blocks)) {
-			/* The position is the runway taken (there may be several, all with heading LANDING), and its block is occupied. */
-			st->airport.blocks = AirportBlocks{blocks};
-			v->state = landingtype; // LANDING / HELILANDING
-			if (v->state == HELILANDING) v->flags.Set(VehicleAirFlag::HelicopterDirectDescent);
-			return;
-		}
-	}
-	v->state = FLYING;
-	v->pos = apc->layout[v->pos].next_position;
-}
-
-/** Aircraft is landing (touchdown). @copydoc AircraftStateHandler */
-static void AircraftEventHandler_Landing(Aircraft *v, [[maybe_unused]] const AirportFTAClass *apc)
-{
-	v->state = ENDLANDING;
-	AircraftLandAirplane(v);  // maybe crash airplane
-
-	/* check if the aircraft needs to be replaced or renewed and send it to a hangar if needed */
-	if (v->NeedsAutomaticServicing()) {
-		AutoRestoreBackup cur_company(_current_company, v->owner);
-		Command<Commands::SendVehicleToDepot>::Do(DoCommandFlag::Execute, v->index, DepotCommandFlag::Service, {});
-	}
-}
-
-/** Helicopter is starting to land. @copydoc AircraftStateHandler */
-static void AircraftEventHandler_HeliLanding(Aircraft *v, [[maybe_unused]] const AirportFTAClass *apc)
-{
-	v->state = HELIENDLANDING;
-	v->UpdateDeltaXY();
-}
-
-/** Aircraft is has landed. @copydoc AircraftStateHandler */
-static void AircraftEventHandler_EndLanding(Aircraft *v, const AirportFTAClass *apc)
-{
-	/* next block busy, don't do a thing, just wait */
-	if (AirportHasBlock(v, apc)) return;
-
-	/* if going to terminal (OT_GOTO_STATION) choose one
-	 * 1. in case all terminals are busy AirportFindFreeTerminal() returns false or
-	 * 2. not going for terminal (but depot, no order),
-	 * --> get out of the way to the hangar. */
-	if (v->current_order.IsType(OT_GOTO_STATION)) {
-		if (AirportFindFreeTerminal(v, apc)) return;
-	}
-	v->state = HANGAR;
-}
-
-/** Helicopter has landed. @copydoc AircraftStateHandler */
-static void AircraftEventHandler_HeliEndLanding(Aircraft *v, const AirportFTAClass *apc)
-{
-	/*  next block busy, don't do a thing, just wait */
-	if (AirportHasBlock(v, apc)) return;
-
-	/* if going to helipad (OT_GOTO_STATION) choose one. If airport doesn't have helipads, choose terminal
-	 * 1. in case all terminals/helipads are busy (AirportFindFreeHelipad() returns false) or
-	 * 2. not going for terminal (but depot, no order),
-	 * --> get out of the way to the hangar IF there are terminals on the airport.
-	 * --> else TAKEOFF
-	 * the reason behind this is that if an airport has a terminal, it also has a hangar. Airplanes
-	 * must go to a hangar. */
-	if (v->current_order.IsType(OT_GOTO_STATION)) {
-		if (AirportFindFreeHelipad(v, apc)) return;
-	}
-	v->state = Station::Get(v->targetairport)->airport.HasHangar() ? HANGAR : HELITAKEOFF;
-}
-
-/**
- * Signature of the aircraft handler function.
- * @param v Aircraft to handle.
- * @param apc Airport state machine.
- */
-using AircraftStateHandler = void(Aircraft *v, const AirportFTAClass *apc);
-
-/** Array of handler functions for each target of the aircraft. */
-static AircraftStateHandler * const _aircraft_state_handlers[] = {
-	[](Aircraft *, const AirportFTAClass *) { NOT_REACHED(); }, // TO_ALL = 0
-	AircraftEventHandler_InHangar,       // HANGAR         =  1
-	AircraftEventHandler_AtTerminal,     // TERM1          =  2
-	AircraftEventHandler_AtTerminal,     // TERM2          =  3
-	AircraftEventHandler_AtTerminal,     // TERM3          =  4
-	AircraftEventHandler_AtTerminal,     // TERM4          =  5
-	AircraftEventHandler_AtTerminal,     // TERM5          =  6
-	AircraftEventHandler_AtTerminal,     // TERM6          =  7
-	AircraftEventHandler_AtTerminal,     // HELIPAD1       =  8
-	AircraftEventHandler_AtTerminal,     // HELIPAD2       =  9
-	AircraftEventHandler_TakeOff,        // TAKEOFF        = 10
-	AircraftEventHandler_StartTakeOff,   // STARTTAKEOFF   = 11
-	AircraftEventHandler_EndTakeOff,     // ENDTAKEOFF     = 12
-	AircraftEventHandler_HeliTakeOff,    // HELITAKEOFF    = 13
-	AircraftEventHandler_Flying,         // FLYING         = 14
-	AircraftEventHandler_Landing,        // LANDING        = 15
-	AircraftEventHandler_EndLanding,     // ENDLANDING     = 16
-	AircraftEventHandler_HeliLanding,    // HELILANDING    = 17
-	AircraftEventHandler_HeliEndLanding, // HELIENDLANDING = 18
-	AircraftEventHandler_AtTerminal,     // TERM7          = 19
-	AircraftEventHandler_AtTerminal,     // TERM8          = 20
-	AircraftEventHandler_AtTerminal,     // HELIPAD3       = 21
-};
-
-static void AirportClearBlock(const Aircraft *v, const AirportFTAClass *apc)
-{
-	/* we have left the previous block, and entered the new one. Free the previous block */
-	Station *st = Station::Get(v->targetairport);
-	uint64_t blocks = st->airport.blocks.base();
-	rttd_airport_clear_block(apc->rust, v->previous_pos, v->pos, &blocks);
-	st->airport.blocks = AirportBlocks{blocks};
-}
-
-static void AirportGoToNextPosition(Aircraft *v)
-{
-	/* if aircraft is not in position, wait until it is */
-	if (!AircraftController(v)) return;
-
-	const AirportFTAClass *apc = Station::Get(v->targetairport)->airport.GetFTA();
-
-	AirportClearBlock(v, apc);
-	AirportMove(v, apc); // move aircraft to next position
-}
-
-/* gets pos from vehicle and next orders */
-static bool AirportMove(Aircraft *v, const AirportFTAClass *apc)
-{
-	/* error handling */
-	if (v->pos >= apc->nofelements) {
-		Debug(Facility::Misc, Severity::Critical, "[Ap] position {} is not valid for current airport. Max position is {}", v->pos, apc->nofelements - 1);
-		assert(v->pos < apc->nofelements);
-	}
-
-	Station *st = Station::Get(v->targetairport);
-	uint64_t blocks = st->airport.blocks.base();
-	uint8_t prev_pos = v->pos; // location could be changed in state, so save it before-hand
-	RttdAirportMoveResult res = rttd_airport_move(apc->rust, &v->pos, &v->previous_pos, v->state, &blocks);
-	st->airport.blocks = AirportBlocks{blocks};
-	switch (res) {
-		case RttdAirportMoveResult::AtHeading: {
-			/* we have arrived in an important state (eg terminal, hangar, etc.) */
-			uint8_t prev_state = v->state;
-			_aircraft_state_handlers[v->state](v, apc);
-			if (v->state != FLYING) v->previous_pos = prev_pos;
-			if (v->state != prev_state || v->pos != prev_pos) UpdateAircraftCache(v);
-			return true;
-		}
-
-		case RttdAirportMoveResult::Moved:
-			UpdateAircraftCache(v);
-			return false;
-
-		case RttdAirportMoveResult::Blocked:
-			/* The next block is busy, wait until it is free. */
-			v->cur_speed = 0;
-			v->subspeed = 0;
-			return false;
-
-		default:
-			Debug(Facility::Misc, Severity::Critical, "[Ap] cannot move further on Airport! (pos {} state {}) for vehicle {}", v->pos, v->state, v->index);
-			NOT_REACHED();
-	}
-}
-
-/**
- * Checks whether the next block the aircraft wants to travel on is busy.
- * @param v The aircraft to consider.
- * @param apc The airport's state machine.
- * @return \c true iff the road ahead is busy, eg. you must wait before proceeding.
- */
-static bool AirportHasBlock(Aircraft *v, const AirportFTAClass *apc)
-{
-	if (rttd_airport_has_block(apc->rust, v->pos, Station::Get(v->targetairport)->airport.blocks.base())) {
-		v->cur_speed = 0;
-		v->subspeed = 0;
-		return true;
-	}
-	return false;
-}
-
-/**
- * Find a free terminal or helipad and assign it if available.
- * @param v Aircraft to handle.
- * @param apc Airport state machine.
- * @param helipad Look for a helipad (terminals when the airport has none).
- * @return Found a free terminal or helipad and assigned it.
- */
-static bool AirportFindFree(Aircraft *v, const AirportFTAClass *apc, bool helipad)
-{
-	Station *st = Station::Get(v->targetairport);
-	uint64_t blocks = st->airport.blocks.base();
-	uint8_t state = v->state;
-	if (!rttd_airport_find_free_terminal(apc->rust, v->pos, helipad, &state, &blocks)) return false;
-	v->state = state; // start moving to that terminal/helipad
-	st->airport.blocks = AirportBlocks{blocks}; // occupy terminal/helipad
-	return true;
-}
-
-/** Find a free terminal, and assign it if available. */
-static bool AirportFindFreeTerminal(Aircraft *v, const AirportFTAClass *apc)
-{
-	return AirportFindFree(v, apc, false);
-}
-
-/** Find a free helipad (or terminal when there are no helipads), and assign it if available. */
-static bool AirportFindFreeHelipad(Aircraft *v, const AirportFTAClass *apc)
-{
-	return AirportFindFree(v, apc, true);
-}
-
 /**
  * Handle the 'dest too far' flag and the corresponding news message for aircraft.
  * @param v The aircraft.
@@ -1813,26 +1436,63 @@ static void AircraftHandleDestTooFar(Aircraft *v, bool too_far)
  * @param loop How many times has this been called during this tick.
  * @return \c true iff another loop can take place, i.e. the vehicle still exists.
  */
-static bool AircraftEventHandler(Aircraft *v, int loop)
-{
-	if (v->vehstatus.Test(VehState::Crashed)) {
-		return HandleCrashedAircraft(v);
-	}
+/* The airport state handlers and the decisions of AircraftEventHandler are in Rust: rust/openrttd/src/vehicle/aircraft_states.rs. */
+static Aircraft *AV(void *v) { return static_cast<Aircraft *>(v); }
 
-	if (v->vehstatus.Test(VehState::Stopped)) return true;
-
-	v->HandleBreakdown();
-
-	HandleAircraftSmoke(v, loop != 0);
-	ProcessOrders(v);
-	v->HandleLoading(loop != 0);
-
-	if (v->current_order.IsType(OT_LOADING) || v->current_order.IsType(OT_LEAVESTATION)) return true;
-
-	if (v->state >= ENDTAKEOFF && v->state <= HELIENDLANDING) {
-		/* If we are flying, unconditionally clear the 'dest too far' state. */
-		AircraftHandleDestTooFar(v, false);
-	} else if (v->acache.cached_max_range_sqr != 0) {
+static const RttdAircraftStateHost _aircraft_state_host{
+	[](uint16_t st) -> const RttdAirportFta * { return Station::Get(StationID{st})->airport.GetFTA()->rust; },
+	[](uint16_t st) { return reinterpret_cast<uint64_t *>(&Station::Get(StationID{st})->airport.blocks); },
+	[](uint16_t st) { return Station::Get(StationID{st})->airport.HasHangar(); },
+	[](void *v) -> uint8_t { return AV(v)->current_order.GetType(); },
+	[](void *v) -> uint16_t { return AV(v)->current_order.GetDestination().base(); },
+	[](void *v) { AV(v)->current_order.Free(); },
+	[](void *v) { return AV(v)->vehstatus.Test(VehState::Stopped); },
+	[](void *v) { return AV(v)->vehstatus.Test(VehState::Crashed); },
+	[](void *v) { return AV(v)->IsWaitingForUnbunching(); },
+	[](void *v) { AircraftEntersTerminal(AV(v)); },
+	[](void *v) { VehicleEnterDepot(AV(v)); },
+	[](void *vp) {
+		/* An excerpt of ServiceAircraft, without the invisibility stuff. */
+		Aircraft *v = AV(vp);
+		v->date_of_last_service = TimerGameEconomy::date;
+		v->date_of_last_service_newgrf = TimerGameCalendar::date;
+		v->breakdowns_since_last_service = 0;
+		v->reliability = v->GetEngine()->reliability;
+		SetWindowDirty(WindowClass::VehicleDetails, v->index);
+	},
+	[](void *vp) {
+		Aircraft *v = AV(vp);
+		const Station *st = Station::GetByTile(v->tile);
+		AircraftLeaveHangar(v, st->airport.GetHangarExitDirection(v->tile));
+	},
+	[](void *v) { PlayAircraftSound(AV(v)); }, // play takeoffsound for airplanes
+	[](void *v) { AV(v)->UpdateDeltaXY(); },
+	[](void *v) { AircraftNextAirportPos_and_Order(AV(v)); },
+	[](void *vp) {
+		/* Check if the aircraft needs to be replaced or renewed and send it to a hangar if needed. */
+		Aircraft *v = AV(vp);
+		if (v->NeedsAutomaticServicing()) {
+			AutoRestoreBackup cur_company(_current_company, v->owner);
+			Command<Commands::SendVehicleToDepot>::Do(DoCommandFlag::Execute, v->index, DepotCommandFlag::Service, {});
+		}
+	},
+	[](void *vp) {
+		Aircraft *v = AV(vp);
+		Station *st = Station::Get(v->targetairport);
+		return CanVehicleUseStation(v, st) && (st->owner == OWNER_NONE || st->owner == v->owner) && !st->airport.blocks.Test(AirportBlock::AirportClosed);
+	},
+	[](void *v) { AircraftLandAirplane(AV(v)); }, // maybe crash airplane
+	[](void *v) { UpdateAircraftCache(AV(v)); },
+	[](void *v) { return AircraftController(AV(v)); },
+	[](void *v) { return HandleCrashedAircraft(AV(v)); },
+	[](void *v) { AV(v)->HandleBreakdown(); },
+	[](void *v, bool mode) { HandleAircraftSmoke(AV(v), mode); },
+	[](void *v) { ProcessOrders(AV(v)); },
+	[](void *v, bool mode) { AV(v)->HandleLoading(mode); },
+	[](void *v) { AircraftHandleDestTooFar(AV(v), false); },
+	[](void *vp) {
+		Aircraft *v = AV(vp);
+		if (v->acache.cached_max_range_sqr == 0) return;
 		/* Check the distance to the next destination. This code works because the target
 		 * airport is only updated after take off and not on the ground. */
 		Station *cur_st = Station::GetIfValid(v->targetairport);
@@ -1842,11 +1502,18 @@ static bool AircraftEventHandler(Aircraft *v, int loop)
 			uint dist = DistanceSquare(cur_st->airport.tile, next_st->airport.tile);
 			AircraftHandleDestTooFar(v, dist > v->acache.cached_max_range_sqr);
 		}
-	}
+	},
+	false,
+};
 
-	if (!v->flags.Test(VehicleAirFlag::DestinationTooFar)) AirportGoToNextPosition(v);
-
-	return true;
+static bool AircraftEventHandler(Aircraft *v, int loop)
+{
+	static_assert(sizeof(v->flags) == 1 && sizeof(v->targetairport) == 2 && sizeof(v->state) == 1);
+	RttdAircraftStateHost host = _aircraft_state_host;
+	host.service_at_helipad = _settings_game.order.serviceathelipad;
+	RttdAircraftView view{v, v->subtype, &v->state, &v->pos, &v->previous_pos, &v->cur_speed, &v->subspeed,
+			reinterpret_cast<uint8_t *>(&v->flags), reinterpret_cast<uint16_t *>(&v->targetairport)};
+	return rttd_aircraft_event_handler(&view, &host, loop != 0);
 }
 
 bool Aircraft::Tick()

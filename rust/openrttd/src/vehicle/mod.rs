@@ -10,6 +10,7 @@
 //! Port of the vehicle code.
 
 pub mod aircraft;
+pub mod aircraft_states;
 pub mod airport;
 pub mod breakdown;
 pub mod disaster;

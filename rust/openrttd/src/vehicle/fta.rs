@@ -87,6 +87,26 @@ impl Fta {
         self.start[pos as usize]
     }
 
+    /// The heading of the first choice of a position (`layout[pos].heading`).
+    pub fn heading(&self, pos: u8) -> u8 {
+        self.entries[self.head(pos)].heading
+    }
+
+    /// The next position of the first choice of a position (`layout[pos].next_position`).
+    pub fn next_position(&self, pos: u8) -> u8 {
+        self.entries[self.head(pos)].next_position
+    }
+
+    /// `num_helipads`.
+    pub fn num_helipads(&self) -> u8 {
+        self.num_helipads
+    }
+
+    /// `AirportHasBlock` for the first choice of a position.
+    pub fn has_block_at(&self, pos: u8, blocks: u64) -> bool {
+        self.has_block(pos, self.head(pos), blocks)
+    }
+
     /// Index of the next choice of the same position, if any.
     fn next(&self, idx: usize) -> Option<usize> {
         (idx + 1 < self.end[idx]).then_some(idx + 1)

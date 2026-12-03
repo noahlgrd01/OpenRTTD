@@ -1253,4 +1253,54 @@ extern "C" {
 	bool rttd_train_try_path_reserve(const RttdChooseTrain *t, const RttdChooseHost *h, bool mark_as_stuck, bool first_tile_okay);
 }
 
+
+/* Airport state handlers (rust/openrttd/src/vehicle/aircraft_states.rs). */
+/** An aircraft (vehicle::aircraft_states::AircraftView). */
+struct RttdAircraftView {
+	void *v;
+	uint8_t subtype;
+	uint8_t *state;
+	uint8_t *pos;
+	uint8_t *previous_pos;
+	uint16_t *cur_speed;
+	uint8_t *subspeed;
+	uint8_t *flags;
+	uint16_t *targetairport;
+};
+/** The C++ parts of the airport state handlers (vehicle::aircraft_states::AircraftStateHost). */
+struct RttdAircraftStateHost {
+	const struct RttdAirportFta *(*fta)(uint16_t station);
+	uint64_t *(*blocks)(uint16_t station);
+	bool (*has_hangar)(uint16_t station);
+	uint8_t (*order_type)(void *v);
+	uint16_t (*order_destination)(void *v);
+	void (*free_order)(void *v);
+	bool (*stopped)(void *v);
+	bool (*crashed)(void *v);
+	bool (*waiting_for_unbunching)(void *v);
+	void (*enters_terminal)(void *v);
+	void (*enter_depot)(void *v);
+	void (*helipad_service)(void *v);
+	void (*leave_hangar)(void *v);
+	void (*play_sound)(void *v);
+	void (*update_delta_xy)(void *v);
+	void (*next_airport_pos)(void *v);
+	void (*automatic_servicing)(void *v);
+	bool (*may_land)(void *v);
+	void (*land_airplane)(void *v);
+	void (*update_cache)(void *v);
+	bool (*controller)(void *v);
+	bool (*handle_crashed)(void *v);
+	void (*handle_breakdown)(void *v);
+	void (*smoke)(void *v, bool mode);
+	void (*process_orders)(void *v);
+	void (*handle_loading)(void *v, bool mode);
+	void (*clear_dest_too_far)(void *v);
+	void (*check_range)(void *v);
+	bool service_at_helipad;
+};
+extern "C" {
+	bool rttd_aircraft_event_handler(const RttdAircraftView *v, const RttdAircraftStateHost *h, bool mode);
+}
+
 #endif /* RTTD_FFI_H */
