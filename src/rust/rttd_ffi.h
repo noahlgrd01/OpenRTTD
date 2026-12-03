@@ -1303,4 +1303,31 @@ extern "C" {
 	bool rttd_aircraft_event_handler(const RttdAircraftView *v, const RttdAircraftStateHost *h, bool mode);
 }
 
+
+/* Catchment geometry of stations (rust/openrttd/src/station/catchment.rs). */
+/** The parts of a station that decide its catchment (station::catchment::CatchmentStation). */
+struct RttdCatchmentStation {
+	uint16_t index;
+	uint32_t spread_tile;
+	uint16_t spread_w;
+	uint16_t spread_h;
+	bool modified;
+	bool has_bus_stops;
+	bool has_truck_stops;
+	bool has_train_station;
+	bool has_ship_station;
+	bool has_airport;
+	uint8_t airport_catchment;
+};
+/** A tile area (station::catchment::Area). */
+struct RttdArea {
+	uint32_t tile;
+	uint16_t w;
+	uint16_t h;
+};
+extern "C" {
+	uint32_t rttd_station_catchment_radius(const RttdCatchmentStation *s);
+	RttdArea rttd_station_catchment(const RttdCatchmentStation *s, void *ctx, void (*add)(void *ctx, uint32_t tile));
+}
+
 #endif /* RTTD_FFI_H */

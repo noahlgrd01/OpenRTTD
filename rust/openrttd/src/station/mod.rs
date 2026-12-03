@@ -9,6 +9,7 @@
 
 //! Port of the station code.
 
+pub mod catchment;
 pub mod flows;
 pub mod links;
 pub mod loading;

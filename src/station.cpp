@@ -8,6 +8,7 @@
 /** @file station.cpp Implementation of the station base class. */
 
 #include "stdafx.h"
+#include "rust/rttd_ffi.h"
 #include "core/flatset_type.hpp"
 #include "company_func.h"
 #include "roadveh.h"
@@ -303,39 +304,18 @@ void Station::MarkTilesDirty(bool cargo_change) const
 	return length;
 }
 
+/* The catchment geometry is in Rust: rust/openrttd/src/station/catchment.rs. */
+
 /**
- * Get the catchment size of an individual station tile.
- * @param tile Station tile to get catchment size of.
- * @param st Associated station of station tile.
- * @pre IsTileType(tile, TileType::Station)
- * @return The catchment size of the station tile.
+ * The view of a station for the catchment geometry in Rust.
+ * @param st The station.
+ * @return The view.
  */
-static uint GetTileCatchmentRadius(TileIndex tile, const Station *st)
+static RttdCatchmentStation CatchmentView(const Station *st)
 {
-	assert(IsTileType(tile, TileType::Station));
-
-	if (_settings_game.station.modified_catchment) {
-		switch (GetStationType(tile)) {
-			case StationType::Rail:    return CA_TRAIN;
-			case StationType::Oilrig:  return CA_UNMODIFIED;
-			case StationType::Airport: return st->airport.GetSpec()->catchment;
-			case StationType::Truck:   return CA_TRUCK;
-			case StationType::Bus:     return CA_BUS;
-			case StationType::Dock:    return CA_DOCK;
-
-			default: NOT_REACHED();
-			case StationType::Buoy:
-			case StationType::RailWaypoint:
-			case StationType::RoadWaypoint: return CA_NONE;
-		}
-	} else {
-		switch (GetStationType(tile)) {
-			default:               return CA_UNMODIFIED;
-			case StationType::Buoy:
-			case StationType::RailWaypoint:
-			case StationType::RoadWaypoint: return CA_NONE;
-		}
-	}
+	return {st->index.base(), st->spread.tile.base(), st->spread.w, st->spread.h, _settings_game.station.modified_catchment,
+			st->bus_stops != nullptr, st->truck_stops != nullptr, !st->train_station.IsEmpty(), !st->ship_station.IsEmpty(), !st->airport.IsEmpty(),
+			st->airport.GetSpec()->catchment};
 }
 
 /**
@@ -344,21 +324,8 @@ static uint GetTileCatchmentRadius(TileIndex tile, const Station *st)
  */
 uint Station::GetCatchmentRadius() const
 {
-	uint ret = CA_NONE;
-
-	if (_settings_game.station.modified_catchment) {
-		if (this->bus_stops != nullptr) ret = std::max<uint>(ret, CA_BUS);
-		if (this->truck_stops != nullptr) ret = std::max<uint>(ret, CA_TRUCK);
-		if (!this->train_station.IsEmpty()) ret = std::max<uint>(ret, CA_TRAIN);
-		if (!this->ship_station.IsEmpty()) ret = std::max<uint>(ret, CA_DOCK);
-		if (!this->airport.IsEmpty()) ret = std::max<uint>(ret, this->airport.GetSpec()->catchment);
-	} else {
-		if (this->bus_stops != nullptr || this->truck_stops != nullptr || !this->train_station.IsEmpty() || !this->ship_station.IsEmpty() || !this->airport.IsEmpty()) {
-			ret = CA_UNMODIFIED;
-		}
-	}
-
-	return ret;
+	RttdCatchmentStation view = CatchmentView(this);
+	return rttd_station_catchment_radius(&view);
 }
 
 /**
@@ -471,19 +438,12 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 		return;
 	}
 
-	this->catchment_tiles.Initialize(TileArea{this->spread}.Expand(this->GetCatchmentRadius()));
-
-	/* Loop finding all station tiles */
-	for (TileIndex tile : this->spread) {
-		if (!IsTileType(tile, TileType::Station) || GetStationIndex(tile) != this->index) continue;
-
-		uint r = GetTileCatchmentRadius(tile, this);
-		if (r == CA_NONE) continue;
-
-		/* This tile sub-loop doesn't need to test any tiles, they are simply added to the catchment set. */
-		TileArea ta2 = TileArea(tile, 1, 1).Expand(r);
-		for (TileIndex tile2 : ta2) this->catchment_tiles.Add(tile2);
-	}
+	/* The area and the tiles of the catchment are computed in Rust. */
+	RttdCatchmentStation view = CatchmentView(this);
+	std::vector<TileIndex> tiles;
+	RttdArea area = rttd_station_catchment(&view, &tiles, [](void *ctx, uint32_t tile) { static_cast<std::vector<TileIndex> *>(ctx)->emplace_back(tile); });
+	this->catchment_tiles.Initialize(TileArea{TileIndex{area.tile}, area.w, area.h});
+	for (TileIndex tile : tiles) this->catchment_tiles.Add(tile);
 
 	/* Search catchment tiles for towns and industries */
 	for (TileIndex tile : this->catchment_tiles) {
