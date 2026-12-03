@@ -6,6 +6,7 @@ class TestAI extends AIController {
 	lines = null; ///< Array of tables {kind, depot, a, b, fa, fb, vehicles, engine, wagon, cargo, max}
 	rail_attempts = 0; ///< Number of tries to build a freight train line.
 	rail_lines = 0; ///< Number of freight train lines built.
+	rail_path = null; ///< The tiles of the first freight train line, for road exercises.
 	constructor() { lines = []; }
 }
 
@@ -468,9 +469,100 @@ function TestAI::BuildRailLine(i, j, cargo)
 	line.max = 3;
 	line.refit_a = AICargo.CT_AUTO_REFIT;
 	rail_lines++;
+	if (rail_path == null) rail_path = path;
 	Log("rail line " + AIIndustry.GetName(i) + " - " + AIIndustry.GetName(j) + " cargo " + AICargo.GetCargoLabel(cargo) + ": " + src + " " + dst + " depot " + depot + " length " + path.len());
 	AddVehicle(line);
 	return true;
+}
+
+/** Log the outcome of a road action. */
+function TestAI::RoadLog(what, ok)
+{
+	Log(what + (ok ? " done" : " failed: " + AIError.GetLastErrorString()));
+}
+
+/** Road building around the first rail line and the biggest town: level crossings, a road bridge, one-way roads
+ * and tram tracks, then back to roads. */
+function TestAI::RoadExercises(town)
+{
+	local dx = AIMap.GetTileIndex(1, 0), dy = AIMap.GetTileIndex(0, 1);
+	local bridge = null;
+	/* Level crossings over straight track of the rail line, then again over the crossing (already built). */
+	if (rail_path != null) {
+		local crossings = 0;
+		for (local k = 6; k < rail_path.len() - 6 && crossings < 2; k += 5) {
+			local t = rail_path[k];
+			local tracks = AIRail.GetRailTracks(t);
+			local perp = tracks == AIRail.RAILTRACK_NE_SW ? dy : tracks == AIRail.RAILTRACK_NW_SE ? dx : null;
+			if (perp == null) continue;
+			local ok = AIRoad.BuildRoad(t - perp, t + perp);
+			RoadLog("level crossing at " + t, ok);
+			if (ok) {
+				crossings++;
+				RoadLog("road over crossing at " + t, AIRoad.BuildRoad(t - perp, t + perp));
+				RoadLog("one-way over crossing at " + t, AIRoad.BuildOneWayRoad(t - perp, t + perp));
+			}
+		}
+		/* A road bridge over the line, with road built onto its heads (already built). */
+		for (local k = 9; k < rail_path.len() - 9 && bridge == null; k += 3) {
+			local t = rail_path[k];
+			local tracks = AIRail.GetRailTracks(t);
+			local perp = tracks == AIRail.RAILTRACK_NE_SW ? dy : tracks == AIRail.RAILTRACK_NW_SE ? dx : null;
+			if (perp == null) continue;
+			foreach (len in [2, 3]) {
+				local bridges = AIBridgeList_Length(2 * len + 1);
+				if (bridges.IsEmpty()) continue;
+				local ok = AIBridge.BuildBridge(AIVehicle.VT_ROAD, bridges.Begin(), t - len * perp, t + len * perp);
+				if (!ok) continue;
+				RoadLog("road bridge over " + t, true);
+				bridge = [t - len * perp, perp];
+				RoadLog("road onto bridge head", AIRoad.BuildRoad(t - (len + 1) * perp, t - len * perp));
+				RoadLog("road onto other head", AIRoad.BuildRoad(t + len * perp, t + (len + 1) * perp));
+				break;
+			}
+		}
+	}
+	if (town == null) return;
+	local loc = AITown.GetLocation(town);
+	/* A straight road outside the town made one-way, back and forth, then a junction on it. */
+	foreach (o in [[8, 0], [0, 8], [-8, 0], [0, -8], [10, 3], [3, 10]]) {
+		local a = loc + AIMap.GetTileIndex(o[0], o[1]);
+		local b = a + 4 * dx;
+		if (!AIRoad.BuildRoad(a, b)) continue;
+		RoadLog("road " + a + " - " + b, true);
+		RoadLog("one-way " + a + " - " + b, AIRoad.BuildOneWayRoad(a + dx, b - dx));
+		RoadLog("one-way back " + a + " - " + b, AIRoad.BuildOneWayRoad(a + dx, b - dx));
+		RoadLog("one-way again " + a + " - " + b, AIRoad.BuildOneWayRoad(a + dx, b - dx));
+		RoadLog("junction on one-way " + (a + 2 * dx), AIRoad.BuildRoad(a + 2 * dx, a + 2 * dx + dy));
+		RoadLog("road again " + a + " - " + b, AIRoad.BuildRoad(a, b));
+		break;
+	}
+	/* Tram tracks on the town roads, stubs first so trams can reverse, then extended; then on the bridge and the
+	 * level crossings. */
+	local trams = AIRoadTypeList(AIRoad.ROADTRAMTYPES_TRAM);
+	if (trams.IsEmpty()) { Log("no tram type"); return; }
+	AIRoad.SetCurrentRoadType(trams.Begin());
+	local n = 0;
+	foreach (t, _ in TilesAround(town, 4)) {
+		if (!AIRoad.IsRoadTile(t) || n >= 6) continue;
+		foreach (d in [dx, dy]) {
+			if (!AIRoad.IsRoadTile(t + d)) continue;
+			local ok = AIRoad.BuildRoad(t, t + d);
+			RoadLog("tram " + t + " - " + (t + d), ok);
+			if (ok) { n++; RoadLog("tram extended " + (t + d), AIRoad.BuildRoad(t + d, t + 2 * d)); }
+			break;
+		}
+	}
+	if (bridge != null) RoadLog("tram onto bridge", AIRoad.BuildRoad(bridge[0] - bridge[1], bridge[0]));
+	if (rail_path != null) {
+		for (local k = 6; k < rail_path.len() - 6; k += 5) {
+			local t = rail_path[k];
+			if (!AIRail.IsLevelCrossingTile(t)) continue;
+			local perp = AIRoad.IsRoadTile(t + dx) ? dx : dy;
+			RoadLog("tram over crossing " + t, AIRoad.BuildRoad(t - perp, t + perp));
+		}
+	}
+	AIRoad.SetCurrentRoadType(AIRoadTypeList(AIRoad.ROADTRAMTYPES_ROAD).Begin());
 }
 
 function TestAI::TownAction(town, n)
@@ -528,6 +620,7 @@ function TestAI::Start()
 		if (rail_lines < 2 && rail_attempts < 40 && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 60000) RailLine();
 		/* Use the local authority actions of the biggest towns each round, before buying vehicles. */
 		TownAction(round % 2 == 0 ? first : second, round);
+		if (round == 3) RoadExercises(first);
 		foreach (line in lines) {
 			if (line.vehicles.len() < line.max && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);
 		}

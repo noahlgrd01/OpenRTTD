@@ -13,6 +13,7 @@
 //! C++ executable. Every function exported to C++ lives in an `ffi` submodule and is prefixed
 //! with `rttd_`; its C declaration is in `src/rust/rttd_ffi.h` on the C++ side.
 
+pub mod command;
 pub mod core;
 pub mod economy;
 pub mod industry;

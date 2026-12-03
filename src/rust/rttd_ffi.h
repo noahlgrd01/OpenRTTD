@@ -1330,4 +1330,51 @@ extern "C" {
 	RttdArea rttd_station_catchment(const RttdCatchmentStation *s, void *ctx, void (*add)(void *ctx, uint32_t tile));
 }
 
+
+/* Construction commands (rust/openrttd/src/command). */
+/** The outcome of a command (command::CmdResult). */
+struct RttdCmdResult {
+	uint8_t status; ///< 0 success, 1 error of the context, 2 error message, 3 CMD_ERROR.
+	uint8_t error;
+	int64_t cost;
+};
+/** The parameters of building road (command::road::BuildRoad). */
+struct RttdBuildRoad {
+	uint32_t tile;
+	uint8_t pieces;
+	uint8_t rt;
+	bool tram;
+	uint8_t toggle_drd;
+	uint16_t town;
+	uint8_t company;
+	bool execute;
+	bool build_on_slopes;
+	bool crossing_with_competitor;
+	bool town_or_deity;
+	int64_t foundation_price;
+};
+/** The C++ parts of building road (command::road::BuildRoadHost). */
+struct RttdBuildRoadHost {
+	void *ctx;
+	bool (*check_ownership)(void *ctx, uint8_t owner, uint32_t tile);
+	bool (*check_tile_ownership)(void *ctx, uint32_t tile);
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	bool (*tunnel_bridge_free)(void *ctx, uint32_t tile, uint32_t end);
+	bool (*landscape_clear)(void *ctx, uint32_t tile, int64_t *cost);
+	bool (*convert_road)(void *ctx, uint32_t tile, uint8_t rt, int64_t *cost);
+	bool (*road_no_level_crossing)(uint8_t rt);
+	bool (*rail_no_level_crossings)(uint8_t railtype);
+	bool (*has_power_on_road)(uint8_t enginetype, uint8_t tiletype);
+	int64_t (*build_cost)(uint8_t rt);
+	uint8_t (*any_road_bits)(uint32_t tile, bool tram);
+	uint8_t (*drive_through_axis)(uint32_t tile);
+	void (*make_crossing)(uint32_t tile, uint8_t company, uint8_t road_axis, uint8_t rt, bool tram, uint16_t town);
+	void (*update_infrastructure)(uint8_t rt, uint8_t owner, uint32_t count);
+	void (*mark_dirty)(uint32_t tile);
+	void (*mark_bridge_dirty)(uint32_t tile);
+};
+extern "C" {
+	RttdCmdResult rttd_cmd_build_road(const RttdBuildRoad *p, const RttdBuildRoadHost *h);
+}
+
 #endif /* RTTD_FFI_H */
