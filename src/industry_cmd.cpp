@@ -531,26 +531,14 @@ static bool TransportIndustryGoods(TileIndex tile)
 {
 	Industry *i = Industry::GetByTile(tile);
 	const IndustrySpec *indspec = GetIndustrySpec(i->type);
-	bool moved_cargo = false;
 
-	for (auto &p : i->produced) {
-		uint cw = ClampTo<uint8_t>(p.waiting);
-		if (cw > indspec->minimal_cargo && IsValidCargoType(p.cargo)) {
-			p.waiting -= cw;
-
-			/* fluctuating economy? */
-			if (EconomyIsInRecession()) cw = (cw + 1) / 2;
-
-			p.history[THIS_MONTH].production += cw;
-
-			uint am = MoveGoodsToStation(p.cargo, cw, {i->index, SourceType::Industry}, i->stations_near, i->exclusive_consumer);
-			p.history[THIS_MONTH].transported += am;
-
-			moved_cargo |= (am != 0);
-		}
-	}
-
-	return moved_cargo;
+	/* The waiting cargo is moved in Rust: rust/openrttd/src/industry/produce.rs. */
+	static_assert(sizeof(Industry::ProducedCargo) == 250 && offsetof(Industry::ProducedCargo, waiting) == 2 && offsetof(Industry::ProducedCargo, history) == 6);
+	RttdIndustryCargoSink sink{i, [](void *ctx, uint8_t cargo, uint32_t amount) -> uint32_t {
+		Industry *ind = static_cast<Industry *>(ctx);
+		return MoveGoodsToStation(static_cast<CargoType>(cargo), amount, {ind->index, SourceType::Industry}, ind->stations_near, ind->exclusive_consumer);
+	}};
+	return rttd_industry_transport(reinterpret_cast<RttdProducedCargo *>(i->produced.data()), i->produced.size(), indspec->minimal_cargo, EconomyIsInRecession(), &sink);
 }
 
 static void AnimateSugarSieve(TileIndex tile)
@@ -1151,14 +1139,9 @@ static void ChopLumberMillTrees(Industry *i)
  */
 static void ProduceIndustryGoodsHelper(Industry *i, bool scale)
 {
-	for (auto &p : i->produced) {
-		if (!IsValidCargoType(p.cargo)) continue;
-
-		uint16_t amount = p.rate;
-		if (scale) amount = ScaleByCargoScale(amount, false);
-
-		p.waiting = ClampTo<uint16_t>(p.waiting + amount);
-	}
+	/* In Rust: rust/openrttd/src/industry/produce.rs. */
+	RttdCargoScale cargo_scale{_settings_game.economy.industry_cargo_scale, _game_mode == GameMode::Menu};
+	rttd_industry_produce(reinterpret_cast<RttdProducedCargo *>(i->produced.data()), i->produced.size(), scale, &cargo_scale, &_random);
 }
 
 static void ProduceIndustryGoods(Industry *i)

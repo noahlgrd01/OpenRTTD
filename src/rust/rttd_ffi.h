@@ -914,4 +914,18 @@ extern "C" {
 	void rttd_tile_loop_water(uint32_t tile, const RttdFloodHost *h);
 }
 
+
+/* Industry production (rust/openrttd/src/industry/produce.rs); RttdCargoScale is in economy_func.h. */
+struct RttdProducedCargo; ///< An Industry::ProducedCargo.
+struct RttdCargoScale;
+/** Where the cargo of an industry goes (industry::produce::IndustryCargoSink). */
+struct RttdIndustryCargoSink {
+	void *ctx;
+	uint32_t (*move_goods)(void *ctx, uint8_t cargo, uint32_t amount);
+};
+extern "C" {
+	void rttd_industry_produce(RttdProducedCargo *p, size_t n, bool scale, const RttdCargoScale *cargo_scale, struct Randomizer *random);
+	bool rttd_industry_transport(RttdProducedCargo *p, size_t n, uint8_t minimal_cargo, bool recession, const RttdIndustryCargoSink *sink);
+}
+
 #endif /* RTTD_FFI_H */
