@@ -1048,4 +1048,32 @@ extern "C" {
 	void rttd_tile_loop_town(uint32_t tile, const RttdTownTileHost *h, const RttdTownCargoSink *sink, struct Randomizer *random);
 }
 
+
+/* Effect vehicles (rust/openrttd/src/vehicle/effect.rs). */
+/** An effect vehicle (vehicle::effect::EffectView). */
+struct RttdEffectView {
+	void *v;
+	uint8_t subtype;
+	int32_t *x_pos;
+	int32_t *y_pos;
+	int32_t *z_pos;
+	uint8_t *progress;
+	uint16_t *animation_state;
+	uint8_t *animation_substate;
+	uint8_t *spritenum;
+	uint32_t *sprite;
+};
+/** The C++ parts of the effect vehicles (vehicle::effect::EffectHost). */
+struct RttdEffectHost {
+	void (*del)(void *v);
+	void (*update)(void *v);
+	void (*bubble_sound)(void *v, bool success);
+	bool (*is_bubble_catcher)(uint32_t tile);
+	void (*add_animated)(uint32_t tile);
+};
+extern "C" {
+	void rttd_effect_init(const RttdEffectView *v, struct Randomizer *random);
+	bool rttd_effect_tick(const RttdEffectView *v, const RttdEffectHost *h, struct Randomizer *random);
+}
+
 #endif /* RTTD_FFI_H */
