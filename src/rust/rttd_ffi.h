@@ -603,7 +603,12 @@ struct RttdTickHost {
 	RttdGoods *(*station_goods)(uint16_t station, uint8_t cargo);
 	void (*view_dirty)(uint16_t station, bool whole);
 	void (*delete_stale_links)(void *st);
-	bool (*big_tick)(void *st);
+	void (*delete_station)(void *st);
+	void (*watched_cargo)(void *st, uint64_t cargoes);
+	bool (*acceptance_around)(void *st, uint32_t *acceptance);
+	uint64_t (*passenger_cargoes)();
+	struct RttdLinkGraph *(*lg_graph)(uint16_t lg);
+	void (*acceptance_changed)(void *st, bool show_msg, uint64_t accepts, uint64_t rejects);
 	void (*animate)(void *st);
 	const bool *selectgoods;
 	const bool *cheat_rating;
@@ -614,6 +619,7 @@ struct RttdTickHost {
 extern "C" {
 	void rttd_station_tick_init(RttdTickHost h);
 	void rttd_station_tick(const RttdTickStation *st);
+	void rttd_station_update_acceptance(const RttdTickStation *st, bool show_msg);
 }
 
 

@@ -630,52 +630,13 @@ static std::pair<CargoArray, CargoTypes> GetAcceptanceAroundStation(const Statio
  * @param st Station to update
  * @param show_msg controls whether to display a message that acceptance was changed.
  */
+static RttdTickStation TickView(BaseStation *st);
+
 void UpdateStationAcceptance(Station *st, bool show_msg)
 {
-	/* old accepted goods types */
-	CargoTypes old_acc = GetAcceptanceMask(st);
-
-	/* And retrieve the acceptance. */
-	CargoArray acceptance{};
-	if (!st->spread.IsEmpty()) {
-		std::tie(acceptance, st->always_accepted) = GetAcceptanceAroundStation(st);
-	}
-
-	/* Adjust in case our station only accepts fewer kinds of goods */
-	for (CargoType cargo : EnumRange(NUM_CARGO)) {
-		uint amt = acceptance[cargo];
-
-		/* Make sure the station can accept the goods type. */
-		bool is_passengers = IsCargoInClass(cargo, CargoClass::Passengers);
-		if ((!is_passengers && !st->facilities.Any({StationFacility::Train, StationFacility::TruckStop, StationFacility::Airport, StationFacility::Dock})) ||
-				(is_passengers && !st->facilities.Any({StationFacility::Train, StationFacility::BusStop, StationFacility::Airport, StationFacility::Dock}))) {
-			amt = 0;
-		}
-
-		GoodsEntry &ge = st->goods[cargo];
-		ge.status.Set(GoodsEntry::State::Acceptance, amt >= 8);
-		if (LinkGraph::IsValidID(ge.link_graph)) {
-			(*LinkGraph::Get(ge.link_graph))[ge.node].SetDemand(amt / 8);
-		}
-	}
-
-	/* Only show a message in case the acceptance was actually changed. */
-	CargoTypes new_acc = GetAcceptanceMask(st);
-	if (old_acc == new_acc) return;
-
-	/* show a message to report that the acceptance was changed? */
-	if (show_msg && st->owner == _local_company && st->IsInUse()) {
-		/* Combine old and new masks to get changes */
-		CargoTypes accepts = new_acc & CargoTypes{old_acc}.Flip();
-		CargoTypes rejects = CargoTypes{new_acc}.Flip() & old_acc;
-
-		/* Show news message if there are any changes */
-		if (accepts.Any()) ShowRejectOrAcceptNews(st, accepts, false);
-		if (rejects.Any()) ShowRejectOrAcceptNews(st, rejects, true);
-	}
-
-	/* redraw the station view since acceptance changed */
-	SetWindowWidgetDirty(WindowClass::StationView, st->index, WID_SV_ACCEPT_RATING_LIST);
+	/* The update of the goods entries and link graph demands is in Rust: rust/openrttd/src/station/tick.rs. */
+	RttdTickStation view = TickView(st);
+	rttd_station_update_acceptance(&view, show_msg);
 }
 
 static void UpdateStationSignCoord(BaseStation *st)
@@ -3883,56 +3844,6 @@ static VehicleEnterTileStates VehicleEnterTile_Station(Vehicle *v, TileIndex til
 	return {};
 }
 
-/**
- * Run the watched cargo callback for all houses in the catchment area.
- * @param st Station.
- */
-void TriggerWatchedCargoCallbacks(Station *st)
-{
-	/* Collect cargoes accepted since the last big tick. */
-	CargoTypes cargoes{};
-	for (CargoType cargo_type : EnumRange(NUM_CARGO)) {
-		if (st->goods[cargo_type].status.Test(GoodsEntry::State::AcceptedBigtick)) cargoes.Set(cargo_type);
-	}
-
-	/* Anything to do? */
-	if (cargoes.None()) return;
-
-	/* Loop over all houses in the catchment. */
-	for (TileIndex tile : st->catchment_tiles) {
-		if (IsTileType(tile, TileType::House)) {
-			TriggerHouseAnimation_WatchedCargoAccepted(tile, cargoes);
-		}
-	}
-}
-
-/**
- * This function is called for each station once every 250 ticks.
- * Not all stations will get the tick at the same time.
- * @param st the station receiving the tick.
- * @return true if the station is still valid (wasn't deleted)
- */
-static bool StationHandleBigTick(BaseStation *st)
-{
-	if (!st->IsInUse()) {
-		if (++st->delete_ctr >= 8) delete st;
-		return false;
-	}
-
-	if (Station::IsExpected(st)) {
-		TriggerWatchedCargoCallbacks(Station::From(st));
-
-		for (GoodsEntry &ge : Station::From(st)->goods) {
-			ge.status.Reset(GoodsEntry::State::AcceptedBigtick);
-		}
-	}
-
-
-	if (!st->facilities.Test(StationFacility::Waypoint)) UpdateStationAcceptance(Station::From(st), true);
-
-	return true;
-}
-
 /* RerouteCargo, DeleteStaleLinks, IncreaseStats, MoveGoodsToStation and UpdateStationWaiting are in Rust:
  * rust/openrttd/src/station/links.rs. */
 
@@ -4155,7 +4066,52 @@ static const struct StationTickInit {
 				}
 			},
 			[](void *st) { DeleteStaleLinks(static_cast<Station *>(st)); },
-			[](void *st) { return StationHandleBigTick(static_cast<BaseStation *>(st)); },
+			[](void *st) { delete static_cast<BaseStation *>(st); },
+			[](void *s, uint64_t mask) {
+				/* TriggerWatchedCargoCallbacks: loop over all houses in the catchment. */
+				Station *st = static_cast<Station *>(s);
+				CargoTypes cargoes{mask};
+				for (TileIndex tile : st->catchment_tiles) {
+					if (IsTileType(tile, TileType::House)) {
+						TriggerHouseAnimation_WatchedCargoAccepted(tile, cargoes);
+					}
+				}
+			},
+			[](void *s, uint32_t *out) {
+				Station *st = static_cast<Station *>(s);
+				if (st->spread.IsEmpty()) return false;
+				/* GetAcceptanceAroundStation */
+				CargoArray acceptance{};
+				CargoTypes always_accepted{};
+				for (TileIndex tile : st->catchment_tiles) {
+					AddAcceptedCargo(tile, acceptance, always_accepted);
+				}
+				st->always_accepted = always_accepted;
+				for (CargoType cargo : EnumRange(NUM_CARGO)) out[cargo] = acceptance[cargo];
+				return true;
+			},
+			[]() -> uint64_t {
+				uint64_t mask = 0;
+				for (CargoType cargo : EnumRange(NUM_CARGO)) {
+					if (IsCargoInClass(cargo, CargoClass::Passengers)) mask |= uint64_t{1} << cargo;
+				}
+				return mask;
+			},
+			[](uint16_t id) -> RttdLinkGraph * {
+				LinkGraph *lg = LinkGraph::GetIfValid(id);
+				return lg == nullptr ? nullptr : lg->Rust();
+			},
+			[](void *s, bool show_msg, uint64_t accepts, uint64_t rejects) {
+				Station *st = static_cast<Station *>(s);
+				/* show a message to report that the acceptance was changed? */
+				if (show_msg && st->owner == _local_company && st->IsInUse()) {
+					/* Show news message if there are any changes */
+					if (accepts != 0) ShowRejectOrAcceptNews(st, CargoTypes{accepts}, false);
+					if (rejects != 0) ShowRejectOrAcceptNews(st, CargoTypes{rejects}, true);
+				}
+				/* redraw the station view since acceptance changed */
+				SetWindowWidgetDirty(WindowClass::StationView, st->index, WID_SV_ACCEPT_RATING_LIST);
+			},
 			[](void *s) {
 				BaseStation *st = static_cast<BaseStation *>(s);
 				TriggerStationAnimation(st, st->xy, StationAnimationTrigger::AcceptanceTick);
@@ -4170,22 +4126,32 @@ static const struct StationTickInit {
 	}
 } _station_tick_init;
 
+/**
+ * The view of a station for the periodic handling in Rust.
+ * @param st The station or waypoint.
+ * @return The view.
+ */
+static RttdTickStation TickView(BaseStation *st)
+{
+	Station *station = Station::IsExpected(st) ? Station::From(st) : nullptr;
+	return {
+		st, station != nullptr ? reinterpret_cast<RttdGoods *>(station->goods.data()) : nullptr,
+		reinterpret_cast<const uint8_t *>(&st->facilities), &st->delete_ctr,
+		station != nullptr ? &station->time_since_load : nullptr,
+		station != nullptr ? &station->time_since_unload : nullptr,
+		station != nullptr ? reinterpret_cast<const uint8_t *>(&station->last_vehicle_type) : nullptr,
+		st->index.base(),
+		station != nullptr && station->town != nullptr && Company::IsValidID(st->owner) && station->town->statues.Test(st->owner),
+	};
+}
+
 void OnTick_Station()
 {
 	if (_game_mode == GameMode::Editor) return;
 
 	/* The loop body (small tick and station rating, stale links, daily averages, big tick) is in Rust. */
 	for (BaseStation *st : BaseStation::Iterate()) {
-		Station *station = Station::IsExpected(st) ? Station::From(st) : nullptr;
-		RttdTickStation view{
-			st, station != nullptr ? reinterpret_cast<RttdGoods *>(station->goods.data()) : nullptr,
-			reinterpret_cast<const uint8_t *>(&st->facilities), &st->delete_ctr,
-			station != nullptr ? &station->time_since_load : nullptr,
-			station != nullptr ? &station->time_since_unload : nullptr,
-			station != nullptr ? reinterpret_cast<const uint8_t *>(&station->last_vehicle_type) : nullptr,
-			st->index.base(),
-			station != nullptr && Company::IsValidID(st->owner) && station->town->statues.Test(st->owner),
-		};
+		RttdTickStation view = TickView(st);
 		rttd_station_tick(&view);
 	}
 }

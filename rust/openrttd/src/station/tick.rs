@@ -8,9 +8,10 @@
  */
 
 //! Port of the periodic station handling of `src/station_cmd.cpp`: the per tick loop body of `OnTick_Station`,
-//! `StationHandleSmallTick`, `UpdateStationRating` and `TruncateCargo`. The big tick (deletion, acceptance and
-//! watched cargo), the removal of stale links, the animations, the NewGRF rating callback and redraws are C++
-//! callbacks.
+//! `StationHandleSmallTick`, `UpdateStationRating`, `TruncateCargo`, `StationHandleBigTick`,
+//! `UpdateStationAcceptance` and `GetAcceptanceMask`. Deleting stations, the acceptance of the tiles around a
+//! station, the watched cargo callbacks of houses, the removal of stale links, the animations, the NewGRF rating
+//! callback, news and redraws are C++ callbacks.
 
 #![allow(clippy::deref_addrof)]
 
@@ -36,12 +37,21 @@ const STATION_ACCEPTANCE_TICKS: u64 = 250;
 const STATION_LINKGRAPH_TICKS: u64 = 504;
 
 /// `GoodsEntry::State` bits.
+pub const GES_ACCEPTANCE: u8 = 1 << 0;
 pub const GES_RATING: u8 = 1 << 1;
 pub const GES_ACCEPTED_BIGTICK: u8 = 1 << 5;
 
 /// `StationFacility` bits.
 pub const FACIL_IN_USE: u8 = 0x1F;
 pub const FACIL_WAYPOINT: u8 = 1 << 7;
+
+/// `StationFacility` bits that can accept passengers, other cargo.
+const FACIL_ACCEPT_PASSENGERS: u8 = 1 << 0 | 1 << 2 | 1 << 3 | 1 << 4;
+const FACIL_ACCEPT_OTHER: u8 = 1 << 0 | 1 << 1 | 1 << 3 | 1 << 4;
+/// Big ticks without use before a station is deleted.
+const DELETE_BIG_TICKS: u8 = 8;
+/// `LinkGraphID::Invalid()`.
+const INVALID_LINK_GRAPH: u16 = 0xFFFF;
 
 /// `VehicleType::Ship`.
 const VEH_SHIP: u8 = 2;
@@ -151,8 +161,19 @@ pub struct TickHost {
     pub view_dirty: unsafe extern "C" fn(station: u16, whole: bool),
     /// `DeleteStaleLinks`.
     pub delete_stale_links: unsafe extern "C" fn(st: *mut c_void),
-    /// `StationHandleBigTick`: false when the station was deleted.
-    pub big_tick: unsafe extern "C" fn(st: *mut c_void) -> bool,
+    /// `delete st`.
+    pub delete_station: unsafe extern "C" fn(st: *mut c_void),
+    /// `TriggerWatchedCargoCallbacks` for the cargo accepted since the last big tick.
+    pub watched_cargo: unsafe extern "C" fn(st: *mut c_void, cargoes: u64),
+    /// The acceptance of the catchment tiles of a station (`GetAcceptanceAroundStation`), which also sets
+    /// `always_accepted`; false when the station has no tiles.
+    pub acceptance_around: unsafe extern "C" fn(st: *mut c_void, acceptance: *mut u32) -> bool,
+    /// The cargo types of the passengers class, a bit per cargo.
+    pub passenger_cargoes: unsafe extern "C" fn() -> u64,
+    /// The nodes and edges of a link graph, or null when it is not valid.
+    pub lg_graph: unsafe extern "C" fn(lg: u16) -> *mut crate::linkgraph::graph::Graph,
+    /// News about accepted and rejected cargo, and the redraw after a change of the acceptance.
+    pub acceptance_changed: unsafe extern "C" fn(st: *mut c_void, show_msg: bool, accepts: u64, rejects: u64),
     /// The acceptance tick animation triggers.
     pub animate: unsafe extern "C" fn(st: *mut c_void),
     /// `_settings_game.order.selectgoods`.
@@ -317,6 +338,82 @@ impl TickStation {
         }
     }
 
+    /// `GetAcceptanceMask`.
+    fn acceptance_mask(&self) -> u64 {
+        (0..NUM_CARGO).filter(|&c| self.goods(c).status & GES_ACCEPTANCE != 0).fold(0, |m, c| m | 1 << c)
+    }
+
+    /// `UpdateStationAcceptance`.
+    pub fn update_acceptance(&self, show_msg: bool) {
+        // Old accepted goods types.
+        let old_acc = self.acceptance_mask();
+
+        // And retrieve the acceptance.
+        let mut acceptance = [0u32; NUM_CARGO];
+        call!(acceptance_around(self.st, acceptance.as_mut_ptr()));
+
+        // Adjust in case the station only accepts fewer kinds of goods.
+        let passengers = call!(passenger_cargoes());
+        let f = self.facilities();
+        for (cargo, &amt) in acceptance.iter().enumerate() {
+            // Make sure the station can accept the goods type.
+            let mask = if passengers & (1 << cargo) != 0 { FACIL_ACCEPT_PASSENGERS } else { FACIL_ACCEPT_OTHER };
+            let amt = if f & mask == 0 { 0 } else { amt };
+
+            let ge = self.goods(cargo);
+            if amt >= 8 {
+                ge.status |= GES_ACCEPTANCE;
+            } else {
+                ge.status &= !GES_ACCEPTANCE;
+            }
+            if ge.link_graph != INVALID_LINK_GRAPH {
+                let g = call!(lg_graph(ge.link_graph));
+                if !g.is_null() {
+                    // SAFETY: the Rust storage of a live link graph.
+                    let g = unsafe { &mut *g };
+                    g.nodes[ge.node as usize].hdr.demand = amt / 8;
+                }
+            }
+        }
+
+        // Only show a message in case the acceptance was actually changed.
+        let new_acc = self.acceptance_mask();
+        if old_acc == new_acc {
+            return;
+        }
+        call!(acceptance_changed(self.st, show_msg, new_acc & !old_acc, !new_acc & old_acc));
+    }
+
+    /// `StationHandleBigTick`: false when the station was deleted.
+    fn big_tick(&self) -> bool {
+        let f = self.facilities();
+        if f & FACIL_IN_USE == 0 {
+            // SAFETY: field of the live station.
+            let ctr = unsafe { &mut *self.delete_ctr };
+            *ctr = ctr.wrapping_add(1);
+            if *ctr >= DELETE_BIG_TICKS {
+                call!(delete_station(self.st));
+            }
+            return false;
+        }
+
+        if self.is_station() {
+            // Collect cargoes accepted since the last big tick.
+            let cargoes = (0..NUM_CARGO).filter(|&c| self.goods(c).status & GES_ACCEPTED_BIGTICK != 0).fold(0u64, |m, c| m | 1 << c);
+            if cargoes != 0 {
+                call!(watched_cargo(self.st, cargoes));
+            }
+            for cargo in 0..NUM_CARGO {
+                self.goods(cargo).status &= !GES_ACCEPTED_BIGTICK;
+            }
+        }
+
+        if f & FACIL_WAYPOINT == 0 {
+            self.update_acceptance(true);
+        }
+        true
+    }
+
     /// The body of the station loop of `OnTick_Station`.
     pub fn tick(&self) {
         self.small_tick();
@@ -344,7 +441,7 @@ impl TickStation {
         // Spread out the big tick and the animations over STATION_ACCEPTANCE_TICKS ticks.
         if phase % STATION_ACCEPTANCE_TICKS == 0 {
             // Stop processing this station if it was deleted.
-            if !call!(big_tick(self.st)) {
+            if !self.big_tick() {
                 return;
             }
             call!(animate(self.st));
@@ -366,5 +463,10 @@ pub mod ffi {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_station_tick(st: *const TickStation) {
         unsafe { (*st).tick() }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_station_update_acceptance(st: *const TickStation, show_msg: bool) {
+        unsafe { (*st).update_acceptance(show_msg) }
     }
 }
