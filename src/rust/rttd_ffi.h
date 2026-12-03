@@ -1210,4 +1210,47 @@ extern "C" {
 	bool rttd_disaster_tick(const RttdDisasterView *v, const RttdDisasterTickHost *h, struct Randomizer *random);
 }
 
+
+/* Track choice of trains (rust/openrttd/src/rail/choose.rs). */
+/** The moving front of a train (rail::choose::MovingFront). */
+struct RttdMovingFront {
+	uint32_t tile;
+	uint8_t trackdir;
+	bool in_depot;
+};
+/** The rail properties of a train (rail::choose::ChooseTrain). */
+struct RttdChooseTrain {
+	void *v;
+	uint8_t owner;
+	uint64_t compatible_railtypes;
+	uint64_t all_compatible_railtypes;
+};
+/** The settings and C++ parts of the track choice (rail::choose::ChooseHost). */
+struct RttdChooseHost {
+	bool reserve_paths;
+	bool forbid_90deg;
+	void (*moving_front)(void *v, RttdMovingFront *mf);
+	struct RttdPbsTileInfo (*follow_reservation)(void *v, bool *other_train);
+	void (*mark_stuck)(void *v);
+	void (*free_reservation)(void *v);
+	void (*mark_dirty)(uint32_t tile);
+	void (*mark_reservation_dirty)(uint32_t tile);
+	void (*service_and_orders)(void *v);
+	void *(*orders_save)(void *v);
+	bool (*orders_switch)(void *saver, bool skip_first);
+	void (*orders_restore)(void *saver);
+	void (*orders_free)(void *saver);
+	uint8_t (*destination_step)(void *v);
+	uint8_t (*pathfind)(void *v, uint32_t tile, uint8_t enterdir, uint8_t tracks, bool *path_found, bool reserve, struct RttdPbsTileInfo *dest, uint32_t *final_dest);
+	void (*pathfinding_result)(void *v, bool path_found);
+	bool (*reserve_safe_track)(void *v, uint32_t tile, uint8_t trackdir, bool override_railtype);
+	uint16_t (*rail_trackdirs)(uint32_t tile);
+	void (*nearest_depot)(void *v, uint32_t final_dest);
+	void (*clear_stuck)(void *v, bool reset_wait);
+};
+extern "C" {
+	uint8_t rttd_train_choose_track(const RttdChooseTrain *t, const RttdChooseHost *h, uint32_t tile, uint8_t enterdir, uint8_t tracks, bool force_res, bool *got_reservation, bool mark_stuck);
+	bool rttd_train_try_path_reserve(const RttdChooseTrain *t, const RttdChooseHost *h, bool mark_as_stuck, bool first_tile_okay);
+}
+
 #endif /* RTTD_FFI_H */

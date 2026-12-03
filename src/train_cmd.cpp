@@ -10,6 +10,7 @@
 #include "stdafx.h"
 #include "rust/rttd_vehicle.h"
 #include "rust/rttd_ffi.h"
+#include "rust/rttd_pathfinder.h"
 #include "error.h"
 #include "articulated_vehicles.h"
 #include "command_func.h"
@@ -2416,25 +2417,6 @@ static Track DoTrainPathfind(const Train *v, TileIndex tile, DiagDirection enter
 	return YapfTrainChooseTrack(v, tile, enterdir, tracks, path_found, do_track_reservation, dest, final_dest);
 }
 
-/**
- * Extend a train path as far as possible. Stops on encountering a safe tile,
- * another reservation or a track choice.
- * @param v The train to extend the reservation for.
- * @param new_tracks Optional pointer to the track bits at the end of the reservation.
- * @param enterdir Optional pointer to the enter dir at the end of the reservation.
- * @return Information about the reservation, empty if no path could be found.
- */
-static PBSTileInfo ExtendTrainReservation(const Train *v, TrackBits *new_tracks, DiagDirection *enterdir)
-{
-	PBSTileInfo origin = FollowTrainReservation(v);
-	RttdExtendResult res = rttd_train_extend_reservation(v->owner.base(), v->compatible_railtypes.base(), GetAllCompatibleRailTypes(v->railtypes).base(),
-			origin.tile.base(), to_underlying(origin.trackdir), _settings_game.pf.forbid_90_deg);
-	if (res.choice) {
-		if (new_tracks != nullptr) *new_tracks = TrackBits{res.new_tracks};
-		if (enterdir != nullptr) *enterdir = static_cast<DiagDirection>(res.enterdir);
-	}
-	return PBSTileInfo(TileIndex{res.info.tile}, static_cast<Trackdir>(res.info.trackdir), res.info.okay);
-}
 
 /**
  * Try to reserve any path to a safe tile, ignoring the vehicle's destination.
@@ -2546,171 +2528,104 @@ public:
 	}
 };
 
-/* choose a track */
-static Track ChooseTrainTrack(Train *consist, TileIndex tile, DiagDirection enterdir, TrackBits tracks, bool force_res, bool *got_reservation, bool mark_stuck)
-{
-	Track best_track = Track::Invalid;
-	bool do_track_reservation = _settings_game.pf.reserve_paths || force_res;
-	bool changed_signal = false;
-	TileIndex final_dest = INVALID_TILE;
+/* ChooseTrainTrack and TryPathReserve are in Rust: rust/openrttd/src/rail/choose.rs. */
 
-	assert(tracks == (tracks & TRACK_BIT_ALL));
+static Train *CT(void *v) { return static_cast<Train *>(v); }
 
-	if (got_reservation != nullptr) *got_reservation = false;
-
-	/* Don't use tracks here as the setting to forbid 90 deg turns might have been switched between reservation and now. */
-	TrackBits res_tracks = GetReservedTrackbits(tile) & DiagdirReachesTracks(enterdir);
-	/* Do we have a suitable reserved track? */
-	if (res_tracks.Any()) return FindFirstTrack(res_tracks);
-
-	/* Quick return in case only one possible track is available */
-	if (tracks.Count() == 1) {
-		Track track = FindFirstTrack(tracks);
-		/* We need to check for signals only here, as a junction tile can't have signals. */
-		if (IsValidTrack(track) && HasPbsSignalOnTrackdir(tile, TrackEnterdirToTrackdir(track, enterdir))) {
-			do_track_reservation = true;
-			changed_signal = true;
-			SetSignalStateByTrackdir(tile, TrackEnterdirToTrackdir(track, enterdir), SignalState::Green);
-		} else if (!do_track_reservation) {
-			return track;
-		}
-		best_track = track;
-	}
-
-	const Train *moving_front = consist->GetMovingFront();
-
-	PBSTileInfo   res_dest(tile, Trackdir::Invalid, false);
-	DiagDirection dest_enterdir = enterdir;
-	if (do_track_reservation) {
-		res_dest = ExtendTrainReservation(consist, &tracks, &dest_enterdir);
-		if (res_dest.tile == INVALID_TILE) {
-			/* Reservation failed? */
-			if (mark_stuck) MarkTrainAsStuck(consist);
-			if (changed_signal) SetSignalStateByTrackdir(tile, TrackEnterdirToTrackdir(best_track, enterdir), SignalState::Red);
-			return FindFirstTrack(tracks);
-		}
-		if (res_dest.okay) {
-			/* Got a valid reservation that ends at a safe target, quick exit. */
-			if (got_reservation != nullptr) *got_reservation = true;
-			if (changed_signal) MarkTileDirtyByTile(tile);
-			TryReserveRailTrack(moving_front->tile, TrackdirToTrack(moving_front->GetVehicleTrackdir()));
-			return best_track;
-		}
-
+static const RttdChooseHost _choose_host_steps{
+	false, false,
+	[](void *v, RttdMovingFront *mf) {
+		const Train *moving_front = CT(v)->GetMovingFront();
+		*mf = {moving_front->tile.base(), to_underlying(moving_front->GetVehicleTrackdir()), moving_front->track == Track::Depot};
+	},
+	[](void *v, bool *other_train) -> RttdPbsTileInfo {
+		Train *consist = CT(v);
+		Vehicle *other = nullptr;
+		PBSTileInfo origin = FollowTrainReservation(consist, other_train != nullptr ? &other : nullptr);
+		if (other_train != nullptr) *other_train = other != nullptr && other->index != consist->index;
+		return {origin.tile.base(), to_underlying(origin.trackdir), origin.okay};
+	},
+	[](void *v) { MarkTrainAsStuck(CT(v)); },
+	[](void *v) { FreeTrainTrackReservation(CT(v)); },
+	[](uint32_t t) { MarkTileDirtyByTile(TileIndex{t}); },
+	[](uint32_t t) { if (_settings_client.gui.show_track_reservation) MarkTileDirtyByTile(TileIndex{t}); },
+	[](void *v) {
 		/* Check if the train needs service here, so it has a chance to always find a depot.
 		 * Also check if the current order is a service order so we don't reserve a path to
 		 * the destination but instead to the next one if service isn't needed. */
+		Train *consist = CT(v);
 		CheckIfTrainNeedsService(consist);
 		if (consist->current_order.IsType(OT_DUMMY) || consist->current_order.IsType(OT_CONDITIONAL) || consist->current_order.IsType(OT_GOTO_DEPOT)) ProcessOrders(consist);
-	}
-
-	/* Save the current train order. The destructor will restore the old order on function exit. */
-	VehicleOrderSaver orders(consist);
-
-	/* If the current tile is the destination of the current order and
-	 * a reservation was requested, advance to the next order.
-	 * Don't advance on a depot order as depots are always safe end points
-	 * for a path and no look-ahead is necessary. This also avoids a
-	 * problem with depot orders not part of the order list when the
-	 * order list itself is empty. */
-	if (consist->current_order.IsType(OT_LEAVESTATION)) {
-		orders.SwitchToNextOrder(false);
-	} else if (consist->current_order.IsType(OT_LOADING) || (!consist->current_order.IsType(OT_GOTO_DEPOT) && (
-			consist->current_order.IsType(OT_GOTO_STATION) ?
-			IsRailStationTile(moving_front->tile) && consist->current_order.GetDestination() == GetStationIndex(moving_front->tile) :
-			moving_front->tile == consist->dest_tile))) {
-		orders.SwitchToNextOrder(true);
-	}
-
-	if (res_dest.tile != INVALID_TILE && !res_dest.okay) {
-		/* Pathfinders are able to tell that route was only 'guessed'. */
-		bool      path_found = true;
-		TileIndex new_tile = res_dest.tile;
-
-		Track next_track = DoTrainPathfind(consist, new_tile, dest_enterdir, tracks, path_found, do_track_reservation, &res_dest, &final_dest);
-		if (new_tile == tile) best_track = next_track;
-		consist->HandlePathfindingResult(path_found);
-	}
-
-	/* No track reservation requested -> finished. */
-	if (!do_track_reservation) return best_track;
-
-	/* A path was found, but could not be reserved. */
-	if (res_dest.tile != INVALID_TILE && !res_dest.okay) {
-		if (mark_stuck) MarkTrainAsStuck(consist);
-		FreeTrainTrackReservation(consist);
-		return best_track;
-	}
-
-	/* No possible reservation target found, we are probably lost. */
-	if (res_dest.tile == INVALID_TILE) {
-		/* Try to find any safe destination. */
-		PBSTileInfo origin = FollowTrainReservation(consist);
-		if (TryReserveSafeTrack(consist, origin.tile, origin.trackdir, false)) {
-			TrackBits res = GetReservedTrackbits(tile) & DiagdirReachesTracks(enterdir);
-			best_track = FindFirstTrack(res);
-			TryReserveRailTrack(moving_front->tile, TrackdirToTrack(moving_front->GetVehicleTrackdir()));
-			if (got_reservation != nullptr) *got_reservation = true;
-			if (changed_signal) MarkTileDirtyByTile(tile);
-		} else {
-			FreeTrainTrackReservation(consist);
-			if (mark_stuck) MarkTrainAsStuck(consist);
+	},
+	[](void *v) -> void * { return new VehicleOrderSaver(CT(v)); },
+	[](void *saver, bool skip_first) { return static_cast<VehicleOrderSaver *>(saver)->SwitchToNextOrder(skip_first); },
+	[](void *saver) { static_cast<VehicleOrderSaver *>(saver)->Restore(); },
+	[](void *saver) { delete static_cast<VehicleOrderSaver *>(saver); },
+	[](void *v) -> uint8_t {
+		/* If the current tile is the destination of the current order and
+		 * a reservation was requested, advance to the next order.
+		 * Don't advance on a depot order as depots are always safe end points
+		 * for a path and no look-ahead is necessary. This also avoids a
+		 * problem with depot orders not part of the order list when the
+		 * order list itself is empty. */
+		Train *consist = CT(v);
+		const Train *moving_front = consist->GetMovingFront();
+		if (consist->current_order.IsType(OT_LEAVESTATION)) return 1;
+		if (consist->current_order.IsType(OT_LOADING) || (!consist->current_order.IsType(OT_GOTO_DEPOT) && (
+				consist->current_order.IsType(OT_GOTO_STATION) ?
+				IsRailStationTile(moving_front->tile) && consist->current_order.GetDestination() == GetStationIndex(moving_front->tile) :
+				moving_front->tile == consist->dest_tile))) {
+			return 2;
 		}
-		return best_track;
-	}
-
-	if (got_reservation != nullptr) *got_reservation = true;
-
-	/* Reservation target found and free, check if it is safe. */
-	while (!IsSafeWaitingPosition(consist, res_dest.tile, res_dest.trackdir, true, _settings_game.pf.forbid_90_deg)) {
-		/* Extend reservation until we have found a safe position. */
-		DiagDirection exitdir = TrackdirToExitdir(res_dest.trackdir);
-		TileIndex next_tile = TileAddByDiagDir(res_dest.tile, exitdir);
-		TrackBits reachable = TrackdirBitsToTrackBits(GetTileTrackStatus(next_tile, TransportType::Rail, RoadTramType::Invalid).trackdirs) & DiagdirReachesTracks(exitdir);
-		if (Rail90DegTurnDisallowed(GetTileRailType(res_dest.tile), GetTileRailType(next_tile))) {
-			reachable.Reset(TrackCrossesTracks(TrackdirToTrack(res_dest.trackdir)));
+		return 0;
+	},
+	[](void *v, uint32_t tile, uint8_t enterdir, uint8_t tracks, bool *path_found, bool reserve, RttdPbsTileInfo *dest, uint32_t *final_dest) -> uint8_t {
+		PBSTileInfo pbs(TileIndex{dest->tile}, static_cast<Trackdir>(dest->trackdir), dest->okay);
+		TileIndex fd = INVALID_TILE;
+		Track track = DoTrainPathfind(CT(v), TileIndex{tile}, static_cast<DiagDirection>(enterdir), TrackBits{tracks}, *path_found, reserve, &pbs,
+				final_dest != nullptr ? &fd : nullptr);
+		*dest = {pbs.tile.base(), to_underlying(pbs.trackdir), pbs.okay};
+		if (final_dest != nullptr) *final_dest = fd.base();
+		return to_underlying(track);
+	},
+	[](void *v, bool path_found) { CT(v)->HandlePathfindingResult(path_found); },
+	[](void *v, uint32_t tile, uint8_t td, bool override_railtype) { return TryReserveSafeTrack(CT(v), TileIndex{tile}, static_cast<Trackdir>(td), override_railtype); },
+	[](uint32_t t) -> uint16_t { return GetTileTrackStatus(TileIndex{t}, TransportType::Rail, RoadTramType::Invalid).trackdirs.base(); },
+	[](void *v, uint32_t final_dest) {
+		Train *consist = CT(v);
+		if (consist->current_order.IsType(OT_GOTO_DEPOT) &&
+				consist->current_order.GetDepotActionType().Test(OrderDepotActionFlag::NearestDepot) &&
+				final_dest != INVALID_TILE && IsRailDepotTile(TileIndex{final_dest})) {
+			consist->current_order.SetDestination(GetDepotIndex(TileIndex{final_dest}));
+			consist->dest_tile = TileIndex{final_dest};
+			SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
 		}
-
-		/* Get next order with destination. */
-		if (orders.SwitchToNextOrder(true)) {
-			PBSTileInfo cur_dest;
-			bool path_found;
-			DoTrainPathfind(consist, next_tile, exitdir, reachable, path_found, true, &cur_dest, nullptr);
-			if (cur_dest.tile != INVALID_TILE) {
-				res_dest = cur_dest;
-				if (res_dest.okay) continue;
-				/* Path found, but could not be reserved. */
-				FreeTrainTrackReservation(consist);
-				if (mark_stuck) MarkTrainAsStuck(consist);
-				if (got_reservation != nullptr) *got_reservation = false;
-				changed_signal = false;
-				break;
-			}
+	},
+	[](void *v, bool reset_wait) {
+		Train *consist = CT(v);
+		if (consist->flags.Test(VehicleRailFlag::Stuck)) {
+			if (reset_wait) consist->wait_counter = 0;
+			SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
 		}
-		/* No order or no safe position found, try any position. */
-		if (!TryReserveSafeTrack(consist, res_dest.tile, res_dest.trackdir, true)) {
-			FreeTrainTrackReservation(consist);
-			if (mark_stuck) MarkTrainAsStuck(consist);
-			if (got_reservation != nullptr) *got_reservation = false;
-			changed_signal = false;
-		}
-		break;
-	}
+		consist->flags.Reset(VehicleRailFlag::Stuck);
+	},
+};
 
-	TryReserveRailTrack(moving_front->tile, TrackdirToTrack(moving_front->GetVehicleTrackdir()));
+/** The rail properties and the settings of a train for the track choice in Rust. */
+static std::pair<RttdChooseTrain, RttdChooseHost> ChooseView(Train *consist)
+{
+	RttdChooseHost host = _choose_host_steps;
+	host.reserve_paths = _settings_game.pf.reserve_paths;
+	host.forbid_90deg = _settings_game.pf.forbid_90_deg;
+	return {{consist, consist->owner.base(), consist->compatible_railtypes.base(), GetAllCompatibleRailTypes(consist->railtypes).base()}, host};
+}
 
-	if (changed_signal) MarkTileDirtyByTile(tile);
-
-	orders.Restore();
-	if (consist->current_order.IsType(OT_GOTO_DEPOT) &&
-			consist->current_order.GetDepotActionType().Test(OrderDepotActionFlag::NearestDepot) &&
-			final_dest != INVALID_TILE && IsRailDepotTile(final_dest)) {
-		consist->current_order.SetDestination(GetDepotIndex(final_dest));
-		consist->dest_tile = final_dest;
-		SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
-	}
-
-	return best_track;
+/* choose a track */
+static Track ChooseTrainTrack(Train *consist, TileIndex tile, DiagDirection enterdir, TrackBits tracks, bool force_res, bool *got_reservation, bool mark_stuck)
+{
+	assert(tracks == (tracks & TRACK_BIT_ALL));
+	auto [train, host] = ChooseView(consist);
+	return static_cast<Track>(rttd_train_choose_track(&train, &host, tile.base(), to_underlying(enterdir), tracks.base(), force_res, got_reservation, mark_stuck));
 }
 
 /**
@@ -2724,69 +2639,8 @@ static Track ChooseTrainTrack(Train *consist, TileIndex tile, DiagDirection ente
 bool TryPathReserve(Train *consist, bool mark_as_stuck, bool first_tile_okay)
 {
 	assert(consist->IsFrontEngine());
-
-	const Train *moving_front = consist->GetMovingFront();
-
-	/* We have to handle depots specially as the track follower won't look
-	 * at the depot tile itself but starts from the next tile. If we are still
-	 * inside the depot, a depot reservation can never be ours. */
-	if (moving_front->track == Track::Depot) {
-		if (HasDepotReservation(moving_front->tile)) {
-			if (mark_as_stuck) MarkTrainAsStuck(consist);
-			return false;
-		} else {
-			/* Depot not reserved, but the next tile might be. */
-			TileIndex next_tile = TileAddByDiagDir(moving_front->tile, GetRailDepotDirection(moving_front->tile));
-			if (HasReservedTracks(next_tile, DiagdirReachesTracks(GetRailDepotDirection(moving_front->tile)))) return false;
-		}
-	}
-
-	Vehicle *other_train = nullptr;
-	PBSTileInfo origin = FollowTrainReservation(consist, &other_train);
-	/* The path we are driving on is already blocked by some other train.
-	 * This can only happen in certain situations when mixing path and
-	 * block signals or when changing tracks and/or signals.
-	 * Exit here as doing any further reservations will probably just
-	 * make matters worse. */
-	if (other_train != nullptr && other_train->index != consist->index) {
-		if (mark_as_stuck) MarkTrainAsStuck(consist);
-		return false;
-	}
-	/* If we have a reserved path and the path ends at a safe tile, we are finished already. */
-	if (origin.okay && (moving_front->tile != origin.tile || first_tile_okay)) {
-		/* Can't be stuck then. */
-		if (consist->flags.Test(VehicleRailFlag::Stuck)) SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
-		consist->flags.Reset(VehicleRailFlag::Stuck);
-		return true;
-	}
-
-	/* If we are in a depot, tentatively reserve the depot. */
-	if (moving_front->track == Track::Depot) {
-		SetDepotReservation(moving_front->tile, true);
-		if (_settings_client.gui.show_track_reservation) MarkTileDirtyByTile(moving_front->tile);
-	}
-
-	DiagDirection exitdir = TrackdirToExitdir(origin.trackdir);
-	TileIndex new_tile = TileAddByDiagDir(origin.tile, exitdir);
-	TrackBits reachable = TrackdirBitsToTrackBits(GetTileTrackStatus(new_tile, TransportType::Rail, RoadTramType::Invalid).trackdirs & DiagdirReachesTrackdirs(exitdir));
-
-	if (Rail90DegTurnDisallowed(GetTileRailType(origin.tile), GetTileRailType(new_tile))) reachable.Reset(TrackCrossesTracks(TrackdirToTrack(origin.trackdir)));
-
-	bool res_made = false;
-	ChooseTrainTrack(consist, new_tile, exitdir, reachable, true, &res_made, mark_as_stuck);
-
-	if (!res_made) {
-		/* Free the depot reservation as well. */
-		if (moving_front->track == Track::Depot) SetDepotReservation(moving_front->tile, false);
-		return false;
-	}
-
-	if (consist->flags.Test(VehicleRailFlag::Stuck)) {
-		consist->wait_counter = 0;
-		SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
-	}
-	consist->flags.Reset(VehicleRailFlag::Stuck);
-	return true;
+	auto [train, host] = ChooseView(consist);
+	return rttd_train_try_path_reserve(&train, &host, mark_as_stuck, first_tile_okay);
 }
 
 /**

@@ -18,6 +18,7 @@ use crate::vehicle::motion::TrainMotion;
 use crate::vehicle::tile_hash;
 use std::ffi::c_void;
 
+pub mod choose;
 pub mod pbs;
 pub mod reserve;
 pub mod signal;
