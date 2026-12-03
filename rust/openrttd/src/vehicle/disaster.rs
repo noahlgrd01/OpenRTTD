@@ -291,3 +291,507 @@ pub mod ffi {
         unsafe { daily(&mut *delay, disasters, year, &*h, &mut *random) }
     }
 }
+
+/// Sprites (`table/sprites.h`, checked in C++).
+pub const SPR_ROTOR_MOVING_1: u32 = 3902;
+pub const SPR_ROTOR_MOVING_3: u32 = 3904;
+pub const SPR_BLIMP_CRASHING: u32 = 3906;
+pub const SPR_BLIMP_CRASHED: u32 = 3907;
+pub const SPR_UFO_SMALL_SCOUT: u32 = 3908;
+pub const SPR_UFO_SMALL_SCOUT_DARKER: u32 = 3909;
+pub const SPR_F_15_FIRING: u32 = 3919;
+pub const SPR_AH_64A_FIRING: u32 = 3923;
+
+/// `EffectVehicleType`.
+const EV_CRASH_SMOKE: u8 = 4;
+const EV_EXPLOSION_LARGE: u8 = 5;
+const EV_EXPLOSION_SMALL: u8 = 7;
+/// `ST_BIG_UFO_DESTROYER`.
+const ST_BIG_UFO_DESTROYER: u8 = 11;
+
+/// A disaster vehicle, pointing into the C++ `DisasterVehicle`.
+#[repr(C)]
+pub struct DisasterView {
+    pub v: *mut c_void,
+    pub subtype: u8,
+    pub x_pos: *mut i32,
+    pub y_pos: *mut i32,
+    pub z_pos: *mut i32,
+    pub tick_counter: *mut u8,
+    pub state: *mut u16,
+    pub age: *mut i32,
+    pub image_override: *mut u32,
+    pub direction: *mut u8,
+    pub tile: *mut u32,
+    pub dest_tile: *mut u32,
+    pub big_ufo_destroyer_target: u32,
+    /// `sprite_cache.sprite_seq.seq[0].sprite`.
+    pub sprite: *mut u32,
+}
+
+/// A road vehicle targeted by the small UFO.
+#[repr(C)]
+#[derive(Default)]
+pub struct UfoTarget {
+    pub x_pos: i32,
+    pub y_pos: i32,
+    pub z_pos: i32,
+    pub hidden: bool,
+    pub broken_down: bool,
+}
+
+/// The C++ parts of the movement of disaster vehicles.
+#[repr(C)]
+pub struct DisasterTickHost {
+    /// `GetNewVehiclePos`.
+    pub new_pos: unsafe extern "C" fn(v: *mut c_void, x: *mut i32, y: *mut i32),
+    /// `GetAircraftFlightLevel`.
+    pub flight_level: unsafe extern "C" fn(v: *mut c_void) -> i32,
+    /// `DisasterVehicle::UpdatePosition`.
+    pub update_position: unsafe extern "C" fn(v: *mut c_void, x: i32, y: i32, z: i32),
+    /// `UpdatePositionAndViewport`.
+    pub update_viewport: unsafe extern "C" fn(v: *mut c_void),
+    /// `GetDirectionTowards`.
+    pub direction_towards: unsafe extern "C" fn(v: *mut c_void, x: i32, y: i32) -> u8,
+    /// `delete v`.
+    pub delete: unsafe extern "C" fn(v: *mut c_void),
+    /// `GetSlopePixelZ`.
+    pub slope_pixel_z: unsafe extern "C" fn(x: i32, y: i32) -> i32,
+    /// `CreateEffectVehicleRel` and `CreateEffectVehicleAbove`.
+    pub effect_rel: unsafe extern "C" fn(v: *mut c_void, x: i32, y: i32, z: i32, kind: u8),
+    pub effect_above: unsafe extern "C" fn(x: i32, y: i32, z: i32, kind: u8),
+    /// The explosion sound at a vehicle, when disaster sounds are on.
+    pub explosion_sound: unsafe extern "C" fn(v: *mut c_void),
+    /// `IsAirportTile`.
+    pub is_airport_tile: unsafe extern "C" fn(tile: u32) -> bool,
+    /// The news and script event of a zeppelin crashing at an airport.
+    pub zeppelin_news: unsafe extern "C" fn(tile: u32),
+    /// Block (or release, with the script event) the runway of the airport of a tile.
+    pub airport_blocks: unsafe extern "C" fn(tile: u32, block: bool),
+    /// The number of road vehicles of the companies.
+    pub road_vehicle_count: unsafe extern "C" fn() -> u32,
+    /// Target the n-th road vehicle with the UFO (`dest_tile`, `age`, the target's `disaster_vehicle`); false when
+    /// it is crashed or already a target.
+    pub ufo_pick_target: unsafe extern "C" fn(v: *mut c_void, n: u32) -> bool,
+    /// The road vehicle targeted by a UFO (`RoadVehicle::Get(dest_tile)`).
+    pub ufo_target: unsafe extern "C" fn(id: u32, t: *mut UfoTarget),
+    /// Break down the targeted road vehicle.
+    pub ufo_break_down: unsafe extern "C" fn(id: u32),
+    /// Crash the targeted road vehicle if it is visible and not crashed, with news and script events.
+    pub ufo_crash: unsafe extern "C" fn(id: u32),
+    /// The industry under a tile: 0 none, 1 an industry not attacked by `kind`, 2 attacked; its id in `industry`.
+    pub industry_at: unsafe extern "C" fn(tile: u32, kind: u8, industry: *mut u32) -> u8,
+    /// The north tile of an industry.
+    pub industry_tile: unsafe extern "C" fn(industry: u32) -> u32,
+    /// `DestructIndustry`, its news and sound.
+    pub destruct_industry: unsafe extern "C" fn(industry: u32, kind: u8),
+    /// The big UFO lands: breakdowns around, news, the destroyer (false when it cannot be created).
+    pub big_ufo_lands: unsafe extern "C" fn(v: *mut c_void) -> bool,
+    /// The number of trains targetable by the big UFO, and the tile of the n-th.
+    pub train_target_count: unsafe extern "C" fn() -> u32,
+    pub train_target_tile: unsafe extern "C" fn(n: u32) -> u32,
+    /// The x position of the big UFO targeted by a destroyer.
+    pub destroyer_target_x: unsafe extern "C" fn(id: u32) -> i32,
+    /// The explosion of the big UFO and its deletion.
+    pub destroy_target: unsafe extern "C" fn(id: u32),
+    /// `DisasterClearSquare`.
+    pub clear_square: unsafe extern "C" fn(tile: u32),
+    /// All water tracks of a tile (`GetTileTrackStatus` for water).
+    pub water_all_tracks: unsafe extern "C" fn(tile: u32) -> bool,
+    /// `_settings_game.construction.freeform_edges`.
+    pub freeform_edges: bool,
+}
+
+/// `Delta`.
+fn delta(a: i32, b: i32) -> i32 {
+    (a - b).abs()
+}
+
+impl DisasterView {
+    #[allow(clippy::mut_from_ref)]
+    fn f<T>(&self, p: *mut T) -> &mut T {
+        // SAFETY: fields of the live disaster vehicle.
+        unsafe { &mut *p }
+    }
+
+    fn tick_counter(&self) -> u8 {
+        let t = self.f(self.tick_counter);
+        *t = t.wrapping_add(1);
+        *t
+    }
+
+    fn delete(&self, h: &DisasterTickHost) -> bool {
+        cb!(h.delete(self.v));
+        false
+    }
+
+    /// Move a step, at the flight level when `z` is `None`.
+    fn step(&self, h: &DisasterTickHost, z: Option<i32>) -> (i32, i32) {
+        let (mut x, mut y) = (0, 0);
+        cb!(h.new_pos(self.v, &mut x, &mut y));
+        let z = z.unwrap_or_else(|| cb!(h.flight_level(self.v)));
+        cb!(h.update_position(self.v, x, y, z));
+        (x, y)
+    }
+
+    fn turn_towards(&self, h: &DisasterTickHost, x: i32, y: i32) {
+        *self.f(self.direction) = cb!(h.direction_towards(self.v, x, y));
+    }
+
+    /// `DisasterTick_Zeppeliner`.
+    fn zeppeliner(&self, h: &DisasterTickHost, random: &mut Randomizer) -> bool {
+        let tick = self.tick_counter();
+        let (state, age) = (self.f(self.state), self.f(self.age));
+        let m = map();
+
+        if *state < 2 {
+            if tick & 1 != 0 {
+                return true;
+            }
+            self.step(h, None);
+            if *state == 1 {
+                *age += 1;
+                if *age == 38 {
+                    *state = 2;
+                    *age = 0;
+                }
+                if tick & 7 == 0 {
+                    cb!(h.effect_rel(self.v, 0, -17, 2, EV_CRASH_SMOKE));
+                }
+            } else if *state == 0 {
+                let tile = *self.f(self.tile);
+                if m.is_valid_tile(tile) && cb!(h.is_airport_tile(tile)) {
+                    *state = 1;
+                    *age = 0;
+                    cb!(h.zeppelin_news(tile));
+                }
+            }
+            if *self.f(self.y_pos) >= (m.size_y as i32 + 9) * TILE_SIZE - 1 {
+                return self.delete(h);
+            }
+            return true;
+        }
+
+        let tile = *self.f(self.tile);
+        let at_airport = || m.is_valid_tile(tile) && cb!(h.is_airport_tile(tile));
+        if at_airport() {
+            cb!(h.airport_blocks(tile, true));
+        }
+
+        if *state > 2 {
+            *age += 1;
+            if *age <= 13320 {
+                return true;
+            }
+            if at_airport() {
+                cb!(h.airport_blocks(tile, false));
+            }
+            let (x, y) = (*self.f(self.x_pos), *self.f(self.y_pos));
+            let z = cb!(h.flight_level(self.v));
+            cb!(h.update_position(self.v, x, y, z));
+            return self.delete(h);
+        }
+
+        let (x, y) = (*self.f(self.x_pos), *self.f(self.y_pos));
+        let mut z = cb!(h.slope_pixel_z(x, y));
+        if z < *self.f(self.z_pos) {
+            z = *self.f(self.z_pos) - 1;
+        }
+        cb!(h.update_position(self.v, x, y, z));
+
+        *age += 1;
+        if *age == 1 {
+            cb!(h.effect_rel(self.v, 0, 7, 8, EV_EXPLOSION_LARGE));
+            cb!(h.explosion_sound(self.v));
+            *self.f(self.image_override) = SPR_BLIMP_CRASHING;
+        } else if *age == 70 {
+            *self.f(self.image_override) = SPR_BLIMP_CRASHED;
+        } else if *age <= 300 {
+            if tick & 7 == 0 {
+                let r = random.next();
+                cb!(h.effect_rel(self.v, (r & 0xF) as i32 - 7, ((r >> 4) & 0xF) as i32 - 7, ((r >> 8) & 7) as i32 + 5, EV_EXPLOSION_SMALL));
+            }
+        } else if *age == 350 {
+            *state = 3;
+            *age = 0;
+        }
+        true
+    }
+
+    /// `DisasterTick_Ufo`.
+    fn small_ufo(&self, h: &DisasterTickHost, random: &mut Randomizer) -> bool {
+        let tick = self.tick_counter();
+        *self.f(self.image_override) = if tick & (1 << 3) != 0 { SPR_UFO_SMALL_SCOUT_DARKER } else { SPR_UFO_SMALL_SCOUT };
+        let m = map();
+        let (state, age) = (self.f(self.state), self.f(self.age));
+
+        if *state == 0 {
+            // Fly around randomly.
+            let dest = *self.f(self.dest_tile);
+            let (x, y) = (m.tile_x(dest) as i32 * TILE_SIZE, m.tile_y(dest) as i32 * TILE_SIZE);
+            if delta(x, *self.f(self.x_pos)) + delta(y, *self.f(self.y_pos)) >= TILE_SIZE {
+                self.turn_towards(h, x, y);
+                self.step(h, None);
+                return true;
+            }
+            *age += 1;
+            if *age < 6 {
+                // `RandomTile()`.
+                *self.f(self.dest_tile) = random.next() & (m.size_x * m.size_y - 1);
+                return true;
+            }
+            *state = 1;
+
+            // If there are no targetable road vehicles, destroy the UFO.
+            let n = cb!(h.road_vehicle_count());
+            if n == 0 {
+                return self.delete(h);
+            }
+            // Choose one of them; destroy the UFO when it is crashed or already a target.
+            let n = random.next_limit(n);
+            if !cb!(h.ufo_pick_target(self.v, n)) {
+                return self.delete(h);
+            }
+            return true;
+        }
+
+        // Target a vehicle.
+        let id = *self.f(self.dest_tile);
+        let mut target = UfoTarget::default();
+        cb!(h.ufo_target(id, &mut target));
+        let dist = delta(*self.f(self.x_pos), target.x_pos) + delta(*self.f(self.y_pos), target.y_pos);
+        if dist < TILE_SIZE && !target.hidden && !target.broken_down {
+            cb!(h.ufo_break_down(id));
+        }
+
+        self.turn_towards(h, target.x_pos, target.y_pos);
+        let mut z = *self.f(self.z_pos);
+        if dist <= TILE_SIZE && z > target.z_pos {
+            z -= 1;
+        }
+        self.step(h, Some(z));
+
+        // A vehicle hidden in a depot or similar has escaped, so that the UFO does not loop forever.
+        if z <= target.z_pos {
+            *age += 1;
+            cb!(h.ufo_crash(id));
+        }
+
+        // Destroy?
+        if *age > 50 {
+            cb!(h.effect_rel(self.v, 0, 7, 8, EV_EXPLOSION_LARGE));
+            cb!(h.explosion_sound(self.v));
+            return self.delete(h);
+        }
+        true
+    }
+
+    /// `DisasterTick_Aircraft`: the airplane (`kind` 0) and the helicopter (1) attacking industries.
+    fn aircraft(&self, h: &DisasterTickHost, kind: u8, random: &mut Randomizer) -> bool {
+        let (image_override, leave_at_top) = if kind == TARGET_AIRPLANE { (SPR_F_15_FIRING, true) } else { (SPR_AH_64A_FIRING, false) };
+        let tick = self.tick_counter();
+        let (state, age) = (self.f(self.state), self.f(self.age));
+        *self.f(self.image_override) = if *state == 1 && tick & (1 << 2) != 0 { image_override } else { 0 };
+
+        let (gx, _) = self.step(h, None);
+        let m = map();
+        if (leave_at_top && gx < -10 * TILE_SIZE) || (!leave_at_top && gx > (m.size_x as i32 * TILE_SIZE + 9 * TILE_SIZE) - 1) {
+            return self.delete(h);
+        }
+
+        if *state == 2 {
+            if tick & 3 == 0 {
+                let t = cb!(h.industry_tile(*self.f(self.dest_tile)));
+                let (x, y) = (m.tile_x(t) as i32 * TILE_SIZE, m.tile_y(t) as i32 * TILE_SIZE);
+                let r = random.next();
+                cb!(h.effect_above((r & 0x3F) as i32 + x, ((r >> 6) & 0x3F) as i32 + y, ((r >> 12) & 0xF) as i32, EV_EXPLOSION_SMALL));
+                *age += 1;
+                if *age >= 55 {
+                    *state = 3;
+                }
+            }
+        } else if *state == 1 {
+            *age += 1;
+            if *age == 112 {
+                *state = 2;
+                *age = 0;
+                cb!(h.destruct_industry(*self.f(self.dest_tile), kind));
+            }
+        } else if *state == 0 {
+            let x = *self.f(self.x_pos) + if leave_at_top { -15 } else { 15 } * TILE_SIZE;
+            let y = *self.f(self.y_pos);
+            if x as u32 > m.max_x() * TILE_SIZE as u32 - 1 {
+                return true;
+            }
+            let tile = m.tile_xy(x as u32 >> 4, y as u32 >> 4);
+            let mut industry = 0;
+            let found = cb!(h.industry_at(tile, kind, &mut industry));
+            if found == 0 {
+                return true;
+            }
+            *self.f(self.dest_tile) = industry;
+            if found == 2 {
+                *state = 1;
+                *age = 0;
+            }
+        }
+        true
+    }
+
+    /// `DisasterTick_Helicopter_Rotors`.
+    fn rotors(&self, h: &DisasterTickHost) -> bool {
+        if self.tick_counter() & 1 != 0 {
+            return true;
+        }
+        let s = self.f(self.sprite);
+        *s += 1;
+        if *s > SPR_ROTOR_MOVING_3 {
+            *s = SPR_ROTOR_MOVING_1;
+        }
+        cb!(h.update_viewport(self.v));
+        true
+    }
+
+    /// `DisasterTick_Big_Ufo`.
+    fn big_ufo(&self, h: &DisasterTickHost, random: &mut Randomizer) -> bool {
+        self.tick_counter();
+        let m = map();
+        let (state, age) = (self.f(self.state), self.f(self.age));
+        let dest = *self.f(self.dest_tile);
+
+        if *state == 1 {
+            let x = m.tile_x(dest) as i32 * TILE_SIZE + TILE_SIZE / 2;
+            let y = m.tile_y(dest) as i32 * TILE_SIZE + TILE_SIZE / 2;
+            if delta(*self.f(self.x_pos), x) + delta(*self.f(self.y_pos), y) >= 8 {
+                self.turn_towards(h, x, y);
+                self.step(h, None);
+                return true;
+            }
+            // Make sure we don't land outside the map.
+            if !m.is_valid_tile(dest) {
+                return self.delete(h);
+            }
+            let (vx, vy, vz) = (*self.f(self.x_pos), *self.f(self.y_pos), *self.f(self.z_pos));
+            let z = cb!(h.slope_pixel_z(vx, vy));
+            if z < vz {
+                cb!(h.update_position(self.v, vx, vy, vz - 1));
+                return true;
+            }
+            *state = 2;
+            if !cb!(h.big_ufo_lands(self.v)) {
+                return self.delete(h);
+            }
+        } else if *state == 0 {
+            let (x, y) = (m.tile_x(dest) as i32 * TILE_SIZE, m.tile_y(dest) as i32 * TILE_SIZE);
+            if delta(x, *self.f(self.x_pos)) + delta(y, *self.f(self.y_pos)) >= TILE_SIZE {
+                self.turn_towards(h, x, y);
+                self.step(h, None);
+                return true;
+            }
+            *age += 1;
+            if *age < 6 {
+                *self.f(self.dest_tile) = random.next() & (m.size_x * m.size_y - 1);
+                return true;
+            }
+            *state = 1;
+
+            // If there are no targetable trains, destroy the UFO.
+            let n = cb!(h.train_target_count());
+            if n == 0 {
+                return self.delete(h);
+            }
+            let n = random.next_limit(n);
+            *self.f(self.dest_tile) = cb!(h.train_target_tile(n));
+            *age = 0;
+        }
+        true
+    }
+
+    /// `DisasterTick_Big_Ufo_Destroyer`.
+    fn big_ufo_destroyer(&self, h: &DisasterTickHost, random: &mut Randomizer) -> bool {
+        self.tick_counter();
+        let (gx, _) = self.step(h, None);
+        let m = map();
+        if gx > (m.size_x as i32 * TILE_SIZE + 9 * TILE_SIZE) - 1 {
+            return self.delete(h);
+        }
+
+        let state = self.f(self.state);
+        if *state == 0 {
+            let target = self.big_ufo_destroyer_target;
+            if delta(*self.f(self.x_pos), cb!(h.destroyer_target_x(target))) > TILE_SIZE {
+                return true;
+            }
+            *state = 1;
+            cb!(h.destroy_target(target));
+
+            let (vx, vy) = (*self.f(self.x_pos), *self.f(self.y_pos));
+            for _ in 0..80 {
+                let r = random.next();
+                cb!(h.effect_above((r & 0x3F) as i32 + vx - 32, ((r >> 5) & 0x3F) as i32 + vy - 32, 0, EV_EXPLOSION_SMALL));
+            }
+            let tile = *self.f(self.tile);
+            for dy in -3..3 {
+                for dx in -3..3 {
+                    let t = m.tile_add_wrap(tile, dx, dy, h.freeform_edges);
+                    if t != 0xFFFF_FFFF {
+                        cb!(h.clear_square(t));
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// `DisasterTick_Submarine`.
+    fn submarine(&self, h: &DisasterTickHost, random: &mut Randomizer) -> bool {
+        let tick = self.tick_counter();
+        let age = self.f(self.age);
+        *age += 1;
+        if *age > 8880 {
+            return self.delete(h);
+        }
+        if tick & 1 == 0 {
+            return true;
+        }
+
+        let m = map();
+        let dir = *self.f(self.direction);
+        // `TileOffsByDiagDir(DirToDiagDir(direction))`.
+        let (dx, dy) = [(-1, 0), (0, 1), (1, 0), (0, -1)][(dir >> 1) as usize];
+        let tile = self.f(self.tile).wrapping_add_signed(dx + dy * m.size_x as i32);
+        if m.is_valid_tile(tile) && cb!(h.water_all_tracks(tile)) && !chance16i(1, 90, random.next()) {
+            self.step(h, Some(*self.f(self.z_pos)));
+            return true;
+        }
+        let turn = if random.next() & 1 != 0 { 2 } else { 6 };
+        *self.f(self.direction) = (dir + turn) % 8;
+        true
+    }
+
+    /// `DisasterVehicle::Tick`: false when the vehicle was deleted.
+    pub fn tick(&self, h: &DisasterTickHost, random: &mut Randomizer) -> bool {
+        match self.subtype {
+            ST_ZEPPELINER => self.zeppeliner(h, random),
+            ST_SMALL_UFO => self.small_ufo(h, random),
+            ST_AIRPLANE => self.aircraft(h, TARGET_AIRPLANE, random),
+            ST_HELICOPTER => self.aircraft(h, TARGET_HELICOPTER, random),
+            ST_HELICOPTER_ROTORS => self.rotors(h),
+            ST_BIG_UFO => self.big_ufo(h, random),
+            ST_BIG_UFO_DESTROYER => self.big_ufo_destroyer(h, random),
+            ST_SMALL_SUBMARINE | ST_BIG_SUBMARINE => self.submarine(h, random),
+            _ => true,
+        }
+    }
+}
+
+/// The C ABI of the movement of disaster vehicles.
+#[allow(clippy::missing_safety_doc)]
+pub mod tick_ffi {
+    use super::*;
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_disaster_tick(v: *const DisasterView, h: *const DisasterTickHost, random: *mut Randomizer) -> bool {
+        unsafe { (*v).tick(&*h, &mut *random) }
+    }
+}

@@ -224,202 +224,12 @@ void DisasterVehicle::UpdatePosition(int x, int y, int z)
 	}
 }
 
-/**
- * Zeppeliner handling, v->state states:
- * 0: Zeppeliner initialization has found an airport, go there and crash
- * 1: Create crash and animate falling down for extra dramatic effect
- * 2: Create more smoke and leave debris on ground
- * 3: Clear the runway after some time and remove crashed zeppeliner
- * If not airport was found, only state 0 is reached until zeppeliner leaves map
- * @copydoc DisasterVehicleTickProc
- */
-static bool DisasterTick_Zeppeliner(DisasterVehicle *v)
-{
-	v->tick_counter++;
+/* The movement of the disaster vehicles is in Rust: rust/openrttd/src/vehicle/disaster.rs. */
+static_assert(SPR_ROTOR_MOVING_1 == 3902 && SPR_ROTOR_MOVING_3 == 3904 && SPR_BLIMP_CRASHING == 3906 && SPR_BLIMP_CRASHED == 3907);
+static_assert(SPR_UFO_SMALL_SCOUT == 3908 && SPR_UFO_SMALL_SCOUT_DARKER == 3909 && SPR_F_15_FIRING == 3919 && SPR_AH_64A_FIRING == 3923);
+static_assert(ST_BIG_UFO_DESTROYER == 11 && EV_CRASH_SMOKE == 4 && EV_EXPLOSION_LARGE == 5 && EV_EXPLOSION_SMALL == 7);
 
-	if (v->state < 2) {
-		if (HasBit(v->tick_counter, 0)) return true;
-
-		GetNewVehiclePosResult gp = GetNewVehiclePos(v);
-
-		v->UpdatePosition(gp.x, gp.y, GetAircraftFlightLevel(v));
-
-		if (v->state == 1) {
-			if (++v->age == 38) {
-				v->state = 2;
-				v->age = CalendarTime::MIN_DATE;
-			}
-
-			if (GB(v->tick_counter, 0, 3) == 0) CreateEffectVehicleRel(v, 0, -17, 2, EV_CRASH_SMOKE);
-
-		} else if (v->state == 0) {
-			if (IsValidTile(v->tile) && IsAirportTile(v->tile)) {
-				v->state = 1;
-				v->age = CalendarTime::MIN_DATE;
-
-				AddTileNewsItem(GetEncodedString(STR_NEWS_DISASTER_ZEPPELIN, GetStationIndex(v->tile)), NewsType::Accident, v->tile);
-				AI::NewEvent(GetTileOwner(v->tile), new ScriptEventDisasterZeppelinerCrashed(GetStationIndex(v->tile)));
-			}
-		}
-
-		if (v->y_pos >= (int)((Map::SizeY() + 9) * TILE_SIZE - 1)) {
-			delete v;
-			return false;
-		}
-
-		return true;
-	}
-
-	if (IsValidTile(v->tile) && IsAirportTile(v->tile)) {
-		Station::GetByTile(v->tile)->airport.blocks.Set({AirportBlock::Zeppeliner, AirportBlock::RunwayIn});
-	}
-
-	if (v->state > 2) {
-		if (++v->age <= 13320) return true;
-
-		if (IsValidTile(v->tile) && IsAirportTile(v->tile)) {
-			Station *st = Station::GetByTile(v->tile);
-			st->airport.blocks.Reset({AirportBlock::Zeppeliner, AirportBlock::RunwayIn});
-			AI::NewEvent(GetTileOwner(v->tile), new ScriptEventDisasterZeppelinerCleared(st->index));
-		}
-
-		v->UpdatePosition(v->x_pos, v->y_pos, GetAircraftFlightLevel(v));
-		delete v;
-		return false;
-	}
-
-	int x = v->x_pos;
-	int y = v->y_pos;
-	int z = GetSlopePixelZ(x, y);
-	if (z < v->z_pos) z = v->z_pos - 1;
-	v->UpdatePosition(x, y, z);
-
-	if (++v->age == 1) {
-		CreateEffectVehicleRel(v, 0, 7, 8, EV_EXPLOSION_LARGE);
-		if (_settings_client.sound.disaster) SndPlayVehicleFx(SND_12_EXPLOSION, v);
-		v->image_override = SPR_BLIMP_CRASHING;
-	} else if (v->age == 70) {
-		v->image_override = SPR_BLIMP_CRASHED;
-	} else if (v->age <= 300) {
-		if (GB(v->tick_counter, 0, 3) == 0) {
-			uint32_t r = Random();
-
-			CreateEffectVehicleRel(v,
-				GB(r, 0, 4) - 7,
-				GB(r, 4, 4) - 7,
-				GB(r, 8, 3) + 5,
-				EV_EXPLOSION_SMALL);
-		}
-	} else if (v->age == 350) {
-		v->state = 3;
-		v->age = CalendarTime::MIN_DATE;
-	}
-
-	return true;
-}
-
-/**
- * (Small) Ufo handling, v->state states:
- * 0: Fly around to the middle of the map, then randomly, after a while target a road vehicle
- * 1: Home in on a road vehicle and crash it >:)
- * If not road vehicle was found, only state 0 is used and Ufo disappears after a while
- * @param ufo Ufo to handle.
- * @return whether the tick was successful (i.e. false if the Ufo has been destroyed).
- */
-static bool DisasterTick_Ufo(DisasterVehicle *ufo)
-{
-	ufo->image_override = (HasBit(++ufo->tick_counter, 3)) ? SPR_UFO_SMALL_SCOUT_DARKER : SPR_UFO_SMALL_SCOUT;
-
-	if (ufo->state == 0) {
-		/* Fly around randomly */
-		int x = TileX(ufo->dest_tile) * TILE_SIZE;
-		int y = TileY(ufo->dest_tile) * TILE_SIZE;
-		if (Delta(x, ufo->x_pos) + Delta(y, ufo->y_pos) >= (int)TILE_SIZE) {
-			ufo->direction = GetDirectionTowards(ufo, x, y);
-			GetNewVehiclePosResult gp = GetNewVehiclePos(ufo);
-			ufo->UpdatePosition(gp.x, gp.y, GetAircraftFlightLevel(ufo));
-			return true;
-		}
-		if (++ufo->age < 6) {
-			ufo->dest_tile = RandomTile();
-			return true;
-		}
-		ufo->state = 1;
-
-		uint n = 0; // Total number of targetable road vehicles.
-		for (const Company *c : Company::Iterate()) {
-			n += c->group_all[VehicleType::Road].num_vehicle;
-		}
-
-		if (n == 0) {
-			/* If there are no targetable road vehicles, destroy the UFO. */
-			delete ufo;
-			return false;
-		}
-
-		n = RandomRange(n); // Choose one of them.
-		for (RoadVehicle *u : RoadVehicle::Iterate()) {
-			/* Find (n+1)-th road vehicle. */
-			if (u->IsFrontEngine() && (n-- == 0)) {
-				if (u->crashed_ctr != 0 || u->disaster_vehicle != VehicleID::Invalid()) {
-					/* Targetted vehicle is crashed or already a target, destroy the UFO. */
-					delete ufo;
-					return false;
-				}
-				/* Target it. */
-				ufo->dest_tile = TileIndex{u->index.base()};
-				ufo->age = CalendarTime::MIN_DATE;
-				u->disaster_vehicle = ufo->index;
-				break;
-			}
-		}
-
-		return true;
-	} else {
-		/* Target a vehicle */
-		RoadVehicle *target = RoadVehicle::Get(ufo->dest_tile.base());
-		assert(target != nullptr && target->type == VehicleType::Road && target->IsFrontEngine());
-
-		uint dist = Delta(ufo->x_pos, target->x_pos) + Delta(ufo->y_pos, target->y_pos);
-
-		if (dist < TILE_SIZE && !target->vehstatus.Test(VehState::Hidden) && target->breakdown_ctr == 0) {
-			target->breakdown_ctr = 3;
-			target->breakdown_delay = 140;
-		}
-
-		ufo->direction = GetDirectionTowards(ufo, target->x_pos, target->y_pos);
-		GetNewVehiclePosResult gp = GetNewVehiclePos(ufo);
-
-		int z = ufo->z_pos;
-		if (dist <= TILE_SIZE && z > target->z_pos) z--;
-		ufo->UpdatePosition(gp.x, gp.y, z);
-
-		/* If the vehicle is hidden in a depot or similar treat it as having "escaped" being crashed to avoid the Ufo looping forever,
-		 * but we'll still explode the surrounding area ;) */
-		if (z <= target->z_pos) {
-			ufo->age++;
-			if (!target->vehstatus.Test(VehState::Hidden) && target->crashed_ctr == 0) {
-				uint victims = target->Crash();
-				target->disaster_vehicle = VehicleID::Invalid();
-
-				AddTileNewsItem(GetEncodedString(STR_NEWS_DISASTER_SMALL_UFO), NewsType::Accident, target->tile);
-
-				AI::NewEvent(target->owner, new ScriptEventVehicleCrashed(target->index, target->tile, ScriptEventVehicleCrashed::CRASH_RV_UFO, victims, target->owner));
-				Game::NewEvent(new ScriptEventVehicleCrashed(target->index, target->tile, ScriptEventVehicleCrashed::CRASH_RV_UFO, victims, target->owner));
-			}
-		}
-
-		/* Destroy? */
-		if (ufo->age > 50) {
-			CreateEffectVehicleRel(ufo, 0, 7, 8, EV_EXPLOSION_LARGE);
-			if (_settings_client.sound.disaster) SndPlayVehicleFx(SND_12_EXPLOSION, ufo);
-			delete ufo;
-			return false;
-		}
-	}
-
-	return true;
-}
+static DisasterVehicle *DV(void *v) { return static_cast<DisasterVehicle *>(v); }
 
 static void DestructIndustry(Industry *i)
 {
@@ -431,142 +241,105 @@ static void DestructIndustry(Industry *i)
 	}
 }
 
-/**
- * Aircraft handling, v->state states:
- * 0: Fly towards the targeted industry
- * 1: If within 15 tiles, fire away rockets and destroy industry
- * 2: Industry explosions
- * 3: Fly out of the map
- * If the industry was removed in the meantime just fly to the end of the map.
- * @param v The disaster vehicle.
- * @param image_override The image at the time the aircraft is firing.
- * @param leave_at_top True iff the vehicle leaves the map at the north side.
- * @param news_message The string that's used as news message.
- * @param behaviour Only attack industries that have this behaviour set.
- * @return \c true iff the vehicle still exists, i.e. has not been destroyed.
- */
-static bool DisasterTick_Aircraft(DisasterVehicle *v, uint16_t image_override, bool leave_at_top, StringID news_message, IndustryBehaviour behaviour)
+/** The valid targets of the big UFO. */
+static bool IsBigUfoTarget(const Train *t)
 {
-	v->tick_counter++;
-	v->image_override = (v->state == 1 && HasBit(v->tick_counter, 2)) ? image_override : 0;
+	return t->IsFrontEngine() // Only the engines
+		&& Company::IsHumanID(t->owner) // Don't break AIs
+		&& IsPlainRailTile(t->tile) // No tunnels
+		&& !t->vehstatus.Test(VehState::Crashed); // Not crashed
+}
 
-	GetNewVehiclePosResult gp = GetNewVehiclePos(v);
-	v->UpdatePosition(gp.x, gp.y, GetAircraftFlightLevel(v));
-
-	if ((leave_at_top && gp.x < (-10 * (int)TILE_SIZE)) || (!leave_at_top && gp.x > (int)(Map::SizeX() * TILE_SIZE + 9 * TILE_SIZE) - 1)) {
-		delete v;
-		return false;
-	}
-
-	if (v->state == 2) {
-		if (GB(v->tick_counter, 0, 2) == 0) {
-			Industry *i = Industry::Get(v->dest_tile.base()); // Industry destructor calls ReleaseDisastersTargetingIndustry, so this is valid
-			int x = TileX(i->location.tile) * TILE_SIZE;
-			int y = TileY(i->location.tile) * TILE_SIZE;
-			uint32_t r = Random();
-
-			CreateEffectVehicleAbove(
-				GB(r,  0, 6) + x,
-				GB(r,  6, 6) + y,
-				GB(r, 12, 4),
-				EV_EXPLOSION_SMALL);
-
-			if (++v->age >= 55) v->state = 3;
+static const RttdDisasterTickHost _disaster_tick_host{
+	[](void *v, int32_t *x, int32_t *y) {
+		GetNewVehiclePosResult gp = GetNewVehiclePos(DV(v));
+		*x = gp.x;
+		*y = gp.y;
+	},
+	[](void *v) { return GetAircraftFlightLevel(DV(v)); },
+	[](void *v, int32_t x, int32_t y, int32_t z) { DV(v)->UpdatePosition(x, y, z); },
+	[](void *v) { DV(v)->UpdatePositionAndViewport(); },
+	[](void *v, int32_t x, int32_t y) -> uint8_t { return to_underlying(GetDirectionTowards(DV(v), x, y)); },
+	[](void *v) { delete DV(v); },
+	[](int32_t x, int32_t y) { return GetSlopePixelZ(x, y); },
+	[](void *v, int32_t x, int32_t y, int32_t z, uint8_t kind) { CreateEffectVehicleRel(static_cast<Vehicle *>(v), x, y, z, static_cast<EffectVehicleType>(kind)); },
+	[](int32_t x, int32_t y, int32_t z, uint8_t kind) { CreateEffectVehicleAbove(x, y, z, static_cast<EffectVehicleType>(kind)); },
+	[](void *v) { if (_settings_client.sound.disaster) SndPlayVehicleFx(SND_12_EXPLOSION, static_cast<Vehicle *>(v)); },
+	[](uint32_t t) { return IsAirportTile(TileIndex{t}); },
+	[](uint32_t t) {
+		TileIndex tile{t};
+		AddTileNewsItem(GetEncodedString(STR_NEWS_DISASTER_ZEPPELIN, GetStationIndex(tile)), NewsType::Accident, tile);
+		AI::NewEvent(GetTileOwner(tile), new ScriptEventDisasterZeppelinerCrashed(GetStationIndex(tile)));
+	},
+	[](uint32_t t, bool block) {
+		TileIndex tile{t};
+		Station *st = Station::GetByTile(tile);
+		if (block) {
+			st->airport.blocks.Set({AirportBlock::Zeppeliner, AirportBlock::RunwayIn});
+		} else {
+			st->airport.blocks.Reset({AirportBlock::Zeppeliner, AirportBlock::RunwayIn});
+			AI::NewEvent(GetTileOwner(tile), new ScriptEventDisasterZeppelinerCleared(st->index));
 		}
-	} else if (v->state == 1) {
-		if (++v->age == 112) {
-			v->state = 2;
-			v->age = CalendarTime::MIN_DATE;
-
-			Industry *i = Industry::Get(v->dest_tile.base()); // Industry destructor calls ReleaseDisastersTargetingIndustry, so this is valid
-			DestructIndustry(i);
-
-			AddIndustryNewsItem(GetEncodedString(news_message, i->town->index), NewsType::Accident, i->index);
-			if (_settings_client.sound.disaster) SndPlayTileFx(SND_12_EXPLOSION, i->location.tile);
+	},
+	[]() {
+		uint n = 0;
+		for (const Company *c : Company::Iterate()) n += c->group_all[VehicleType::Road].num_vehicle;
+		return static_cast<uint32_t>(n);
+	},
+	[](void *v, uint32_t n) {
+		DisasterVehicle *ufo = DV(v);
+		for (RoadVehicle *u : RoadVehicle::Iterate()) {
+			/* Find (n+1)-th road vehicle. */
+			if (u->IsFrontEngine() && (n-- == 0)) {
+				/* Targetted vehicle is crashed or already a target: the UFO is destroyed. */
+				if (u->crashed_ctr != 0 || u->disaster_vehicle != VehicleID::Invalid()) return false;
+				/* Target it. */
+				ufo->dest_tile = TileIndex{u->index.base()};
+				ufo->age = CalendarTime::MIN_DATE;
+				u->disaster_vehicle = ufo->index;
+				break;
+			}
 		}
-	} else if (v->state == 0) {
-		int x = v->x_pos + ((leave_at_top ? -15 : 15) * TILE_SIZE);
-		int y = v->y_pos;
+		return true;
+	},
+	[](uint32_t id, RttdUfoTarget *t) {
+		const RoadVehicle *target = RoadVehicle::Get(id);
+		assert(target != nullptr && target->type == VehicleType::Road && target->IsFrontEngine());
+		*t = {target->x_pos, target->y_pos, target->z_pos, target->vehstatus.Test(VehState::Hidden), target->breakdown_ctr != 0};
+	},
+	[](uint32_t id) {
+		RoadVehicle *target = RoadVehicle::Get(id);
+		target->breakdown_ctr = 3;
+		target->breakdown_delay = 140;
+	},
+	[](uint32_t id) {
+		RoadVehicle *target = RoadVehicle::Get(id);
+		if (target->vehstatus.Test(VehState::Hidden) || target->crashed_ctr != 0) return;
+		uint victims = target->Crash();
+		target->disaster_vehicle = VehicleID::Invalid();
 
-		if ((uint)x > Map::MaxX() * TILE_SIZE - 1) return true;
+		AddTileNewsItem(GetEncodedString(STR_NEWS_DISASTER_SMALL_UFO), NewsType::Accident, target->tile);
 
-		TileIndex tile = TileVirtXY(x, y);
-		if (!IsTileType(tile, TileType::Industry)) return true;
-
+		AI::NewEvent(target->owner, new ScriptEventVehicleCrashed(target->index, target->tile, ScriptEventVehicleCrashed::CRASH_RV_UFO, victims, target->owner));
+		Game::NewEvent(new ScriptEventVehicleCrashed(target->index, target->tile, ScriptEventVehicleCrashed::CRASH_RV_UFO, victims, target->owner));
+	},
+	[](uint32_t t, uint8_t kind, uint32_t *industry) -> uint8_t {
+		TileIndex tile{t};
+		if (!IsTileType(tile, TileType::Industry)) return 0;
 		IndustryID ind = GetIndustryIndex(tile);
-		v->dest_tile = TileIndex{ind.base()};
-
-		if (GetIndustrySpec(Industry::Get(ind)->type)->behaviour.Test(behaviour)) {
-			v->state = 1;
-			v->age = CalendarTime::MIN_DATE;
-		}
-	}
-
-	return true;
-}
-
-/** Airplane handling. @copydoc DisasterVehicleTickProc */
-static bool DisasterTick_Airplane(DisasterVehicle *v)
-{
-	return DisasterTick_Aircraft(v, SPR_F_15_FIRING, true, STR_NEWS_DISASTER_AIRPLANE_OIL_REFINERY, IndustryBehaviour::AirplaneAttacks);
-}
-
-/** Helicopter handling. @copydoc DisasterVehicleTickProc */
-static bool DisasterTick_Helicopter(DisasterVehicle *v)
-{
-	return DisasterTick_Aircraft(v, SPR_AH_64A_FIRING, false, STR_NEWS_DISASTER_HELICOPTER_FACTORY, IndustryBehaviour::ChopperAttacks);
-}
-
-/** Helicopter rotor blades; keep these spinning. @copydoc DisasterVehicleTickProc */
-static bool DisasterTick_Helicopter_Rotors(DisasterVehicle *v)
-{
-	v->tick_counter++;
-	if (HasBit(v->tick_counter, 0)) return true;
-
-	SpriteID &cur_image = v->sprite_cache.sprite_seq.seq[0].sprite;
-	if (++cur_image > SPR_ROTOR_MOVING_3) cur_image = SPR_ROTOR_MOVING_1;
-
-	v->UpdatePositionAndViewport();
-
-	return true;
-}
-
-/**
- * (Big) Ufo handling, v->state states:
- * 0: Fly around to the middle of the map, then randomly for a while and home in on a piece of rail
- * 1: Land there and breakdown all trains in a radius of 12 tiles; and now we wait...
- *    because as soon as the Ufo lands, a fighter jet, a Skyranger, is called to clear up the mess.
- * @copydoc DisasterVehicleTickProc
- */
-static bool DisasterTick_Big_Ufo(DisasterVehicle *v)
-{
-	v->tick_counter++;
-
-	if (v->state == 1) {
-		int x = TileX(v->dest_tile) * TILE_SIZE + TILE_SIZE / 2;
-		int y = TileY(v->dest_tile) * TILE_SIZE + TILE_SIZE / 2;
-		if (Delta(v->x_pos, x) + Delta(v->y_pos, y) >= 8) {
-			v->direction = GetDirectionTowards(v, x, y);
-
-			GetNewVehiclePosResult gp = GetNewVehiclePos(v);
-			v->UpdatePosition(gp.x, gp.y, GetAircraftFlightLevel(v));
-			return true;
-		}
-
-		if (!IsValidTile(v->dest_tile)) {
-			/* Make sure we don't land outside the map. */
-			delete v;
-			return false;
-		}
-
-		int z = GetSlopePixelZ(v->x_pos, v->y_pos);
-		if (z < v->z_pos) {
-			v->UpdatePosition(v->x_pos, v->y_pos, v->z_pos - 1);
-			return true;
-		}
-
-		v->state = 2;
-
+		*industry = ind.base();
+		IndustryBehaviour behaviour = kind == 0 ? IndustryBehaviour::AirplaneAttacks : IndustryBehaviour::ChopperAttacks;
+		return GetIndustrySpec(Industry::Get(ind)->type)->behaviour.Test(behaviour) ? 2 : 1;
+	},
+	[](uint32_t ind) { return Industry::Get(ind)->location.tile.base(); }, // Industry destructor calls ReleaseDisastersTargetingIndustry, so this is valid
+	[](uint32_t ind, uint8_t kind) {
+		Industry *i = Industry::Get(ind);
+		DestructIndustry(i);
+		AddIndustryNewsItem(GetEncodedString(kind == 0 ? STR_NEWS_DISASTER_AIRPLANE_OIL_REFINERY : STR_NEWS_DISASTER_HELICOPTER_FACTORY, i->town->index), NewsType::Accident, i->index);
+		if (_settings_client.sound.disaster) SndPlayTileFx(SND_12_EXPLOSION, i->location.tile);
+	},
+	[](void *vp) {
+		DisasterVehicle *v = DV(vp);
 		for (Vehicle *target : Vehicle::Iterate()) {
 			if (target->IsGroundVehicle()) {
 				if (Delta(target->x_pos, v->x_pos) + Delta(target->y_pos, v->y_pos) <= 12 * (int)TILE_SIZE) {
@@ -579,169 +352,48 @@ static bool DisasterTick_Big_Ufo(DisasterVehicle *v)
 		Town *t = ClosestTownFromTile(v->dest_tile, UINT_MAX);
 		AddTileNewsItem(GetEncodedString(STR_NEWS_DISASTER_BIG_UFO, t->index), NewsType::Accident, v->tile);
 
-		if (!Vehicle::CanAllocateItem(2)) {
-			delete v;
-			return false;
-		}
+		if (!Vehicle::CanAllocateItem(2)) return false;
 		DisasterVehicle *u = DisasterVehicle::Create(-6 * (int)TILE_SIZE, v->y_pos, Direction::SW, ST_BIG_UFO_DESTROYER, v->index);
 		DisasterVehicle *w = DisasterVehicle::Create(-6 * (int)TILE_SIZE, v->y_pos, Direction::SW, ST_BIG_UFO_DESTROYER_SHADOW);
 		u->SetNext(w);
-	} else if (v->state == 0) {
-		int x = TileX(v->dest_tile) * TILE_SIZE;
-		int y = TileY(v->dest_tile) * TILE_SIZE;
-		if (Delta(x, v->x_pos) + Delta(y, v->y_pos) >= (int)TILE_SIZE) {
-			v->direction = GetDirectionTowards(v, x, y);
-			GetNewVehiclePosResult gp = GetNewVehiclePos(v);
-			v->UpdatePosition(gp.x, gp.y, GetAircraftFlightLevel(v));
-			return true;
-		}
-
-		if (++v->age < 6) {
-			v->dest_tile = RandomTile();
-			return true;
-		}
-		v->state = 1;
-
-		const auto is_valid_target = [](const Train *t) {
-			return t->IsFrontEngine() // Only the engines
-				&& Company::IsHumanID(t->owner) // Don't break AIs
-				&& IsPlainRailTile(t->tile) // No tunnels
-				&& !t->vehstatus.Test(VehState::Crashed); // Not crashed
-		};
-
-		uint n = 0; // Total number of targetable trains.
+		return true;
+	},
+	[]() {
+		uint32_t n = 0;
 		for (const Train *t : Train::Iterate()) {
-			if (is_valid_target(t)) n++;
+			if (IsBigUfoTarget(t)) n++;
 		}
-
-		if (n == 0) {
-			/* If there are no targetable trains, destroy the UFO. */
-			delete v;
-			return false;
-		}
-
-		n = RandomRange(n); // Choose one of them.
+		return n;
+	},
+	[](uint32_t n) -> uint32_t {
 		for (const Train *t : Train::Iterate()) {
 			/* Find (n+1)-th train. */
-			if (is_valid_target(t) && (n-- == 0)) {
-				/* Target it. */
-				v->dest_tile = t->tile;
-				v->age = CalendarTime::MIN_DATE;
-				break;
-			}
+			if (IsBigUfoTarget(t) && (n-- == 0)) return t->tile.base();
 		}
-	}
-
-	return true;
-}
-
-/**
- * Skyranger destroying (Big) Ufo handling, v->state states:
- * 0: Home in on landed Ufo and shoot it down.
- * @copydoc DisasterVehicleTickProc
- */
-static bool DisasterTick_Big_Ufo_Destroyer(DisasterVehicle *v)
-{
-	v->tick_counter++;
-
-	GetNewVehiclePosResult gp = GetNewVehiclePos(v);
-	v->UpdatePosition(gp.x, gp.y, GetAircraftFlightLevel(v));
-
-	if (gp.x > (int)(Map::SizeX() * TILE_SIZE + 9 * TILE_SIZE) - 1) {
-		delete v;
-		return false;
-	}
-
-	if (v->state == 0) {
-		Vehicle *u = Vehicle::Get(v->big_ufo_destroyer_target);
-		if (Delta(v->x_pos, u->x_pos) > (int)TILE_SIZE) return true;
-		v->state = 1;
-
+		NOT_REACHED();
+	},
+	[](uint32_t id) { return Vehicle::Get(id)->x_pos; },
+	[](uint32_t id) {
+		Vehicle *u = Vehicle::Get(id);
 		CreateEffectVehicleRel(u, 0, 7, 8, EV_EXPLOSION_LARGE);
 		if (_settings_client.sound.disaster) SndPlayVehicleFx(SND_12_EXPLOSION, u);
-
 		delete u;
-
-		for (int i = 0; i != 80; i++) {
-			uint32_t r = Random();
-			CreateEffectVehicleAbove(
-				GB(r, 0, 6) + v->x_pos - 32,
-				GB(r, 5, 6) + v->y_pos - 32,
-				0,
-				EV_EXPLOSION_SMALL);
-		}
-
-		for (int dy = -3; dy < 3; dy++) {
-			for (int dx = -3; dx < 3; dx++) {
-				TileIndex tile = TileAddWrap(v->tile, dx, dy);
-				if (tile != INVALID_TILE) DisasterClearSquare(tile);
-			}
-		}
-	}
-
-	return true;
-}
-
-/**
- * Submarine, v->state states:
- * Unused, just float around aimlessly and pop up at different places, turning around.
- * @copydoc DisasterVehicleTickProc
- */
-static bool DisasterTick_Submarine(DisasterVehicle *v)
-{
-	v->tick_counter++;
-
-	if (++v->age > 8880) {
-		delete v;
-		return false;
-	}
-
-	if (!HasBit(v->tick_counter, 0)) return true;
-
-	TileIndex tile = v->tile + TileOffsByDiagDir(DirToDiagDir(v->direction));
-	if (IsValidTile(tile)) {
-		TrackBits trackbits = TrackdirBitsToTrackBits(GetTileTrackStatus(tile, TransportType::Water, RoadTramType::Invalid).trackdirs);
-		if (trackbits == TRACK_BIT_ALL && !Chance16(1, 90)) {
-			GetNewVehiclePosResult gp = GetNewVehiclePos(v);
-			v->UpdatePosition(gp.x, gp.y, v->z_pos);
-			return true;
-		}
-	}
-
-	v->direction = ChangeDir(v->direction, GB(Random(), 0, 1) ? DirDiff::Right90 : DirDiff::Left90);
-
-	return true;
-}
-
-
-/** No-op vehicle tick. @copydoc DisasterVehicleTickProc */
-static bool DisasterTick_NULL([[maybe_unused]] DisasterVehicle *v)
-{
-	return true;
-}
-
-/**
- * Perform any actions for a given vehicle.
- * @param v The vehicle to check.
- * @return \c true iff the vehicle still exists, i.e. has not been destroyed.
- */
-using DisasterVehicleTickProc = bool(DisasterVehicle *v);
-
-static DisasterVehicleTickProc * const _disastervehicle_tick_procs[] = {
-	DisasterTick_Zeppeliner, DisasterTick_NULL,
-	DisasterTick_Ufo,        DisasterTick_NULL,
-	DisasterTick_Airplane,   DisasterTick_NULL,
-	DisasterTick_Helicopter, DisasterTick_NULL, DisasterTick_Helicopter_Rotors,
-	DisasterTick_Big_Ufo,    DisasterTick_NULL, DisasterTick_Big_Ufo_Destroyer,
-	DisasterTick_NULL,
-	DisasterTick_Submarine,
-	DisasterTick_Submarine,
+	},
+	[](uint32_t tile) { DisasterClearSquare(TileIndex{tile}); },
+	[](uint32_t t) { return TrackdirBitsToTrackBits(GetTileTrackStatus(TileIndex{t}, TransportType::Water, RoadTramType::Invalid).trackdirs) == TRACK_BIT_ALL; },
+	false,
 };
-
 
 bool DisasterVehicle::Tick()
 {
-	return _disastervehicle_tick_procs[this->subtype](this);
+	RttdDisasterTickHost host = _disaster_tick_host;
+	host.freeform_edges = _settings_game.construction.freeform_edges;
+	static_assert(sizeof(this->state) == 2 && sizeof(this->age) == 4 && sizeof(this->image_override) == 4 && sizeof(this->direction) == 1);
+	RttdDisasterView view{this, this->subtype, &this->x_pos, &this->y_pos, &this->z_pos, &this->tick_counter, &this->state,
+			reinterpret_cast<int32_t *>(&this->age), &this->image_override, reinterpret_cast<uint8_t *>(&this->direction),
+			reinterpret_cast<uint32_t *>(&this->tile), reinterpret_cast<uint32_t *>(&this->dest_tile), this->big_ufo_destroyer_target.base(),
+			&this->sprite_cache.sprite_seq.seq[0].sprite};
+	return rttd_disaster_tick(&view, &host, &_random);
 }
 
 typedef void DisasterInitProc();

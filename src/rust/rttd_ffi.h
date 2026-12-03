@@ -1146,4 +1146,67 @@ extern "C" {
 	void rttd_disaster_daily(uint16_t *delay, bool disasters, int32_t year, const RttdDisasterHost *h, struct Randomizer *random);
 }
 
+
+/* Movement of disaster vehicles (rust/openrttd/src/vehicle/disaster.rs). */
+/** A disaster vehicle (vehicle::disaster::DisasterView). */
+struct RttdDisasterView {
+	void *v;
+	uint8_t subtype;
+	int32_t *x_pos;
+	int32_t *y_pos;
+	int32_t *z_pos;
+	uint8_t *tick_counter;
+	uint16_t *state;
+	int32_t *age;
+	uint32_t *image_override;
+	uint8_t *direction;
+	uint32_t *tile;
+	uint32_t *dest_tile;
+	uint32_t big_ufo_destroyer_target;
+	uint32_t *sprite;
+};
+/** A road vehicle targeted by the small UFO (vehicle::disaster::UfoTarget). */
+struct RttdUfoTarget {
+	int32_t x_pos;
+	int32_t y_pos;
+	int32_t z_pos;
+	bool hidden;
+	bool broken_down;
+};
+/** The C++ parts of the movement of disaster vehicles (vehicle::disaster::DisasterTickHost). */
+struct RttdDisasterTickHost {
+	void (*new_pos)(void *v, int32_t *x, int32_t *y);
+	int32_t (*flight_level)(void *v);
+	void (*update_position)(void *v, int32_t x, int32_t y, int32_t z);
+	void (*update_viewport)(void *v);
+	uint8_t (*direction_towards)(void *v, int32_t x, int32_t y);
+	void (*del)(void *v);
+	int32_t (*slope_pixel_z)(int32_t x, int32_t y);
+	void (*effect_rel)(void *v, int32_t x, int32_t y, int32_t z, uint8_t kind);
+	void (*effect_above)(int32_t x, int32_t y, int32_t z, uint8_t kind);
+	void (*explosion_sound)(void *v);
+	bool (*is_airport_tile)(uint32_t tile);
+	void (*zeppelin_news)(uint32_t tile);
+	void (*airport_blocks)(uint32_t tile, bool block);
+	uint32_t (*road_vehicle_count)();
+	bool (*ufo_pick_target)(void *v, uint32_t n);
+	void (*ufo_target)(uint32_t id, RttdUfoTarget *t);
+	void (*ufo_break_down)(uint32_t id);
+	void (*ufo_crash)(uint32_t id);
+	uint8_t (*industry_at)(uint32_t tile, uint8_t kind, uint32_t *industry);
+	uint32_t (*industry_tile)(uint32_t industry);
+	void (*destruct_industry)(uint32_t industry, uint8_t kind);
+	bool (*big_ufo_lands)(void *v);
+	uint32_t (*train_target_count)();
+	uint32_t (*train_target_tile)(uint32_t n);
+	int32_t (*destroyer_target_x)(uint32_t id);
+	void (*destroy_target)(uint32_t id);
+	void (*clear_square)(uint32_t tile);
+	bool (*water_all_tracks)(uint32_t tile);
+	bool freeform_edges;
+};
+extern "C" {
+	bool rttd_disaster_tick(const RttdDisasterView *v, const RttdDisasterTickHost *h, struct Randomizer *random);
+}
+
 #endif /* RTTD_FFI_H */
