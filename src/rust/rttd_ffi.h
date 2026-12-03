@@ -928,4 +928,31 @@ extern "C" {
 	bool rttd_industry_transport(RttdProducedCargo *p, size_t n, uint8_t minimal_cargo, bool recession, const RttdIndustryCargoSink *sink);
 }
 
+
+/* Local authority actions (rust/openrttd/src/town/actions.rs). */
+/** What decides which actions a company can perform in a town (town::actions::ActionInput). */
+struct RttdTownActionInput {
+	bool spectator;
+	bool bribe;
+	bool exclusive_rights;
+	bool fund_buildings;
+	bool fund_roads;
+	uint8_t unwanted;
+	int16_t rating;
+	bool has_statue;
+	uint8_t exclusivity;
+	uint8_t exclusive_counter;
+	uint8_t current_company;
+	int64_t available_money;
+	int64_t price;
+};
+extern "C" {
+	uint8_t rttd_town_action_mask(const RttdTownActionInput *i);
+	uint8_t rttd_town_action_cost(uint8_t action);
+	uint16_t rttd_town_fund_grow_counter(uint16_t grow_counter, uint16_t growth_rate);
+	bool rttd_town_bribe_fails(struct Randomizer *random);
+	int32_t rttd_town_change_rating(int32_t rating, int32_t add, int32_t max);
+	uint32_t rttd_town_statue_position(const uint32_t *tiles, size_t n, void *ctx, bool (*can_clear)(void *ctx, uint32_t tile));
+}
+
 #endif /* RTTD_FFI_H */

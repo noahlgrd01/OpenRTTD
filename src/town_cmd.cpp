@@ -2314,17 +2314,9 @@ CommandCost CmdDeleteTown(DoCommandFlags flags, TownID town_id)
  */
 uint8_t GetTownActionCost(TownAction action)
 {
-	/**
-	 * Factor in the cost of each town action.
-	 * @see TownActions
-	 */
-	static const uint8_t town_action_costs[] = {
-		2, 4, 9, 35, 48, 53, 117, 175
-	};
-	static_assert(std::size(town_action_costs) == to_underlying(TownAction::End));
-
-	assert(to_underlying(action) < std::size(town_action_costs));
-	return town_action_costs[to_underlying(action)];
+	/* The cost factors are in Rust: rust/openrttd/src/town/actions.rs. */
+	assert(to_underlying(action) < to_underlying(TownAction::End));
+	return rttd_town_action_cost(to_underlying(action));
 }
 
 /**
@@ -2416,42 +2408,10 @@ static CommandCost TownActionBuildStatue(Town *t, DoCommandFlags flags)
 {
 	if (!Object::CanAllocateItem()) return CommandCost(STR_ERROR_TOO_MANY_OBJECTS);
 
-	static const int STATUE_NUMBER_INNER_TILES = 25; // Number of tiles int the center of the city, where we try to protect houses.
-
-	TileIndex best_position = INVALID_TILE; ///< Best position found so far.
-	uint tile_count = 0; ///< Number of tiles tried.
-	for (auto tile : SpiralTileSequence(t->xy, 9)) {
-		tile_count++;
-
-		/* Statues can be build on slopes, just like houses. Only the steep slopes is a no go. */
-		if (IsSteepSlope(GetTileSlope(tile))) continue;
-		/* Don't build statues under bridges. */
-		if (IsBridgeAbove(tile)) continue;
-
-		/* A clear-able open space is always preferred. */
-		if ((IsTileType(tile, TileType::Clear) || IsTileType(tile, TileType::Trees)) && CheckClearTile(tile)) {
-			best_position = tile;
-			break;
-		}
-
-		bool house = IsTileType(tile, TileType::House);
-
-		/* Searching inside the inner circle. */
-		if (tile_count <= STATUE_NUMBER_INNER_TILES) {
-			/* Save first house in inner circle. */
-			if (house && best_position == INVALID_TILE && CheckClearTile(tile)) {
-				best_position = tile;
-			}
-
-			/* If we have reached the end of the inner circle, and have a saved house, terminate the search. */
-			if (tile_count == STATUE_NUMBER_INNER_TILES && best_position != INVALID_TILE) break;
-		}
-
-		/* Searching outside the circle, just pick the first possible spot. */
-		if (!house || !CheckClearTile(tile)) continue;
-		best_position = tile;
-		break;
-	}
+	/* The place is chosen in Rust among the tiles around the centre: rust/openrttd/src/town/actions.rs. */
+	std::vector<uint32_t> tiles;
+	for (auto tile : SpiralTileSequence(t->xy, 9)) tiles.push_back(tile.base());
+	TileIndex best_position{rttd_town_statue_position(tiles.data(), tiles.size(), nullptr, [](void *, uint32_t tile) { return CheckClearTile(TileIndex{tile}); })};
 	if (best_position == INVALID_TILE) return CommandCost(STR_ERROR_STATUE_NO_SUITABLE_PLACE);
 
 	if (flags.Test(DoCommandFlag::Execute)) {
@@ -2491,7 +2451,7 @@ static CommandCost TownActionFundBuildings(Town *t, DoCommandFlags flags)
 		 * tick-perfect and gives player some time window where they can
 		 * spam funding with the exact same efficiency.
 		 */
-		t->grow_counter = std::min<uint16_t>(t->grow_counter, 2 * Ticks::TOWN_GROWTH_TICKS - (t->growth_rate - t->grow_counter) % Ticks::TOWN_GROWTH_TICKS);
+		t->grow_counter = rttd_town_fund_grow_counter(t->grow_counter, t->growth_rate);
 
 		SetWindowDirty(WindowClass::TownView, t->index);
 	}
@@ -2538,7 +2498,7 @@ static CommandCost TownActionBuyRights(Town *t, DoCommandFlags flags)
 static CommandCost TownActionBribe(Town *t, DoCommandFlags flags)
 {
 	if (flags.Test(DoCommandFlag::Execute)) {
-		if (Chance16(1, 14)) {
+		if (rttd_town_bribe_fails(&_random)) {
 			/* set as unwanted for 6 months */
 			t->unwanted[_current_company] = 6;
 
@@ -2593,49 +2553,14 @@ static_assert(std::size(_town_action_proc) == to_underlying(TownAction::End));
  */
 TownActions GetMaskOfTownActions(CompanyID cid, const Town *t)
 {
-	TownActions buttons{};
-
-	/* Spectators and unwanted have no options */
-	if (cid != COMPANY_SPECTATOR && !(_settings_game.economy.bribe && t->unwanted[cid])) {
-
-		/* Actions worth more than this are not able to be performed */
-		Money avail = GetAvailableMoney(cid);
-
-		/* Check the action bits for validity and
-		 * if they are valid add them */
-		for (TownAction cur : EnumRange(TownAction::End)) {
-
-			/* Is the company prohibited from bribing ? */
-			if (cur == TownAction::Bribe) {
-				/* Company can't bribe if setting is disabled */
-				if (!_settings_game.economy.bribe) continue;
-				/* Company can bribe if another company has exclusive transport rights,
-				 * or its standing with the town is less than outstanding. */
-				if (t->ratings[cid] >= RATING_BRIBE_MAXIMUM) {
-					if (t->exclusivity == _current_company) continue;
-					if (t->exclusive_counter == 0) continue;
-				}
-			}
-
-			/* Is the company not able to buy exclusive rights ? */
-			if (cur == TownAction::BuyRights && (!_settings_game.economy.exclusive_rights || t->exclusive_counter != 0)) continue;
-
-			/* Is the company not able to fund buildings ? */
-			if (cur == TownAction::FundBuildings && !_settings_game.economy.fund_buildings) continue;
-
-			/* Is the company not able to fund local road reconstruction? */
-			if (cur == TownAction::RoadRebuild && !_settings_game.economy.fund_roads) continue;
-
-			/* Is the company not able to build a statue ? */
-			if (cur == TownAction::BuildStatue && t->statues.Test(cid)) continue;
-
-			if (avail >= GetTownActionCost(cur) * _price[Price::TownAction] >> 8) {
-				buttons.Set(cur);
-			}
-		}
-	}
-
-	return buttons;
+	/* Spectators have no options; the rules are in Rust: rust/openrttd/src/town/actions.rs. */
+	if (cid == COMPANY_SPECTATOR) return {};
+	RttdTownActionInput input{
+		false, _settings_game.economy.bribe, _settings_game.economy.exclusive_rights, _settings_game.economy.fund_buildings, _settings_game.economy.fund_roads,
+		t->unwanted[cid], t->ratings[cid], t->statues.Test(cid), t->exclusivity.base(), t->exclusive_counter, _current_company.base(),
+		GetAvailableMoney(cid).base(), _price[Price::TownAction].base(),
+	};
+	return TownActions{rttd_town_action_mask(&input)};
 }
 
 /**
@@ -2896,18 +2821,7 @@ void ChangeTownRating(Town *t, int add, int max, DoCommandFlags flags)
 		return;
 	}
 
-	int rating = GetRating(t);
-	if (add < 0) {
-		if (rating > max) {
-			rating += add;
-			if (rating < max) rating = max;
-		}
-	} else {
-		if (rating < max) {
-			rating += add;
-			if (rating > max) rating = max;
-		}
-	}
+	int rating = rttd_town_change_rating(GetRating(t), add, max);
 	if (_town_rating_test) {
 		_town_test_ratings[t] = rating;
 	} else {
