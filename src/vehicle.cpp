@@ -1340,6 +1340,8 @@ static void BreakdownEnded(void *veh)
  */
 bool Vehicle::HandleBreakdown()
 {
+	/* Not broken down: nothing to do (the common case, without building the view). */
+	if (this->breakdown_ctr == 0) return false;
 	static const RttdBreakdownHost host{BreakdownStarted, BreakdownEnded};
 	RttdBreakdownVehicle view = BreakdownView(this);
 	return rttd_vehicle_handle_breakdown(&view, &host);

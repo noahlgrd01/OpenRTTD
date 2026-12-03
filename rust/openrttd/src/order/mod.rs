@@ -201,6 +201,21 @@ pub struct OrderSpan {
     pub num_manual_orders: u8,
 }
 
+impl OrderSpan {
+    /// The order at an index of this snapshot of the order list (`Vehicle::GetOrder`).
+    fn get(&self, index: u8) -> Option<Order> {
+        if self.orders.is_null() || index >= self.num_orders {
+            return None;
+        }
+        // SAFETY: index is within the C++ vector, which is not changed while the snapshot is used.
+        Some(unsafe { *self.orders.add(index as usize) })
+    }
+
+    fn is_implicit(&self, index: u8) -> bool {
+        self.get(index).is_some_and(|o| o.is_type(OT_IMPLICIT))
+    }
+}
+
 /// `ClosestDepot`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -307,12 +322,7 @@ impl Veh<'_> {
     }
     /// `Vehicle::GetOrder`.
     pub(crate) fn order(&self, index: u8) -> Option<Order> {
-        let s = self.span();
-        if s.orders.is_null() || index >= s.num_orders {
-            return None;
-        }
-        // SAFETY: index is within the C++ vector.
-        Some(unsafe { *s.orders.add(index as usize) })
+        self.span().get(index)
     }
     #[allow(clippy::mut_from_ref)] // The state lives in the C++ vehicle, not in self.
     pub(crate) fn current_order(&self) -> &mut Order {
@@ -332,9 +342,6 @@ impl Veh<'_> {
     fn implicit(&self) -> &mut u8 {
         unsafe { &mut *self.0.cur_implicit_order_index }
     }
-    fn is_implicit(&self, index: u8) -> bool {
-        self.order(index).is_some_and(|o| o.is_type(OT_IMPLICIT))
-    }
     fn invalidate(&self, data: i32) {
         call!(invalidate_order(self.0.v, data))
     }
@@ -351,7 +358,7 @@ impl Veh<'_> {
                 if *self.real() >= s.num_orders {
                     *self.real() = 0;
                 }
-                if !self.is_implicit(*self.real()) {
+                if !s.is_implicit(*self.real()) {
                     break;
                 }
             }
@@ -365,14 +372,15 @@ impl Veh<'_> {
         if *self.implicit() == *self.real() {
             self.skip_to_next_real_order_index();
         }
-        let n = self.num_orders();
+        let s = self.span();
+        let n = s.num_orders;
         debug_assert!(*self.real() == 0 || *self.real() < n);
         loop {
             *self.implicit() += 1;
             if *self.implicit() >= n {
                 *self.implicit() = 0;
             }
-            if *self.implicit() == *self.real() || self.is_implicit(*self.implicit()) {
+            if *self.implicit() == *self.real() || s.is_implicit(*self.implicit()) {
                 break;
             }
         }
@@ -396,7 +404,7 @@ impl Veh<'_> {
             *self.real() = 0;
         }
         if s.num_manual_orders > 0 {
-            while self.is_implicit(*self.real()) {
+            while s.is_implicit(*self.real()) {
                 *self.real() += 1;
                 if *self.real() >= s.num_orders {
                     *self.real() = 0;
@@ -410,9 +418,7 @@ impl Veh<'_> {
     /// `CheckForValidOrders`: whether an aircraft has an order with a real destination.
     fn has_valid_orders(&self) -> bool {
         let s = self.span();
-        (0..s.num_orders)
-            .filter_map(|i| self.order(i))
-            .any(|o| o.is_goto_order() && (!o.is_type(OT_GOTO_DEPOT) || o.depot_action_type() & ODATF_NEAREST_DEPOT == 0))
+        (0..s.num_orders).filter_map(|i| s.get(i)).any(|o| o.is_goto_order() && (!o.is_type(OT_GOTO_DEPOT) || o.depot_action_type() & ODATF_NEAREST_DEPOT == 0))
     }
 
     /// The current real order, or `None` when there is none or only implicit orders.
