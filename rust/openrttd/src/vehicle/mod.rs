@@ -12,6 +12,7 @@
 pub mod aircraft;
 pub mod airport;
 pub mod breakdown;
+pub mod disaster;
 pub mod effect;
 pub mod engine;
 pub mod fta;

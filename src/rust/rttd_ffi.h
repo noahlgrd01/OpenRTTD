@@ -1122,4 +1122,28 @@ extern "C" {
 	bool rttd_train_loco_handler(const RttdLocoView *t, const RttdLocoHost *h, bool mode);
 }
 
+
+/* Start of disasters (rust/openrttd/src/vehicle/disaster.rs). */
+/** An industry that can be targeted by a disaster (vehicle::disaster::DisasterIndustry). */
+struct RttdDisasterIndustry {
+	void *industry;
+	uint32_t tile;
+};
+/** The C++ parts of starting disasters (vehicle::disaster::DisasterHost). */
+struct RttdDisasterHost {
+	bool (*can_allocate)(uint32_t n);
+	void *(*create)(int32_t x, int32_t y, uint8_t direction, uint8_t subtype);
+	void (*set_next)(void *v, void *u);
+	void (*set_dest_tile)(void *v, uint32_t tile);
+	int32_t (*airport_x)();
+	void (*industries)(uint8_t kind, void *ctx, void (*push)(void *ctx, RttdDisasterIndustry i));
+	void (*subsidence_news)(void *industry);
+	void (*clear_square)(uint32_t tile);
+	bool freeform_edges;
+};
+extern "C" {
+	uint16_t rttd_disaster_reset_delay(struct Randomizer *random);
+	void rttd_disaster_daily(uint16_t *delay, bool disasters, int32_t year, const RttdDisasterHost *h, struct Randomizer *random);
+}
+
 #endif /* RTTD_FFI_H */

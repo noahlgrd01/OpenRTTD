@@ -24,6 +24,7 @@
 
 
 #include "stdafx.h"
+#include "rust/rttd_ffi.h"
 
 #include "aircraft.h"
 #include "disaster_vehicle.h"
@@ -746,244 +747,47 @@ bool DisasterVehicle::Tick()
 typedef void DisasterInitProc();
 
 
-/**
- * Zeppeliner which crashes on an airport if one found,
- * otherwise crashes on a random tile
- */
-static void Disaster_Zeppeliner_Init()
-{
-	if (!Vehicle::CanAllocateItem(2)) return;
+/* The start of disasters (delay, choice by year, initialisation) is in Rust: rust/openrttd/src/vehicle/disaster.rs. */
+static_assert(ST_BIG_SUBMARINE == 14 && ST_HELICOPTER_ROTORS == 8);
 
-	/* Pick a random place, unless we find an airport */
-	int x = TileX(RandomTile()) * TILE_SIZE + TILE_SIZE / 2;
-
-	for (const Station *st : Station::Iterate()) {
-		if (!st->airport.IsEmpty() && (st->airport.type == AT_SMALL || st->airport.type == AT_LARGE)) {
-			x = (TileX(st->airport.tile) + 2) * TILE_SIZE;
-			break;
+static const RttdDisasterHost _disaster_host{
+	[](uint32_t n) { return Vehicle::CanAllocateItem(n); },
+	[](int32_t x, int32_t y, uint8_t direction, uint8_t subtype) -> void * {
+		return DisasterVehicle::Create(x, y, static_cast<Direction>(direction), static_cast<DisasterSubType>(subtype));
+	},
+	[](void *v, void *u) { static_cast<DisasterVehicle *>(v)->SetNext(static_cast<DisasterVehicle *>(u)); },
+	[](void *v, uint32_t tile) { static_cast<DisasterVehicle *>(v)->dest_tile = TileIndex{tile}; },
+	[]() -> int32_t {
+		for (const Station *st : Station::Iterate()) {
+			if (!st->airport.IsEmpty() && (st->airport.type == AT_SMALL || st->airport.type == AT_LARGE)) return TileX(st->airport.tile);
 		}
-	}
-
-	DisasterVehicle *v = DisasterVehicle::Create(x, 0, Direction::SE, ST_ZEPPELINER);
-	/* Allocate shadow */
-	DisasterVehicle *u = DisasterVehicle::Create(x, 0, Direction::SE, ST_ZEPPELINER_SHADOW);
-	v->SetNext(u);
-}
-
-
-/**
- * Ufo which flies around aimlessly from the middle of the map a bit
- * until it locates a road vehicle which it targets and then destroys
- */
-static void Disaster_Small_Ufo_Init()
-{
-	if (!Vehicle::CanAllocateItem(2)) return;
-
-	int x = TileX(RandomTile()) * TILE_SIZE + TILE_SIZE / 2;
-	DisasterVehicle *v = DisasterVehicle::Create(x, 0, Direction::SE, ST_SMALL_UFO);
-	v->dest_tile = TileXY(Map::SizeX() / 2, Map::SizeY() / 2);
-
-	/* Allocate shadow */
-	DisasterVehicle *u = DisasterVehicle::Create(x, 0, Direction::SE, ST_SMALL_UFO_SHADOW);
-	v->SetNext(u);
-}
-
-
-/** Combat airplane which destroys an oil refinery. */
-static void Disaster_Airplane_Init()
-{
-	if (!Vehicle::CanAllocateItem(2)) return;
-
-	Industry *found = nullptr;
-
-	for (Industry *i : Industry::Iterate()) {
-		if (GetIndustrySpec(i->type)->behaviour.Test(IndustryBehaviour::AirplaneAttacks) &&
-				(found == nullptr || Chance16(1, 2))) {
-			found = i;
+		return -1;
+	},
+	[](uint8_t kind, void *ctx, void (*push)(void *ctx, RttdDisasterIndustry i)) {
+		IndustryBehaviour behaviour = kind == 0 ? IndustryBehaviour::AirplaneAttacks : kind == 1 ? IndustryBehaviour::ChopperAttacks : IndustryBehaviour::CanSubsidence;
+		for (Industry *i : Industry::Iterate()) {
+			if (GetIndustrySpec(i->type)->behaviour.Test(behaviour)) push(ctx, {i, i->location.tile.base()});
 		}
-	}
-
-	if (found == nullptr) return;
-
-	/* Start from the bottom (south side) of the map */
-	int x = (Map::SizeX() + 9) * TILE_SIZE - 1;
-	int y = TileY(found->location.tile) * TILE_SIZE + 37;
-
-	DisasterVehicle *v = DisasterVehicle::Create(x, y, Direction::NE, ST_AIRPLANE);
-	DisasterVehicle *u = DisasterVehicle::Create(x, y, Direction::NE, ST_AIRPLANE_SHADOW);
-	v->SetNext(u);
-}
-
-
-/** Combat helicopter that destroys a factory */
-static void Disaster_Helicopter_Init()
-{
-	if (!Vehicle::CanAllocateItem(3)) return;
-
-	Industry *found = nullptr;
-
-	for (Industry *i : Industry::Iterate()) {
-		if (GetIndustrySpec(i->type)->behaviour.Test(IndustryBehaviour::ChopperAttacks) &&
-				(found == nullptr || Chance16(1, 2))) {
-			found = i;
-		}
-	}
-
-	if (found == nullptr) return;
-
-	int x = -16 * (int)TILE_SIZE;
-	int y = TileY(found->location.tile) * TILE_SIZE + 37;
-
-	DisasterVehicle *v = DisasterVehicle::Create(x, y, Direction::SW, ST_HELICOPTER);
-	DisasterVehicle *u = DisasterVehicle::Create(x, y, Direction::SW, ST_HELICOPTER_SHADOW);
-	v->SetNext(u);
-
-	DisasterVehicle *w = DisasterVehicle::Create(x, y, Direction::SW, ST_HELICOPTER_ROTORS);
-	u->SetNext(w);
-}
-
-
-/** Big Ufo which lands on a piece of rail and will consequently be shot down by a combat airplane, destroying the surroundings. */
-static void Disaster_Big_Ufo_Init()
-{
-	if (!Vehicle::CanAllocateItem(2)) return;
-
-	int x = TileX(RandomTile()) * TILE_SIZE + TILE_SIZE / 2;
-	int y = Map::MaxX() * TILE_SIZE - 1;
-
-	DisasterVehicle *v = DisasterVehicle::Create(x, y, Direction::NW, ST_BIG_UFO);
-	v->dest_tile = TileXY(Map::SizeX() / 2, Map::SizeY() / 2);
-
-	/* Allocate shadow */
-	DisasterVehicle *u = DisasterVehicle::Create(x, y, Direction::NW, ST_BIG_UFO_SHADOW);
-	v->SetNext(u);
-}
-
-
-/**
- * Initialise a submarine.
- * @param subtype The sub type of submarine.
- */
-static void Disaster_Submarine_Init(DisasterSubType subtype)
-{
-	if (!Vehicle::CanAllocateItem()) return;
-
-	int y;
-	Direction dir;
-	uint32_t r = Random();
-	int x = TileX(RandomTileSeed(r)) * TILE_SIZE + TILE_SIZE / 2;
-
-	if (HasBit(r, 31)) {
-		y = Map::MaxY() * TILE_SIZE - TILE_SIZE / 2 - 1;
-		dir = Direction::NW;
-	} else {
-		y = TILE_SIZE / 2;
-		if (_settings_game.construction.freeform_edges) y += TILE_SIZE;
-		dir = Direction::SE;
-	}
-	if (!IsWaterTile(TileVirtXY(x, y))) return;
-
-	DisasterVehicle::Create(x, y, dir, subtype);
-}
-
-/** Curious submarine #1, just floats around. */
-static void Disaster_Small_Submarine_Init()
-{
-	Disaster_Submarine_Init(ST_SMALL_SUBMARINE);
-}
-
-
-/** Curious submarine #2, just floats around. */
-static void Disaster_Big_Submarine_Init()
-{
-	Disaster_Submarine_Init(ST_BIG_SUBMARINE);
-}
-
-
-/**
- * Coal mine catastrophe, destroys a stretch of 30 tiles of
- * land in a certain direction
- */
-static void Disaster_CoalMine_Init()
-{
-	int index = GB(Random(), 0, 4);
-
-	for (uint m = 0; m < 15; m++) {
-		for (const Industry *i : Industry::Iterate()) {
-			if (GetIndustrySpec(i->type)->behaviour.Test(IndustryBehaviour::CanSubsidence) && --index < 0) {
-				AddTileNewsItem(GetEncodedString(STR_NEWS_DISASTER_COAL_MINE_SUBSIDENCE, i->town->index), NewsType::Accident, i->location.tile + TileDiffXY(1, 1)); // keep the news, even when the mine closes
-
-				{
-					TileIndex tile = i->location.tile;
-					TileIndexDiff step = TileOffsByDiagDir((DiagDirection)GB(Random(), 0, 2));
-
-					for (uint n = 0; n < 30; n++) {
-						DisasterClearSquare(tile);
-						tile += step;
-						if (!IsValidTile(tile)) break;
-					}
-				}
-				return;
-			}
-		}
-	}
-}
-
-/** Initialisation function and time period to run the different disasters. */
-struct DisasterCreation {
-	DisasterInitProc *init_proc;      ///< The init function for this disaster.
-	TimerGameCalendar::Year min_year; ///< The first year this disaster will occur.
-	TimerGameCalendar::Year max_year; ///< The last year this disaster will occur.
+	},
+	[](void *ind) {
+		const Industry *i = static_cast<const Industry *>(ind);
+		AddTileNewsItem(GetEncodedString(STR_NEWS_DISASTER_COAL_MINE_SUBSIDENCE, i->town->index), NewsType::Accident, i->location.tile + TileDiffXY(1, 1)); // keep the news, even when the mine closes
+	},
+	[](uint32_t tile) { DisasterClearSquare(TileIndex{tile}); },
+	false,
 };
 
-/** Table per disaster subtype when to create disasters, and how to create them. */
-static const DisasterCreation _disasters[] = {
-	{Disaster_Zeppeliner_Init,      TimerGameCalendar::Year{1930}, TimerGameCalendar::Year{1955}}, // zeppeliner
-	{Disaster_Small_Ufo_Init,       TimerGameCalendar::Year{1940}, TimerGameCalendar::Year{1970}}, // ufo {small}
-	{Disaster_Airplane_Init,        TimerGameCalendar::Year{1960}, TimerGameCalendar::Year{1990}}, // airplane
-	{Disaster_Helicopter_Init,      TimerGameCalendar::Year{1970}, TimerGameCalendar::Year{2000}}, // helicopter
-	{Disaster_Big_Ufo_Init,         TimerGameCalendar::Year{2000}, TimerGameCalendar::Year{2100}}, // ufo {big}
-	{Disaster_Small_Submarine_Init, TimerGameCalendar::Year{1940}, TimerGameCalendar::Year{1965}}, // submarine {small}
-	{Disaster_Big_Submarine_Init,   TimerGameCalendar::Year{1975}, TimerGameCalendar::Year{2010}}, // submarine {big}
-	{Disaster_CoalMine_Init,        TimerGameCalendar::Year{1950}, TimerGameCalendar::Year{1985}}, // coalmine
-};
-
-/** Create a random disaster, if there is one available. */
-static void DoDisaster()
-{
-	std::vector<DisasterInitProc *> available_disasters;
-
-	for (auto &disaster : _disasters) {
-		if (TimerGameCalendar::year >= disaster.min_year && TimerGameCalendar::year < disaster.max_year) {
-			available_disasters.push_back(disaster.init_proc);
-		}
-	}
-
-	if (available_disasters.empty()) return;
-
-	available_disasters[RandomRange(static_cast<uint32_t>(available_disasters.size()))]();
-}
-
-/** Resets the introduction of the next disaster. */
-static void ResetDisasterDelay()
-{
-	_disaster_delay = GB(Random(), 0, 9) + 730;
-}
-
-/** Daily trigger to check whether to add a new disaster. */
 static const IntervalTimer<TimerGameEconomy> _economy_disaster_daily({TimerGameEconomy::Trigger::Day, TimerGameEconomy::Priority::Disaster}, [](auto)
 {
-	if (--_disaster_delay != 0) return;
-
-	ResetDisasterDelay();
-
-	if (_settings_game.difficulty.disasters != 0) DoDisaster();
+	RttdDisasterHost host = _disaster_host;
+	host.freeform_edges = _settings_game.construction.freeform_edges;
+	rttd_disaster_daily(&_disaster_delay, _settings_game.difficulty.disasters != 0, TimerGameCalendar::year.base(), &host, &_random);
 });
 
 /** Starts up disasters. */
 void StartupDisasters()
 {
-	ResetDisasterDelay();
+	_disaster_delay = rttd_disaster_reset_delay(&_random);
 }
 
 /**
