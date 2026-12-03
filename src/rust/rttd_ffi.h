@@ -1005,4 +1005,47 @@ extern "C" {
 	void rttd_tile_loop_rail(uint32_t tile, const RttdRailLoopHost *h);
 }
 
+
+/* House tile loop (rust/openrttd/src/town/tileloop.rs). */
+/** The properties of the house on a tile (town::tileloop::HouseTileInfo). */
+struct RttdHouseTileInfo {
+	bool newgrf;
+	uint8_t building_flags;
+	uint8_t population;
+	uint8_t mail_generation;
+	uint8_t minimum_life;
+	bool produce_callback;
+};
+/** The town of a house (town::tileloop::HouseTownInfo). */
+struct RttdHouseTownInfo {
+	void *town;
+	uint32_t xy;
+	bool growing;
+	uint16_t *time_until_rebuild;
+};
+/** The settings and C++ parts of the house tile loop (town::tileloop::TownTileHost). */
+struct RttdTownTileHost {
+	uint8_t cargogen_mode;
+	bool allow_town_roads;
+	uint64_t tick_counter;
+	const RttdTownCargo *passengers;
+	size_t n_passengers;
+	const RttdTownCargo *mail;
+	size_t n_mail;
+	void (*house_info)(uint32_t tile, RttdHouseTileInfo *info);
+	bool (*newgrf_tile_loop)(uint32_t tile);
+	void (*construction_stage_changed)(uint32_t tile);
+	void (*completed)(uint32_t tile);
+	void (*add_animated)(uint32_t tile);
+	void (*town)(uint32_t tile, RttdHouseTownInfo *info);
+	void (*newgrf_cargo)(uint32_t tile, uint32_t r, const RttdTownCargoSink *sink);
+	bool (*can_delete)(uint32_t tile);
+	void (*clear_house)(void *town, uint32_t tile);
+	void (*try_build_house)(void *town, uint32_t tile, uint8_t modes);
+	void (*mark_dirty)(uint32_t tile);
+};
+extern "C" {
+	void rttd_tile_loop_town(uint32_t tile, const RttdTownTileHost *h, const RttdTownCargoSink *sink, struct Randomizer *random);
+}
+
 #endif /* RTTD_FFI_H */

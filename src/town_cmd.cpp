@@ -470,50 +470,6 @@ static void RemoveNearbyStations(Town *t, TileIndex tile, BuildingFlags flags)
 	}
 }
 
-/**
- * Helper function for house construction stage progression.
- * @param tile TileIndex of the house (or parts of it) to construct.
- */
-static void AdvanceSingleHouseConstruction(TileIndex tile)
-{
-	assert(IsTileType(tile, TileType::House));
-
-	/* Progress in construction stages */
-	IncHouseConstructionTick(tile);
-	if (GetHouseConstructionTick(tile) != 0) return;
-
-	TriggerHouseAnimation_ConstructionStageChanged(tile, false);
-
-	if (IsHouseCompleted(tile)) {
-		/* Now that construction is complete, we can add the population of the
-		 * building to the town. */
-		ChangePopulation(Town::GetByTile(tile), HouseSpec::Get(GetHouseType(tile))->population);
-		ResetHouseAge(tile);
-	}
-	MarkTileDirtyByTile(tile);
-}
-
-/**
- * Increase the construction stage of a house.
- * @param tile The tile of the house under construction.
- */
-static void AdvanceHouseConstruction(TileIndex tile)
-{
-	BuildingFlags flags = HouseSpec::Get(GetHouseType(tile))->building_flags;
-	if (flags.Any(BUILDING_HAS_1_TILE))  AdvanceSingleHouseConstruction(TileAddXY(tile, 0, 0));
-	if (flags.Any(BUILDING_2_TILES_Y))   AdvanceSingleHouseConstruction(TileAddXY(tile, 0, 1));
-	if (flags.Any(BUILDING_2_TILES_X))   AdvanceSingleHouseConstruction(TileAddXY(tile, 1, 0));
-	if (flags.Any(BUILDING_HAS_4_TILES)) AdvanceSingleHouseConstruction(TileAddXY(tile, 1, 1));
-}
-
-/**
- * Generate cargo for a house, scaled by the current economy scale.
- * @param t The current town.
- * @param cargo Type of cargo to generate, usually CT_PASSENGERS or CT_MAIL.
- * @param amount The number of cargo units.
- * @param stations Available stations for this house.
- * @param affected_by_recession Is this cargo halved during recessions?
- */
 /* The cargo generation of houses is in Rust: rust/openrttd/src/town/cargo.rs. */
 
 /** Where the cargo of a house goes. */
@@ -537,122 +493,73 @@ static RttdTownCargoSink TownCargoSink(TownCargoTarget &target)
 	return {&target, TownCargoGenerated, EconomyIsInRecession(), _settings_game.economy.town_cargo_scale, _game_mode == GameMode::Menu};
 }
 
-static void TownGenerateHouseCargo(TownCargoTarget &target, TownProductionEffect tpe, uint8_t rate, bool binomial)
-{
-	std::vector<RttdTownCargo> cargoes;
-	for (const CargoSpec *cs : CargoSpec::town_production_cargoes[tpe]) cargoes.push_back({static_cast<uint8_t>(cs->Index()), cs->town_production_multiplier});
-	RttdTownCargoSink sink = TownCargoSink(target);
-	rttd_town_generate_house_cargo(&sink, cargoes.data(), cargoes.size(), rate, binomial, &_random);
-}
 
 /** @copydoc TileLoopProc */
 static void TileLoop_Town(TileIndex tile)
 {
-	HouseID house_id = GetHouseType(tile);
+	/* The tile loop of houses is in Rust: rust/openrttd/src/town/tileloop.rs. */
+	static_assert(to_underlying(BuildingFlag::IsAnimated) == 5 && TOWN_HOUSE_COMPLETED == 3);
+	std::vector<RttdTownCargo> pax;
+	for (const CargoSpec *cs : CargoSpec::town_production_cargoes[TownProductionEffect::Passengers]) pax.push_back({static_cast<uint8_t>(cs->Index()), cs->town_production_multiplier});
+	std::vector<RttdTownCargo> mail;
+	for (const CargoSpec *cs : CargoSpec::town_production_cargoes[TownProductionEffect::Mail]) mail.push_back({static_cast<uint8_t>(cs->Index()), cs->town_production_multiplier});
 
-	/* NewHouseTileLoop returns false if Callback 21 succeeded, i.e. the house
-	 * doesn't exist any more, so don't continue here. */
-	if (house_id >= NEW_HOUSE_OFFSET && !NewHouseTileLoop(tile)) return;
+	RttdTownTileHost host{
+		to_underlying(_settings_game.economy.town_cargogen_mode), _settings_game.economy.allow_town_roads, TimerGameTick::counter,
+		pax.data(), pax.size(), mail.data(), mail.size(),
+		[](uint32_t t, RttdHouseTileInfo *info) {
+			HouseID house_id = GetHouseType(TileIndex{t});
+			const HouseSpec *hs = HouseSpec::Get(house_id);
+			*info = {house_id >= NEW_HOUSE_OFFSET, hs->building_flags.base(), hs->population, hs->mail_generation, hs->minimum_life,
+					hs->callback_mask.Test(HouseCallbackMask::ProduceCargo)};
+		},
+		[](uint32_t t) { return NewHouseTileLoop(TileIndex{t}); },
+		[](uint32_t t) { TriggerHouseAnimation_ConstructionStageChanged(TileIndex{t}, false); },
+		[](uint32_t t) { ChangePopulation(Town::GetByTile(TileIndex{t}), HouseSpec::Get(GetHouseType(TileIndex{t}))->population); },
+		[](uint32_t t) { AddAnimatedTile(TileIndex{t}); },
+		[](uint32_t t, RttdHouseTownInfo *info) {
+			Town *town = Town::GetByTile(TileIndex{t});
+			*info = {town, town->xy.base(), town->flags.Test(TownFlag::IsGrowing), &town->time_until_rebuild};
+		},
+		[](uint32_t t, uint32_t r, const RttdTownCargoSink *sink) {
+			TileIndex tile{t};
+			HouseID house_id = GetHouseType(tile);
+			const HouseSpec *hs = HouseSpec::Get(house_id);
+			Town *town = Town::GetByTile(tile);
+			for (uint i = 0; i < 256; i++) {
+				uint16_t callback = GetHouseCallback(CBID_HOUSE_PRODUCE_CARGO, i, r, house_id, town, tile);
 
-	if (!IsHouseCompleted(tile)) {
-		/* Construction is not completed, so we advance a construction stage. */
-		AdvanceHouseConstruction(tile);
-		return;
-	}
+				if (callback == CALLBACK_FAILED || callback == CALLBACK_HOUSEPRODCARGO_END) break;
 
-	const HouseSpec *hs = HouseSpec::Get(house_id);
+				CargoType cargo = GetCargoTranslation(GB(callback, 8, 7), hs->grf_prop.grffile);
+				if (!IsValidCargoType(cargo)) continue;
 
-	/* If the lift has a destination, it is already an animated tile. */
-	if (hs->building_flags.Test(BuildingFlag::IsAnimated) &&
-			house_id < NEW_HOUSE_OFFSET &&
-			!LiftHasDestination(tile) &&
-			Chance16(1, 2)) {
-		AddAnimatedTile(tile);
-	}
+				uint amt = GB(callback, 0, 8);
+				if (amt == 0) continue;
 
-	Town *t = Town::GetByTile(tile);
-	uint32_t r = Random();
+				/* NewGRF-supplied town cargos are not affected by recessions. */
+				rttd_town_generate_cargo(sink, cargo, amt, false, &_random);
+			}
+		},
+		[](uint32_t t) {
+			AutoRestoreBackup cur_company(_current_company, OWNER_TOWN);
+			return CanDeleteHouse(TileIndex{t});
+		},
+		[](void *town, uint32_t t) {
+			AutoRestoreBackup cur_company(_current_company, OWNER_TOWN);
+			ClearTownHouse(static_cast<Town *>(town), TileIndex{t});
+		},
+		[](void *town, uint32_t t, uint8_t modes) {
+			AutoRestoreBackup cur_company(_current_company, OWNER_TOWN);
+			TryBuildTownHouse(static_cast<Town *>(town), TileIndex{t}, TownExpandModes{modes});
+		},
+		[](uint32_t t) { MarkTileDirtyByTile(TileIndex{t}); },
+	};
 
 	StationFinder stations(TileArea(tile, 1, 1));
-	TownCargoTarget target{t, stations};
-
-	if (hs->callback_mask.Test(HouseCallbackMask::ProduceCargo)) {
-		for (uint i = 0; i < 256; i++) {
-			uint16_t callback = GetHouseCallback(CBID_HOUSE_PRODUCE_CARGO, i, r, house_id, t, tile);
-
-			if (callback == CALLBACK_FAILED || callback == CALLBACK_HOUSEPRODCARGO_END) break;
-
-			CargoType cargo = GetCargoTranslation(GB(callback, 8, 7), hs->grf_prop.grffile);
-			if (!IsValidCargoType(cargo)) continue;
-
-			uint amt = GB(callback, 0, 8);
-			if (amt == 0) continue;
-
-			/* NewGRF-supplied town cargos are not affected by recessions. */
-			RttdTownCargoSink sink = TownCargoSink(target);
-			rttd_town_generate_cargo(&sink, cargo, amt, false, &_random);
-		}
-	} else {
-		switch (_settings_game.economy.town_cargogen_mode) {
-			case TownCargoGenMode::Original:
-				/* Original (quadratic) cargo generation algorithm */
-				TownGenerateHouseCargo(target, TownProductionEffect::Passengers, hs->population, false);
-				TownGenerateHouseCargo(target, TownProductionEffect::Mail, hs->mail_generation, false);
-				break;
-
-			case TownCargoGenMode::Bitcount:
-				/* Binomial distribution per tick, by a series of coin flips */
-				/* Reduce generation rate to a 1/4, using tile bits to spread out distribution.
-				 * As tick counter is incremented by 256 between each call, we ignore the lower 8 bits. */
-				if (GB(TimerGameTick::counter, 8, 2) == GB(tile.base(), 0, 2)) {
-					TownGenerateHouseCargo(target, TownProductionEffect::Passengers, hs->population, true);
-					TownGenerateHouseCargo(target, TownProductionEffect::Mail, hs->mail_generation, true);
-				}
-				break;
-
-			default:
-				NOT_REACHED();
-		}
-	}
-
-	AutoRestoreBackup cur_company(_current_company, OWNER_TOWN);
-
-	if (hs->building_flags.Any(BUILDING_HAS_1_TILE) &&
-			t->flags.Test(TownFlag::IsGrowing) &&
-			CanDeleteHouse(tile) &&
-			GetHouseAge(tile) >= hs->minimum_life &&
-			--t->time_until_rebuild == 0) {
-		t->time_until_rebuild = GB(r, 16, 8) + 192;
-
-		ClearTownHouse(t, tile);
-
-		/* Rebuild with another house? */
-		if (GB(r, 24, 8) >= 12) {
-			/* If we are multi-tile houses, make sure to replace the house
-			 * closest to city center. If we do not do this, houses tend to
-			 * wander away from roads and other houses. */
-			if (hs->building_flags.Any(BUILDING_HAS_2_TILES)) {
-				/* House tiles are always the most north tile. Move the new
-				 * house to the south if we are north of the city center. */
-				TileIndexDiffC grid_pos = TileIndexToTileIndexDiffC(t->xy, tile);
-				int x = Clamp(grid_pos.x, 0, 1);
-				int y = Clamp(grid_pos.y, 0, 1);
-
-				if (hs->building_flags.Test(BuildingFlag::Size2x2)) {
-					tile = TileAddXY(tile, x, y);
-				} else if (hs->building_flags.Test(BuildingFlag::Size1x2)) {
-					tile = TileAddXY(tile, 0, y);
-				} else if (hs->building_flags.Test(BuildingFlag::Size2x1)) {
-					tile = TileAddXY(tile, x, 0);
-				}
-			}
-
-			TownExpandModes modes{TownExpandMode::Buildings};
-			if (_settings_game.economy.allow_town_roads) modes.Set(TownExpandMode::Roads);
-
-			TryBuildTownHouse(t, tile, modes);
-		}
-	}
+	TownCargoTarget target{IsTileType(tile, TileType::House) ? Town::GetByTile(tile) : nullptr, stations};
+	RttdTownCargoSink sink = TownCargoSink(target);
+	rttd_tile_loop_town(tile.base(), &host, &sink, &_random);
 }
 
 /** @copydoc ClearTileProc */
