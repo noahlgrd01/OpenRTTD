@@ -12,6 +12,7 @@
 // `(*(&raw mut HOST))` is the required way to access a `static mut` without creating a reference to it.
 #![allow(clippy::deref_addrof)]
 
+pub mod cargo;
 pub mod growth;
 pub mod houses;
 pub mod rates;

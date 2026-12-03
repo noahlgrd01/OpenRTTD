@@ -69,8 +69,15 @@ static uint ScaleByInverseCargoScale(uint num, bool town)
 	return std::max((num * 100) / percentage, 1u);
 }
 
+/** The cargo scale settings (town::cargo::CargoScale in Rust). */
+struct RttdCargoScale {
+	uint16_t percentage; ///< The town or industry cargo scale setting.
+	bool menu; ///< In the menu, where the settings don't exist yet.
+};
+extern "C" uint32_t rttd_scale_by_cargo_scale(uint32_t num, const RttdCargoScale *s, Randomizer *random);
+
 /**
- * Scale a number by the cargo scale setting.
+ * Scale a number by the cargo scale setting; computed in Rust (rust/openrttd/src/town/cargo.rs).
  * @param num The number to scale.
  * @param town Are we scaling town production, or industry production?
  * @return The number scaled by the current cargo scale setting. May be 0.
@@ -79,21 +86,8 @@ inline uint ScaleByCargoScale(uint num, bool town)
 {
 	/* Don't bother scaling in the menu, especially since settings don't exist when starting OpenTTD and trying to read them crashes the game. */
 	if (_game_mode == GameMode::Menu) return num;
-
-	if (num == 0) return num;
-
-	uint16_t percentage = (town ? _settings_game.economy.town_cargo_scale : _settings_game.economy.industry_cargo_scale);
-
-	/* We might not need to do anything. */
-	if (percentage == 100) return num;
-
-	uint scaled = (num * percentage) / 100;
-
-	/* We might round down to 0, so we compensate with a random chance approximately equal to the economy scale,
-	 *  e.g. at 25% scale there's a 1/4 chance to round up to 1. */
-	if (scaled == 0 && Chance16(1, ScaleByInverseCargoScale(1, town))) return 1;
-
-	return scaled;
+	RttdCargoScale s{town ? _settings_game.economy.town_cargo_scale : _settings_game.economy.industry_cargo_scale, false};
+	return rttd_scale_by_cargo_scale(num, &s, &_random);
 }
 
 #endif /* ECONOMY_FUNC_H */

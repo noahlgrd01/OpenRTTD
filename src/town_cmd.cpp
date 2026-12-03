@@ -514,67 +514,35 @@ static void AdvanceHouseConstruction(TileIndex tile)
  * @param stations Available stations for this house.
  * @param affected_by_recession Is this cargo halved during recessions?
  */
-static void TownGenerateCargo(Town *t, CargoType cargo, uint amount, StationFinder &stations, bool affected_by_recession)
+/* The cargo generation of houses is in Rust: rust/openrttd/src/town/cargo.rs. */
+
+/** Where the cargo of a house goes. */
+struct TownCargoTarget {
+	Town *t; ///< The town of the house.
+	StationFinder &stations; ///< The stations around the house.
+};
+
+static void TownCargoGenerated(void *ctx, uint8_t c, uint32_t amount)
 {
-	if (amount == 0) return;
-
-	/* All production is halved during a recession (except for NewGRF-supplied town cargo). */
-	if (affected_by_recession && EconomyIsInRecession()) {
-		amount = (amount + 1) >> 1;
-	}
-
-	/* Scale by cargo scale setting. */
-	amount = ScaleByCargoScale(amount, true);
-	if (amount == 0) return;
-
+	TownCargoTarget &target = *static_cast<TownCargoTarget *>(ctx);
+	CargoType cargo = static_cast<CargoType>(c);
 	/* Actually generate cargo and update town statistics. */
-	auto &supplied = t->GetOrCreateCargoSupplied(cargo);
+	auto &supplied = target.t->GetOrCreateCargoSupplied(cargo);
 	supplied.history[THIS_MONTH].production += amount;
-	supplied.history[THIS_MONTH].transported += MoveGoodsToStation(cargo, amount, {t->index, SourceType::Town}, stations.GetStations());;
+	supplied.history[THIS_MONTH].transported += MoveGoodsToStation(cargo, amount, {target.t->index, SourceType::Town}, target.stations.GetStations());
 }
 
-/**
- * Generate cargo for a house using the original algorithm.
- * @param t The current town.
- * @param tpe The town production effect.
- * @param rate The town's product rate for this production.
- * @param stations Available stations for this house.
- */
-static void TownGenerateCargoOriginal(Town *t, TownProductionEffect tpe, uint8_t rate, StationFinder &stations)
+static RttdTownCargoSink TownCargoSink(TownCargoTarget &target)
 {
-	for (const CargoSpec *cs : CargoSpec::town_production_cargoes[tpe]) {
-		uint32_t r = Random();
-		if (GB(r, 0, 8) < rate) {
-			CargoType cargo_type = cs->Index();
-			uint amt = (GB(r, 0, 8) * cs->town_production_multiplier / TOWN_PRODUCTION_DIVISOR) / 8 + 1;
-
-			TownGenerateCargo(t, cargo_type, amt, stations, true);
-		}
-	}
+	return {&target, TownCargoGenerated, EconomyIsInRecession(), _settings_game.economy.town_cargo_scale, _game_mode == GameMode::Menu};
 }
 
-/**
- * Generate cargo for a house using the binomial algorithm.
- * @param t The current town.
- * @param tpe The town production effect.
- * @param rate The town's product rate for this production.
- * @param stations Available stations for this house.
- */
-static void TownGenerateCargoBinomial(Town *t, TownProductionEffect tpe, uint8_t rate, StationFinder &stations)
+static void TownGenerateHouseCargo(TownCargoTarget &target, TownProductionEffect tpe, uint8_t rate, bool binomial)
 {
-	for (const CargoSpec *cs : CargoSpec::town_production_cargoes[tpe]) {
-		CargoType cargo_type = cs->Index();
-		uint32_t r = Random();
-
-		/* Make a bitmask with up to 32 bits set, one for each potential pax. */
-		int genmax = (rate + 7) / 8;
-		uint32_t genmask = (genmax >= 32) ? 0xFFFFFFFF : ((1 << genmax) - 1);
-
-		/* Mask random value by potential pax and count number of actual pax. */
-		uint amt = CountBits(r & genmask) * cs->town_production_multiplier / TOWN_PRODUCTION_DIVISOR;
-
-		TownGenerateCargo(t, cargo_type, amt, stations, true);
-	}
+	std::vector<RttdTownCargo> cargoes;
+	for (const CargoSpec *cs : CargoSpec::town_production_cargoes[tpe]) cargoes.push_back({static_cast<uint8_t>(cs->Index()), cs->town_production_multiplier});
+	RttdTownCargoSink sink = TownCargoSink(target);
+	rttd_town_generate_house_cargo(&sink, cargoes.data(), cargoes.size(), rate, binomial, &_random);
 }
 
 /** @copydoc TileLoopProc */
@@ -606,6 +574,7 @@ static void TileLoop_Town(TileIndex tile)
 	uint32_t r = Random();
 
 	StationFinder stations(TileArea(tile, 1, 1));
+	TownCargoTarget target{t, stations};
 
 	if (hs->callback_mask.Test(HouseCallbackMask::ProduceCargo)) {
 		for (uint i = 0; i < 256; i++) {
@@ -620,14 +589,15 @@ static void TileLoop_Town(TileIndex tile)
 			if (amt == 0) continue;
 
 			/* NewGRF-supplied town cargos are not affected by recessions. */
-			TownGenerateCargo(t, cargo, amt, stations, false);
+			RttdTownCargoSink sink = TownCargoSink(target);
+			rttd_town_generate_cargo(&sink, cargo, amt, false, &_random);
 		}
 	} else {
 		switch (_settings_game.economy.town_cargogen_mode) {
 			case TownCargoGenMode::Original:
 				/* Original (quadratic) cargo generation algorithm */
-				TownGenerateCargoOriginal(t, TownProductionEffect::Passengers, hs->population, stations);
-				TownGenerateCargoOriginal(t, TownProductionEffect::Mail, hs->mail_generation, stations);
+				TownGenerateHouseCargo(target, TownProductionEffect::Passengers, hs->population, false);
+				TownGenerateHouseCargo(target, TownProductionEffect::Mail, hs->mail_generation, false);
 				break;
 
 			case TownCargoGenMode::Bitcount:
@@ -635,8 +605,8 @@ static void TileLoop_Town(TileIndex tile)
 				/* Reduce generation rate to a 1/4, using tile bits to spread out distribution.
 				 * As tick counter is incremented by 256 between each call, we ignore the lower 8 bits. */
 				if (GB(TimerGameTick::counter, 8, 2) == GB(tile.base(), 0, 2)) {
-					TownGenerateCargoBinomial(t, TownProductionEffect::Passengers, hs->population, stations);
-					TownGenerateCargoBinomial(t, TownProductionEffect::Mail, hs->mail_generation, stations);
+					TownGenerateHouseCargo(target, TownProductionEffect::Passengers, hs->population, true);
+					TownGenerateHouseCargo(target, TownProductionEffect::Mail, hs->mail_generation, true);
 				}
 				break;
 

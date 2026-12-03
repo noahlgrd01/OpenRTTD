@@ -811,4 +811,24 @@ extern "C" {
 	bool rttd_vehicle_handle_breakdown(const RttdBreakdownVehicle *b, const RttdBreakdownHost *h);
 }
 
+
+/* Town cargo generation (rust/openrttd/src/town/cargo.rs); the cargo scale is in economy_func.h. */
+/** A cargo produced by a town production effect (town::cargo::TownCargo). */
+struct RttdTownCargo {
+	uint8_t cargo;
+	uint16_t multiplier;
+};
+/** Where generated town cargo goes (town::cargo::TownCargoSink). */
+struct RttdTownCargoSink {
+	void *ctx;
+	void (*generate)(void *ctx, uint8_t cargo, uint32_t amount);
+	bool recession;
+	uint16_t scale_percentage; ///< RttdCargoScale::percentage.
+	bool scale_menu; ///< RttdCargoScale::menu.
+};
+extern "C" {
+	void rttd_town_generate_cargo(const RttdTownCargoSink *sink, uint8_t cargo, uint32_t amount, bool affected_by_recession, struct Randomizer *random);
+	void rttd_town_generate_house_cargo(const RttdTownCargoSink *sink, const RttdTownCargo *cargoes, size_t n, uint8_t rate, bool binomial, struct Randomizer *random);
+}
+
 #endif /* RTTD_FFI_H */
