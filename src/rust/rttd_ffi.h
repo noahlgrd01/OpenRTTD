@@ -777,4 +777,38 @@ extern "C" {
 	void rttd_company_quarter_rollover(RttdCompanyEconomyEntry (*old)[24], RttdCompanyEconomyEntry *cur, uint8_t *num_valid);
 }
 
+
+/* Vehicle breakdowns (rust/openrttd/src/vehicle/breakdown.rs). */
+/** A vehicle for the breakdown handling (vehicle::breakdown::BreakdownVehicle). */
+struct RttdBreakdownVehicle {
+	void *v;
+	uint16_t *reliability;
+	uint16_t reliability_spd_dec;
+	uint8_t *breakdown_ctr;
+	uint8_t *breakdown_delay;
+	uint8_t *breakdown_chance;
+	uint8_t *breakdowns_since_last_service;
+	uint16_t *cur_speed;
+	uint16_t engine_reliability;
+	uint8_t vtype;
+	bool loading;
+	bool stopped;
+	uint8_t tick_counter;
+};
+/** The settings of the breakdowns (vehicle::breakdown::BreakdownSettings). */
+struct RttdBreakdownSettings {
+	uint8_t breakdowns;
+	bool no_servicing_if_no_breakdowns;
+	bool menu;
+};
+/** The C++ parts of Vehicle::HandleBreakdown (vehicle::breakdown::BreakdownHost). */
+struct RttdBreakdownHost {
+	void (*started)(void *v);
+	void (*ended)(void *v);
+};
+extern "C" {
+	bool rttd_vehicle_check_breakdown(const RttdBreakdownVehicle *b, const RttdBreakdownSettings *s, struct Randomizer *random);
+	bool rttd_vehicle_handle_breakdown(const RttdBreakdownVehicle *b, const RttdBreakdownHost *h);
+}
+
 #endif /* RTTD_FFI_H */

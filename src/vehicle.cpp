@@ -1277,69 +1277,59 @@ void DecreaseVehicleValue(Vehicle *v)
 	SetWindowDirty(WindowClass::VehicleDetails, v->index);
 }
 
-static const uint8_t _breakdown_chance[64] = {
-	  3,   3,   3,   3,   3,   3,   3,   3,
-	  4,   4,   5,   5,   6,   6,   7,   7,
-	  8,   8,   9,   9,  10,  10,  11,  11,
-	 12,  13,  13,  13,  13,  14,  15,  16,
-	 17,  19,  21,  25,  28,  31,  34,  37,
-	 40,  44,  48,  52,  56,  60,  64,  68,
-	 72,  80,  90, 100, 110, 120, 130, 140,
-	150, 170, 190, 210, 230, 250, 250, 250,
-};
+/* CheckVehicleBreakdown and the states of Vehicle::HandleBreakdown are in Rust: rust/openrttd/src/vehicle/breakdown.rs. */
 
 /**
- * Periodic check for a vehicle to maybe break down.
- * @param v The vehicle to consider breaking.
+ * The view of a vehicle for the breakdown handling in Rust.
+ * @param v The vehicle.
+ * @return The view.
  */
+static RttdBreakdownVehicle BreakdownView(Vehicle *v)
+{
+	return {
+		v, &v->reliability, v->reliability_spd_dec, &v->breakdown_ctr, &v->breakdown_delay, &v->breakdown_chance, &v->breakdowns_since_last_service,
+		&v->cur_speed, Engine::Get(v->engine_type)->reliability, to_underlying(v->type), v->current_order.IsType(OT_LOADING),
+		v->vehstatus.Test(VehState::Stopped), v->tick_counter,
+	};
+}
+
 void CheckVehicleBreakdown(Vehicle *v)
 {
-	/* Vehicles in the menu don't break down. */
-	if (_game_mode == GameMode::Menu) return;
+	RttdBreakdownVehicle view = BreakdownView(v);
+	RttdBreakdownSettings settings{to_underlying(_settings_game.difficulty.vehicle_breakdowns), _settings_game.order.no_servicing_if_no_breakdowns, _game_mode == GameMode::Menu};
+	if (rttd_vehicle_check_breakdown(&view, &settings, &_random)) SetWindowDirty(WindowClass::VehicleDetails, v->index);
+}
 
-	/* If both breakdowns and automatic servicing are disabled, we don't decrease reliability or break down. */
-	if (_settings_game.difficulty.vehicle_breakdowns == VehicleBreakdowns::None && _settings_game.order.no_servicing_if_no_breakdowns) return;
+static void BreakdownStarted(void *veh)
+{
+	Vehicle *v = static_cast<Vehicle *>(veh);
+	if (v->type == VehicleType::Aircraft) {
+		/* Aircraft just need this flag, the rest is handled elsewhere */
+		v->vehstatus.Set(VehState::AircraftBroken);
+	} else {
+		if (!PlayVehicleSound(v, VehicleSoundEvent::Breakdown)) {
+			bool train_or_ship = v->type == VehicleType::Train || v->type == VehicleType::Ship;
+			SndPlayVehicleFx((_settings_game.game_creation.landscape != LandscapeType::Toyland) ?
+				(train_or_ship ? SND_10_BREAKDOWN_TRAIN_SHIP : SND_0F_BREAKDOWN_ROADVEHICLE) :
+				(train_or_ship ? SND_3A_BREAKDOWN_TRAIN_SHIP_TOYLAND : SND_35_BREAKDOWN_ROADVEHICLE_TOYLAND), v);
+		}
 
-	/* With Reduced breakdowns, vehicles (un)loading at stations don't lose reliability. */
-	if (_settings_game.difficulty.vehicle_breakdowns == VehicleBreakdowns::Reduced && v->current_order.IsType(OT_LOADING)) return;
-
-	/* Decrease reliability. */
-	int rel_old = v->reliability;
-	v->reliability = Clamp(rel_old - v->reliability_spd_dec, 0, Engine::Get(v->engine_type)->reliability);
-	if ((rel_old >> 8) != (v->reliability >> 8)) SetWindowDirty(WindowClass::VehicleDetails, v->index);
-
-	/* Some vehicles lose reliability but won't break down. */
-	/* Breakdowns are disabled. */
-	if (_settings_game.difficulty.vehicle_breakdowns == VehicleBreakdowns::None) return;
-	/* The vehicle is already broken down. */
-	if (v->breakdown_ctr != 0) return;
-	/* The vehicle is stopped or going very slow. */
-	if (v->cur_speed < 5) return;
-	/* The vehicle has been manually stopped. */
-	if (v->vehstatus.Test(VehState::Stopped)) return;
-
-	/* Time to consider breaking down. */
-
-	uint32_t r = Random();
-
-	/* Increase chance of failure. */
-	int chance = v->breakdown_chance + 1;
-	if (Chance16I(1, 25, r)) chance += 25;
-	v->breakdown_chance = ClampTo<uint8_t>(chance);
-
-	/* Calculate reliability value to use in comparison. */
-	int rel = v->reliability;
-	if (v->type == VehicleType::Ship) rel += 0x6666;
-
-	/* Reduce the chance if the player has chosen the Reduced setting. */
-	if (_settings_game.difficulty.vehicle_breakdowns == VehicleBreakdowns::Reduced) rel += 0x6666;
-
-	/* Check the random chance and inform the vehicle of the result. */
-	if (_breakdown_chance[ClampTo<uint16_t>(rel) >> 10] <= v->breakdown_chance) {
-		v->breakdown_ctr    = GB(r, 16, 6) + 0x3F;
-		v->breakdown_delay  = GB(r, 24, 7) + 0x80;
-		v->breakdown_chance = 0;
+		if (!v->vehstatus.Test(VehState::Hidden) && !EngInfo(v->engine_type)->misc_flags.Test(EngineMiscFlag::NoBreakdownSmoke)) {
+			EffectVehicle *u = CreateEffectVehicleRel(v, 4, 4, 5, EV_BREAKDOWN_SMOKE);
+			if (u != nullptr) u->animation_state = v->breakdown_delay * 2;
+		}
 	}
+
+	v->MarkDirty(); // Update graphics after speed is zeroed
+	SetWindowDirty(WindowClass::VehicleView, v->index);
+	SetWindowDirty(WindowClass::VehicleDetails, v->index);
+}
+
+static void BreakdownEnded(void *veh)
+{
+	Vehicle *v = static_cast<Vehicle *>(veh);
+	v->MarkDirty();
+	SetWindowDirty(WindowClass::VehicleView, v->index);
 }
 
 /**
@@ -1350,64 +1340,9 @@ void CheckVehicleBreakdown(Vehicle *v)
  */
 bool Vehicle::HandleBreakdown()
 {
-	/* Possible states for Vehicle::breakdown_ctr
-	 * 0  - vehicle is running normally
-	 * 1  - vehicle is currently broken down
-	 * 2  - vehicle is going to break down now
-	 * >2 - vehicle is counting down to the actual breakdown event */
-	switch (this->breakdown_ctr) {
-		case 0:
-			return false;
-
-		case 2:
-			this->breakdown_ctr = 1;
-
-			if (this->breakdowns_since_last_service != 255) {
-				this->breakdowns_since_last_service++;
-			}
-
-			if (this->type == VehicleType::Aircraft) {
-				/* Aircraft just need this flag, the rest is handled elsewhere */
-				this->vehstatus.Set(VehState::AircraftBroken);
-			} else {
-				this->cur_speed = 0;
-
-				if (!PlayVehicleSound(this, VehicleSoundEvent::Breakdown)) {
-					bool train_or_ship = this->type == VehicleType::Train || this->type == VehicleType::Ship;
-					SndPlayVehicleFx((_settings_game.game_creation.landscape != LandscapeType::Toyland) ?
-						(train_or_ship ? SND_10_BREAKDOWN_TRAIN_SHIP : SND_0F_BREAKDOWN_ROADVEHICLE) :
-						(train_or_ship ? SND_3A_BREAKDOWN_TRAIN_SHIP_TOYLAND : SND_35_BREAKDOWN_ROADVEHICLE_TOYLAND), this);
-				}
-
-				if (!this->vehstatus.Test(VehState::Hidden) && !EngInfo(this->engine_type)->misc_flags.Test(EngineMiscFlag::NoBreakdownSmoke)) {
-					EffectVehicle *u = CreateEffectVehicleRel(this, 4, 4, 5, EV_BREAKDOWN_SMOKE);
-					if (u != nullptr) u->animation_state = this->breakdown_delay * 2;
-				}
-			}
-
-			this->MarkDirty(); // Update graphics after speed is zeroed
-			SetWindowDirty(WindowClass::VehicleView, this->index);
-			SetWindowDirty(WindowClass::VehicleDetails, this->index);
-
-			[[fallthrough]];
-		case 1:
-			/* Aircraft breakdowns end only when arriving at the airport */
-			if (this->type == VehicleType::Aircraft) return false;
-
-			/* For trains this function is called twice per tick, so decrease v->breakdown_delay at half the rate */
-			if ((this->tick_counter & (this->type == VehicleType::Train ? 3 : 1)) == 0) {
-				if (--this->breakdown_delay == 0) {
-					this->breakdown_ctr = 0;
-					this->MarkDirty();
-					SetWindowDirty(WindowClass::VehicleView, this->index);
-				}
-			}
-			return true;
-
-		default:
-			if (!this->current_order.IsType(OT_LOADING)) this->breakdown_ctr--;
-			return false;
-	}
+	static const RttdBreakdownHost host{BreakdownStarted, BreakdownEnded};
+	RttdBreakdownVehicle view = BreakdownView(this);
+	return rttd_vehicle_handle_breakdown(&view, &host);
 }
 
 /**
