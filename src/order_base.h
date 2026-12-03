@@ -390,6 +390,26 @@ private:
 	TimerGameTick::Ticks total_duration{}; ///< NOSAVE: Total (timetabled or not) duration of the order list.
 
 public:
+	/** The orders as Rust reads them (order::OrderSpan), kept in step with #orders and #num_manual_orders. */
+	struct RustSpan {
+		Order *orders = nullptr; ///< The first order.
+		uint8_t num_orders = 0; ///< Number of orders.
+		uint8_t num_manual_orders = 0; ///< Number of manual orders.
+	};
+
+private:
+	RustSpan rust_span{}; ///< NOSAVE: The orders as Rust reads them.
+
+	/** Update #rust_span after a change of the orders. */
+	void SyncRustSpan() { this->rust_span = {this->orders.data(), static_cast<uint8_t>(this->orders.size()), this->num_manual_orders}; }
+
+public:
+	/**
+	 * The orders as Rust reads them; up to date after every change of the order list.
+	 * @return The span.
+	 */
+	const RustSpan *GetRustSpan() const { return &this->rust_span; }
+
 	/**
 	 * Default constructor producing an invalid order list.
 	 * @param index index of the list within the order list pool

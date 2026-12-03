@@ -259,6 +259,8 @@ void OrderList::Initialize(Vehicle *v)
 	}
 
 	for (const Vehicle *u = v->NextShared(); u != nullptr; u = u->NextShared()) ++this->num_vehicles;
+
+	this->SyncRustSpan();
 }
 
 /**
@@ -296,6 +298,7 @@ void OrderList::FreeChain(bool keep_orderlist)
 		this->orders.clear();
 		this->num_manual_orders = 0;
 		this->timetable_duration = 0;
+		this->SyncRustSpan();
 	} else {
 		delete this;
 	}
@@ -388,6 +391,7 @@ void OrderList::InsertOrderAt(Order &&order, VehicleOrderID index)
 	if (!new_order->IsType(OT_IMPLICIT)) ++this->num_manual_orders;
 	this->timetable_duration += new_order->GetTimetabledWait() + new_order->GetTimetabledTravel();
 	this->total_duration += new_order->GetWaitTime() + new_order->GetTravelTime();
+	this->SyncRustSpan();
 
 	/* We can visit oil rigs and buoys that are not our own. They will be shown in
 	 * the list of stations. So, we need to invalidate that window if needed. */
@@ -413,6 +417,7 @@ void OrderList::DeleteOrderAt(VehicleOrderID index)
 	this->total_duration -= (to_remove->GetWaitTime() + to_remove->GetTravelTime());
 
 	this->orders.erase(to_remove);
+	this->SyncRustSpan();
 }
 
 /**
@@ -1947,6 +1952,10 @@ static const struct OrderInit {
 	}
 } _order_init;
 
+/** The span of the vehicles without order list. */
+static const OrderList::RustSpan _no_orders_span{};
+static_assert(sizeof(OrderList::RustSpan) == sizeof(RttdOrderSpan) && offsetof(OrderList::RustSpan, num_manual_orders) == offsetof(RttdOrderSpan, num_manual_orders));
+
 RttdOrderVehicle Vehicle::RttdOrderView()
 {
 	static_assert(sizeof(TileIndex) == sizeof(uint32_t) && sizeof(StationID) == sizeof(uint16_t) && sizeof(TimerGameTick::Ticks) == sizeof(int32_t));
@@ -1955,7 +1964,8 @@ RttdOrderVehicle Vehicle::RttdOrderView()
 			reinterpret_cast<uint16_t *>(&this->last_station_visited), &this->cur_real_order_index, &this->cur_implicit_order_index,
 			&this->lateness_counter, &this->timetable_start, reinterpret_cast<uint16_t *>(&this->vehicle_flags),
 			reinterpret_cast<uint16_t *>(&this->last_loading_station), &this->last_loading_tick,
-			this->index.base(), to_underlying(this->type)};
+			this->index.base(), to_underlying(this->type),
+			reinterpret_cast<const RttdOrderSpan *>(this->orders != nullptr ? this->orders->GetRustSpan() : &_no_orders_span)};
 }
 
 void Vehicle::IncrementImplicitOrderIndex()

@@ -157,6 +157,7 @@ struct RttdOrderVehicle {
 	uint64_t *last_loading_tick;
 	uint32_t index;
 	uint8_t type;
+	const struct RttdOrderSpan *span; ///< The orders, kept up to date by the order list.
 };
 /** The orders of an order list (order::OrderSpan). */
 struct RttdOrderSpan {

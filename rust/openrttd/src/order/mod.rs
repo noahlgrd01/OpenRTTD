@@ -190,6 +190,8 @@ pub struct OrderVehicle {
     pub last_loading_tick: *mut u64,
     pub index: u32,
     pub vtype: u8,
+    /// The orders of the order list, kept up to date by C++ (`OrderList::GetRustSpan`).
+    pub span: *const OrderSpan,
 }
 
 /// The orders of a vehicle's order list (`OrderList::GetOrders`); empty without an order list.
@@ -315,7 +317,8 @@ pub struct Veh<'a>(pub(crate) &'a OrderVehicle);
 
 impl Veh<'_> {
     pub(crate) fn span(&self) -> OrderSpan {
-        call!(orders(self.0.v))
+        // SAFETY: C++ keeps the span of the order list in step with its orders.
+        unsafe { *self.0.span }
     }
     pub(crate) fn num_orders(&self) -> u8 {
         self.span().num_orders
