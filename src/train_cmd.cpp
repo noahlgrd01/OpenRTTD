@@ -3742,40 +3742,20 @@ static bool TrainCheckIfLineEnds(Train *moving_front, bool reverse)
  * @param mode Set to \c True if we want the train to keep existing, \c False if we want to consider deleting it (it has been crashed).
  * @return \c true if we want the train to keep existing, \c False if we want to delete it (it has been crashed).
  */
-static bool TrainLocoHandler(Train *consist, bool mode)
-{
-	/* train has crashed? */
-	if (consist->vehstatus.Test(VehState::Crashed)) {
-		return mode ? true : HandleCrashedTrain(consist); // 'this' can be deleted here
-	}
+static Train *TL(void *v) { return static_cast<Train *>(v); }
 
-	if (consist->force_proceed != TFP_NONE) {
-		consist->flags.Reset(VehicleRailFlag::Stuck);
-		SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
-	}
-
-	/* train is broken down? */
-	if (consist->HandleBreakdown()) return true;
-
-	if (consist->flags.Test(VehicleRailFlag::Reversing) && consist->cur_speed == 0) {
-		ReverseTrainDirection(consist);
-	}
-
-	/* exit if train is stopped */
-	if (consist->vehstatus.Test(VehState::Stopped) && consist->cur_speed == 0) return true;
-
-	bool valid_order = !consist->current_order.IsType(OT_NOTHING) && consist->current_order.GetType() != OT_CONDITIONAL;
-	if (ProcessOrders(consist) && CheckReverseTrain(consist)) {
-		consist->wait_counter = 0;
-		consist->cur_speed = 0;
-		consist->subspeed = 0;
-		consist->flags.Reset(VehicleRailFlag::LeavingStation);
-		ReverseTrainDirection(consist);
-		return true;
-	} else if (consist->flags.Test(VehicleRailFlag::LeavingStation)) {
-		/* Try to reserve a path when leaving the station as we
-		 * might not be marked as wanting a reservation, e.g.
-		 * when an overlength train gets turned around in a station. */
+/** The C++ steps of the main loop of trains in Rust. */
+static const RttdLocoHost _loco_host_steps{
+	0, false, 0,
+	[](void *v) -> uint8_t { return TL(v)->current_order.GetType(); },
+	[](void *v) { return HandleCrashedTrain(TL(v)); }, // 'this' can be deleted here
+	[](void *v) { SetWindowWidgetDirty(WindowClass::VehicleView, TL(v)->index, WID_VV_START_STOP); },
+	[](void *v) { return TL(v)->HandleBreakdown(); },
+	[](void *v) { ReverseTrainDirection(TL(v)); },
+	[](void *v) { return ProcessOrders(TL(v)); },
+	[](void *v) { return CheckReverseTrain(TL(v)); },
+	[](void *v) {
+		Train *consist = TL(v);
 		const Train *moving_front = consist->GetMovingFront();
 		DiagDirection dir = VehicleExitDir(moving_front->GetMovingDirection(), moving_front->track);
 		if (IsRailDepotTile(moving_front->tile) || IsTileType(moving_front->tile, TileType::TunnelBridge)) dir = DiagDirection::Invalid;
@@ -3783,107 +3763,60 @@ static bool TrainLocoHandler(Train *consist, bool mode)
 		if (UpdateSignalsOnSegment(moving_front->tile, dir, consist->owner) == SigSegState::Path || _settings_game.pf.reserve_paths) {
 			TryPathReserve(consist, true, true);
 		}
-		consist->flags.Reset(VehicleRailFlag::LeavingStation);
-	}
-
-	consist->HandleLoading(mode);
-
-	if (consist->current_order.IsType(OT_LOADING)) return true;
-
-	if (CheckTrainStayInDepot(consist)) return true;
-
-	if (!mode) consist->ShowVisualEffect();
-
-	/* We had no order but have an order now, do look ahead. */
-	if (!valid_order && !consist->current_order.IsType(OT_NOTHING)) {
-		CheckNextTrainTile(consist);
-	}
-
-	/* Handle stuck trains. */
-	if (!mode && consist->flags.Test(VehicleRailFlag::Stuck)) {
-		++consist->wait_counter;
-
-		/* Should we try reversing this tick if still stuck? */
-		bool turn_around = consist->wait_counter % (_settings_game.pf.wait_for_pbs_path * Ticks::DAY_TICKS) == 0 && _settings_game.pf.reverse_at_signals;
-
-		if (!turn_around && consist->wait_counter % _settings_game.pf.path_backoff_interval != 0 && consist->force_proceed == TFP_NONE) return true;
-		if (!TryPathReserve(consist)) {
-			/* Still stuck. */
-			if (turn_around) ReverseTrainDirection(consist);
-
-			if (consist->flags.Test(VehicleRailFlag::Stuck) && consist->wait_counter > 2 * _settings_game.pf.wait_for_pbs_path * Ticks::DAY_TICKS) {
-				/* Show message to player. */
-				if (_settings_client.gui.lost_vehicle_warn && consist->owner == _local_company) {
-					AddVehicleAdviceNewsItem(AdviceType::TrainStuck, GetEncodedString(STR_NEWS_TRAIN_IS_STUCK, consist->index), consist->index);
-				}
-				consist->wait_counter = 0;
-			}
-			/* Exit if force proceed not pressed, else reset stuck flag anyway. */
-			if (consist->force_proceed == TFP_NONE) return true;
-			consist->flags.Reset(VehicleRailFlag::Stuck);
-			consist->wait_counter = 0;
-			SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
+	},
+	[](void *v, bool mode) { TL(v)->HandleLoading(mode); },
+	[](void *v) { return CheckTrainStayInDepot(TL(v)); },
+	[](void *v) { TL(v)->ShowVisualEffect(); },
+	[](void *v) { CheckNextTrainTile(TL(v)); },
+	[](void *v) { return TryPathReserve(TL(v)); },
+	[](void *v) {
+		Train *consist = TL(v);
+		if (_settings_client.gui.lost_vehicle_warn && consist->owner == _local_company) {
+			AddVehicleAdviceNewsItem(AdviceType::TrainStuck, GetEncodedString(STR_NEWS_TRAIN_IS_STUCK, consist->index), consist->index);
 		}
-	}
-
-	if (consist->current_order.IsType(OT_LEAVESTATION)) {
-		consist->current_order.Free();
-		SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
-		return true;
-	}
-
-	int j = consist->UpdateSpeed();
-
-	/* we need to invalidate the widget if we are stopping from 'Stopping 0 km/h' to 'Stopped' */
-	if (consist->cur_speed == 0 && consist->vehstatus.Test(VehState::Stopped)) {
-		/* If we manually stopped, we're not force-proceeding anymore. */
-		consist->force_proceed = TFP_NONE;
-		InvalidateWindowData(WindowClass::VehicleView, consist->index);
-	}
-
-	Train* moving_front = consist->GetMovingFront();
-	int adv_spd = moving_front->GetAdvanceDistance();
-	if (j < adv_spd) {
-		/* if the vehicle has speed 0, update the last_speed field. */
-		if (consist->cur_speed == 0) consist->SetLastSpeed();
-	} else if (!TrainCheckIfLineEnds(moving_front)) {
-		/* Train reversed, discard any further motion, to prevent uncommanded movement in the reverse direction. */
-		j = 0;
-	} else {
-		/* Loop until the train has finished moving. */
-		for (;;) {
-			j -= adv_spd;
-			TrainController(moving_front, nullptr);
-			moving_front = moving_front->GetMovingFront();
-			/* Don't continue to move if the train crashed. */
-			if (CheckTrainCollision(moving_front)) break;
-			/* Determine distance to next map position */
-			adv_spd = moving_front->GetAdvanceDistance();
-
-			/* No more moving this tick */
-			if (j < adv_spd || consist->cur_speed == 0) break;
-
-			OrderType order_type = consist->current_order.GetType();
-			/* Do not skip waypoints (incl. 'via' stations) when passing through at full speed. */
-			if ((order_type == OT_GOTO_WAYPOINT || order_type == OT_GOTO_STATION) &&
-						consist->current_order.GetNonStopType().Test(OrderNonStopFlag::GoVia) &&
-						IsTileType(moving_front->tile, TileType::Station) &&
-						consist->current_order.GetDestination() == GetStationIndex(moving_front->tile)) {
-				ProcessOrders(consist);
-			}
+	},
+	[](void *v) { TL(v)->current_order.Free(); },
+	[](void *v) { return TL(v)->UpdateSpeed(); },
+	[](void *v) { InvalidateWindowData(WindowClass::VehicleView, TL(v)->index); },
+	[](void *v) { return static_cast<int32_t>(TL(v)->GetMovingFront()->GetAdvanceDistance()); },
+	[](void *v) { TL(v)->SetLastSpeed(); },
+	[](void *v) { return TrainCheckIfLineEnds(TL(v)->GetMovingFront()); },
+	[](void *v) {
+		Train *moving_front = TL(v)->GetMovingFront();
+		TrainController(moving_front, nullptr);
+		moving_front = moving_front->GetMovingFront();
+		return CheckTrainCollision(moving_front);
+	},
+	[](void *v) {
+		Train *consist = TL(v);
+		const Train *moving_front = consist->GetMovingFront();
+		OrderType order_type = consist->current_order.GetType();
+		if ((order_type == OT_GOTO_WAYPOINT || order_type == OT_GOTO_STATION) &&
+					consist->current_order.GetNonStopType().Test(OrderNonStopFlag::GoVia) &&
+					IsTileType(moving_front->tile, TileType::Station) &&
+					consist->current_order.GetDestination() == GetStationIndex(moving_front->tile)) {
+			ProcessOrders(consist);
 		}
-		consist->SetLastSpeed();
-	}
+	},
+	[](void *v) {
+		for (Train *u = TL(v); u != nullptr; u = u->Next()) {
+			if (u->vehstatus.Test(VehState::Hidden)) continue;
+			u->UpdateViewport(false, false);
+		}
+	},
+};
 
-	for (Train *u = consist; u != nullptr; u = u->Next()) {
-		if (u->vehstatus.Test(VehState::Hidden)) continue;
-
-		u->UpdateViewport(false, false);
-	}
-
-	if (consist->progress == 0) consist->progress = j; // Save unused spd for next time, if TrainController didn't set progress
-
-	return true;
+static bool TrainLocoHandler(Train *consist, bool mode)
+{
+	/* The main loop is in Rust: rust/openrttd/src/vehicle/train_loco.rs. */
+	static_assert(sizeof(consist->flags) == 2 && sizeof(consist->vehstatus) == 1 && sizeof(consist->force_proceed) == 1);
+	RttdLocoHost host = _loco_host_steps;
+	host.wait_for_pbs_path = _settings_game.pf.wait_for_pbs_path;
+	host.reverse_at_signals = _settings_game.pf.reverse_at_signals;
+	host.path_backoff_interval = _settings_game.pf.path_backoff_interval;
+	RttdLocoView view{consist, reinterpret_cast<uint8_t *>(&consist->vehstatus), reinterpret_cast<uint16_t *>(&consist->flags),
+			reinterpret_cast<uint8_t *>(&consist->force_proceed), &consist->cur_speed, &consist->subspeed, &consist->wait_counter, &consist->progress};
+	return rttd_train_loco_handler(&view, &host, mode);
 }
 
 /**

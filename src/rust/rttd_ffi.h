@@ -1076,4 +1076,50 @@ extern "C" {
 	bool rttd_effect_tick(const RttdEffectView *v, const RttdEffectHost *h, struct Randomizer *random);
 }
 
+
+/* Main loop of trains (rust/openrttd/src/vehicle/train_loco.rs). */
+/** The state of the front engine of a train (vehicle::train_loco::LocoView). */
+struct RttdLocoView {
+	void *v;
+	uint8_t *vehstatus;
+	uint16_t *flags;
+	uint8_t *force_proceed;
+	uint16_t *cur_speed;
+	uint8_t *subspeed;
+	uint16_t *wait_counter;
+	uint8_t *progress;
+};
+/** The settings and the C++ steps of TrainLocoHandler (vehicle::train_loco::LocoHost). */
+struct RttdLocoHost {
+	uint8_t wait_for_pbs_path;
+	bool reverse_at_signals;
+	uint8_t path_backoff_interval;
+	uint8_t (*order_type)(void *v);
+	bool (*handle_crashed)(void *v);
+	void (*dirty_button)(void *v);
+	bool (*handle_breakdown)(void *v);
+	void (*reverse)(void *v);
+	bool (*process_orders)(void *v);
+	bool (*check_reverse)(void *v);
+	void (*leaving_station)(void *v);
+	void (*handle_loading)(void *v, bool mode);
+	bool (*stay_in_depot)(void *v);
+	void (*visual_effect)(void *v);
+	void (*check_next_tile)(void *v);
+	bool (*try_path_reserve)(void *v);
+	void (*stuck_news)(void *v);
+	void (*free_order)(void *v);
+	int32_t (*update_speed)(void *v);
+	void (*invalidate_view)(void *v);
+	int32_t (*advance_distance)(void *v);
+	void (*set_last_speed)(void *v);
+	bool (*check_line_ends)(void *v);
+	bool (*controller_step)(void *v);
+	void (*via_orders)(void *v);
+	void (*update_viewports)(void *v);
+};
+extern "C" {
+	bool rttd_train_loco_handler(const RttdLocoView *t, const RttdLocoHost *h, bool mode);
+}
+
 #endif /* RTTD_FFI_H */
