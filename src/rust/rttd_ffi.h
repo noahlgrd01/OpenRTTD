@@ -831,4 +831,36 @@ extern "C" {
 	void rttd_town_generate_house_cargo(const RttdTownCargoSink *sink, const RttdTownCargo *cargoes, size_t n, uint8_t rate, bool binomial, struct Randomizer *random);
 }
 
+
+/* Engine reliability (rust/openrttd/src/vehicle/engine.rs). */
+/** The reliability state of an engine model (vehicle::engine::EngineReliability). */
+struct RttdEngineReliability {
+	int32_t age;
+	bool available;
+	bool never_expire;
+	int32_t base_life;
+	int8_t retire_early;
+	uint16_t duration_phase_1;
+	uint16_t duration_phase_2;
+	uint16_t duration_phase_3;
+	uint16_t reliability_start;
+	uint16_t reliability_max;
+	uint16_t reliability_final;
+	uint16_t *reliability;
+};
+/** The random parameters of StartupOneEngine (vehicle::engine::EngineStartup). */
+struct RttdEngineStartup {
+	uint32_t intro_random;
+	uint16_t reliability_start;
+	uint16_t reliability_max;
+	uint16_t reliability_final;
+	uint16_t duration_phase_1;
+	uint16_t duration_phase_2;
+	uint16_t duration_phase_3;
+};
+extern "C" {
+	uint8_t rttd_engine_calc_reliability(const RttdEngineReliability *e);
+	RttdEngineStartup rttd_engine_startup_random(uint32_t intro_seed, uint32_t reliability_seed, int32_t base_life);
+}
+
 #endif /* RTTD_FFI_H */

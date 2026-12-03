@@ -12,6 +12,7 @@
 pub mod aircraft;
 pub mod airport;
 pub mod breakdown;
+pub mod engine;
 pub mod fta;
 pub mod motion;
 pub mod physics;

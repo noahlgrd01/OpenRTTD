@@ -8,6 +8,7 @@
 /** @file engine.cpp Base for all engine handling. */
 
 #include "stdafx.h"
+#include "rust/rttd_ffi.h"
 #include "core/container_func.hpp"
 #include "company_func.h"
 #include "command_func.h"
@@ -692,39 +693,22 @@ void CalcEngineReliability(Engine *e, bool new_month)
 	int age = re->age;
 	if (new_month && re->index > e->index && age != INT32_MAX) age++; /* parent variant's age has not yet updated. */
 
-	/* Check for early retirement */
-	if (e->company_avail.Any() && !_settings_game.vehicle.never_expire_vehicles && e->info.base_life != 0xFF) {
-		int retire_early = e->info.retire_early;
-		int retire_early_max_age = e->duration_phase_1 + e->duration_phase_2 - retire_early * 12;
-		if (retire_early != 0 && age >= retire_early_max_age) {
-			/* Early retirement is enabled and we're past the date... */
-			e->company_avail = CompanyMask{};
-			ClearLastVariant(e->index, e->type);
-			AddRemoveEngineFromAutoreplaceAndBuildWindows(e->type);
-		}
-	}
-
-	if (age < e->duration_phase_1) {
-		int start = e->reliability_start;
-		e->reliability = age * (e->reliability_max - start) / e->duration_phase_1 + start;
-	} else if ((age -= e->duration_phase_1) < e->duration_phase_2 || _settings_game.vehicle.never_expire_vehicles || e->info.base_life == 0xFF) {
-		/* We are at the peak of this engines life. It will have max reliability.
-		 * This is also true if the engines never expire. They will not go bad over time */
-		e->reliability = e->reliability_max;
-	} else if ((age -= e->duration_phase_2) < e->duration_phase_3) {
-		/* Linearly scale remaining age between the maximum and final reliability. */
-		int max = e->reliability_max;
-		e->reliability = age * (e->reliability_final - max) / e->duration_phase_3 + max;
-	} else {
-		/* time's up for this engine.
-		 * We will now completely retire this design */
+	/* The reliability curve is computed in Rust: rust/openrttd/src/vehicle/engine.rs. */
+	RttdEngineReliability rel{age, e->company_avail.Any(), _settings_game.vehicle.never_expire_vehicles, e->info.base_life.base(), e->info.retire_early,
+			e->duration_phase_1, e->duration_phase_2, e->duration_phase_3, e->reliability_start, e->reliability_max, e->reliability_final, &e->reliability};
+	uint8_t events = rttd_engine_calc_reliability(&rel);
+	if ((events & 1) != 0) {
+		/* Early retirement is enabled and we're past the date... */
 		e->company_avail = CompanyMask{};
-		e->reliability = e->reliability_final;
-		/* Kick this engine out of the lists */
 		ClearLastVariant(e->index, e->type);
 		AddRemoveEngineFromAutoreplaceAndBuildWindows(e->type);
 	}
-
+	if ((events & 2) != 0) {
+		/* Time's up for this engine. Kick this engine out of the lists. */
+		e->company_avail = CompanyMask{};
+		ClearLastVariant(e->index, e->type);
+		AddRemoveEngineFromAutoreplaceAndBuildWindows(e->type);
+	}
 }
 
 /** Compute the value for #_year_engine_aging_stops. */
@@ -764,13 +748,22 @@ void StartupOneEngine(Engine *e, const TimerGameCalendar::YearMonthDay &aging_ym
 
 	/* Vehicles with the same base_intro date shall be introduced at the same time.
 	 * Make sure they use the same randomisation of the date. */
-	SavedRandomSeeds saved_seeds;
-	SaveRandomSeeds(&saved_seeds);
-	SetRandomSeed(_settings_game.game_creation.generation_seed ^ seed ^
-	              ei->base_intro.base() ^
-	              to_underlying(e->type) ^
-	              FlattenNewGRFLabel(e->GetGRFID()));
-	uint32_t r = Random();
+	/* Get parent variant index for syncing reliability via random seed. */
+	const Engine *re = e;
+	while (re->info.variant_id != EngineID::Invalid() && re->info.extra_flags.Test(ExtraEngineFlag::SyncReliability)) {
+		re = Engine::Get(re->info.variant_id);
+	}
+
+	/* The random values come from generators seeded from the engine; in Rust: rust/openrttd/src/vehicle/engine.rs. */
+	RttdEngineStartup params = rttd_engine_startup_random(
+			_settings_game.game_creation.generation_seed ^ seed ^ ei->base_intro.base() ^ to_underlying(e->type) ^ FlattenNewGRFLabel(e->GetGRFID()),
+			_settings_game.game_creation.generation_seed ^ seed ^
+				(re->index.base() << 16) ^ (re->info.base_intro.base() << 12) ^ (re->info.decay_speed << 8) ^
+				(re->info.lifelength.base() << 4) ^ re->info.retire_early ^
+				to_underlying(e->type) ^
+				FlattenNewGRFLabel(e->GetGRFID()),
+			ei->base_life.base());
+	uint32_t r = params.intro_random;
 
 	/* Don't randomise the start-date in the first two years after gamestart to ensure availability
 	 * of engines in early starting games.
@@ -786,40 +779,12 @@ void StartupOneEngine(Engine *e, const TimerGameCalendar::YearMonthDay &aging_ym
 		e->flags.Set(EngineFlag::Available);
 	}
 
-	/* Get parent variant index for syncing reliability via random seed. */
-	const Engine *re = e;
-	while (re->info.variant_id != EngineID::Invalid() && re->info.extra_flags.Test(ExtraEngineFlag::SyncReliability)) {
-		re = Engine::Get(re->info.variant_id);
-	}
-
-	SetRandomSeed(_settings_game.game_creation.generation_seed ^ seed ^
-	              (re->index.base() << 16) ^ (re->info.base_intro.base() << 12) ^ (re->info.decay_speed << 8) ^
-	              (re->info.lifelength.base() << 4) ^ re->info.retire_early ^
-	              to_underlying(e->type) ^
-	              FlattenNewGRFLabel(e->GetGRFID()));
-
-	/* Base reliability defined as a percentage of UINT16_MAX. */
-	const uint16_t RELIABILITY_START = UINT16_MAX * 48 / 100;
-	const uint16_t RELIABILITY_MAX   = UINT16_MAX * 75 / 100;
-	const uint16_t RELIABILITY_FINAL = UINT16_MAX * 25 / 100;
-
-	static_assert(RELIABILITY_START == 0x7AE0);
-	static_assert(RELIABILITY_MAX   == 0xBFFF);
-	static_assert(RELIABILITY_FINAL == 0x3FFF);
-
-	r = Random();
-	/* 14 bits gives a value between 0 and 16383, which is up to an additional 25%p reliability on top of the base reliability. */
-	e->reliability_start = GB(r, 16, 14) + RELIABILITY_START;
-	e->reliability_max   = GB(r,  0, 14) + RELIABILITY_MAX;
-
-	r = Random();
-	e->reliability_final = GB(r, 16, 14) + RELIABILITY_FINAL;
-
-	e->duration_phase_1 = GB(r, 0, 5) + 7;
-	e->duration_phase_2 = std::max(0, int(GB(r, 5, 4)) + ei->base_life.base() * 12 - 96);
-	e->duration_phase_3 = GB(r, 9, 7) + 120;
-
-	RestoreRandomSeeds(saved_seeds);
+	e->reliability_start = params.reliability_start;
+	e->reliability_max   = params.reliability_max;
+	e->reliability_final = params.reliability_final;
+	e->duration_phase_1 = params.duration_phase_1;
+	e->duration_phase_2 = params.duration_phase_2;
+	e->duration_phase_3 = params.duration_phase_3;
 
 	e->reliability_spd_dec = ei->decay_speed << 2;
 
