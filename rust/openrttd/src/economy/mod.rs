@@ -11,3 +11,4 @@
 
 pub mod income;
 pub mod prices;
+pub mod score;

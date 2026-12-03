@@ -730,4 +730,20 @@ extern "C" {
 	int64_t rttd_economy_interest(int64_t loan, int64_t available_money, uint8_t interest_rate, uint8_t month, int64_t station_value, int64_t *other);
 }
 
+
+/* Performance rating (rust/openrttd/src/economy/score.rs). */
+struct RttdCompanyEconomyEntry; ///< A CompanyEconomyEntry.
+/** What C++ counts for the score of a company (economy::score::ScoreInput). */
+struct RttdScoreInput {
+	uint32_t profitable_vehicles;
+	int64_t min_profit;
+	uint32_t station_facilities;
+	uint32_t num_valid_stat_ent;
+	int64_t money;
+	int64_t current_loan;
+};
+extern "C" {
+	int32_t rttd_company_score(const RttdScoreInput *i, const RttdCompanyEconomyEntry *old_economy, size_t n, int64_t (*parts)[10]);
+}
+
 #endif /* RTTD_FFI_H */

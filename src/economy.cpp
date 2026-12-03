@@ -193,107 +193,38 @@ Money CalculateHostileTakeoverValue(const Company *c)
 int UpdateCompanyRatingAndValue(Company *c, bool update)
 {
 	Owner owner = c->index;
-	int score = 0;
-
-	_score_part[owner].fill(0);
 
 	/* Count vehicles */
-	{
-		Money min_profit = 0;
-		bool min_profit_first = true;
-		uint num = 0;
-
-		for (const Vehicle *v : Vehicle::Iterate()) {
-			if (v->owner != owner) continue;
-			if (IsCompanyBuildableVehicleType(v->type) && v->IsPrimaryVehicle()) {
-				if (v->profit_last_year > 0) num++; // For the vehicle score only count profitable vehicles
-				if (v->economy_age > VEHICLE_PROFIT_MIN_AGE) {
-					/* Find the vehicle with the lowest amount of profit */
-					if (min_profit_first || min_profit > v->profit_last_year) {
-						min_profit = v->profit_last_year;
-						min_profit_first = false;
-					}
+	Money min_profit = 0;
+	bool min_profit_first = true;
+	uint num_vehicles = 0;
+	for (const Vehicle *v : Vehicle::Iterate()) {
+		if (v->owner != owner) continue;
+		if (IsCompanyBuildableVehicleType(v->type) && v->IsPrimaryVehicle()) {
+			if (v->profit_last_year > 0) num_vehicles++; // For the vehicle score only count profitable vehicles
+			if (v->economy_age > VEHICLE_PROFIT_MIN_AGE) {
+				/* Find the vehicle with the lowest amount of profit */
+				if (min_profit_first || min_profit > v->profit_last_year) {
+					min_profit = v->profit_last_year;
+					min_profit_first = false;
 				}
 			}
-		}
-
-		min_profit >>= 8; // remove the fract part
-
-		_score_part[owner][ScoreID::Vehicles] = num;
-		/* Don't allow negative min_profit to show */
-		if (min_profit > 0) {
-			_score_part[owner][ScoreID::MinProfit] = min_profit;
 		}
 	}
 
 	/* Count stations */
-	{
-		uint num = 0;
-		for (const Station *st : Station::Iterate()) {
-			/* Only count stations that are actually serviced */
-			if (st->owner == owner && (st->time_since_load <= 20 || st->time_since_unload <= 20)) num += st->facilities.Count();
-		}
-		_score_part[owner][ScoreID::Stations] = num;
+	uint num_stations = 0;
+	for (const Station *st : Station::Iterate()) {
+		/* Only count stations that are actually serviced */
+		if (st->owner == owner && (st->time_since_load <= 20 || st->time_since_unload <= 20)) num_stations += st->facilities.Count();
 	}
 
-	/* Generate statistics depending on recent income statistics */
-	{
-		int numec = std::min<uint>(c->num_valid_stat_ent, 12u);
-		if (numec != 0) {
-			auto [min_income, max_income] = std::ranges::minmax(c->old_economy | std::views::take(numec) | std::views::transform([](const auto &ce) { return ce.income + ce.expenses; }));
-
-			if (min_income > 0) _score_part[owner][ScoreID::MinIncome] = min_income;
-			_score_part[owner][ScoreID::MaxIncome] = max_income;
-		}
-	}
-
-	/* Generate score depending on amount of transported cargo */
-	{
-		int numec = std::min<uint>(c->num_valid_stat_ent, 4u);
-		if (numec != 0) {
-			OverflowSafeInt64 total_delivered = 0;
-			for (auto &ce : c->old_economy | std::views::take(numec)) total_delivered += ce.delivered_cargo.GetSum<OverflowSafeInt64>();
-
-			_score_part[owner][ScoreID::Delivered] = total_delivered;
-		}
-	}
-
-	/* Generate score for variety of cargo */
-	{
-		_score_part[owner][ScoreID::Cargo] = c->old_economy[0].delivered_cargo.GetCount();
-	}
-
-	/* Generate score for company's money */
-	{
-		if (c->money > 0) {
-			_score_part[owner][ScoreID::Money] = c->money;
-		}
-	}
-
-	/* Generate score for loan */
-	{
-		_score_part[owner][ScoreID::Loan] = _score_info[ScoreID::Loan].needed - c->current_loan;
-	}
-
-	/* Now we calculate the score for each item.. */
-	{
-		int total_score = 0;
-		int s;
-		score = 0;
-		for (ScoreID i : EnumRange(ScoreID::End)) {
-			/* Skip the total */
-			if (i == ScoreID::Total) continue;
-			/*  Check the score */
-			s = Clamp<int64_t>(_score_part[owner][i], 0, _score_info[i].needed) * _score_info[i].score / _score_info[i].needed;
-			score += s;
-			total_score += _score_info[i].score;
-		}
-
-		_score_part[owner][ScoreID::Total] = score;
-
-		/*  We always want the score scaled to SCORE_MAX (1000) */
-		if (total_score != SCORE_MAX) score = score * SCORE_MAX / total_score;
-	}
+	/* The score parts and the score are computed in Rust: rust/openrttd/src/economy/score.rs. */
+	static_assert(sizeof(CompanyEconomyEntry) == 288 && offsetof(CompanyEconomyEntry, delivered_cargo) == 16 && offsetof(CompanyEconomyEntry, company_value) == 280);
+	static_assert(sizeof(_score_part[owner]) == 10 * sizeof(int64_t));
+	RttdScoreInput input{num_vehicles, min_profit.base(), num_stations, c->num_valid_stat_ent, c->money.base(), c->current_loan.base()};
+	int score = rttd_company_score(&input, reinterpret_cast<const RttdCompanyEconomyEntry *>(c->old_economy.data()), c->old_economy.size(),
+			reinterpret_cast<int64_t (*)[10]>(_score_part[owner].data()));
 
 	if (update) {
 		c->old_economy[0].performance_history = score;
