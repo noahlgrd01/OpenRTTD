@@ -901,4 +901,17 @@ extern "C" {
 	const RttdTerraformHeight *rttd_terraform_heights(const RttdTerraformer *ts, size_t *len);
 }
 
+
+/* Flooding (rust/openrttd/src/map/water.rs). */
+/** The C++ parts of the flooding (map::water::FloodHost). */
+struct RttdFloodHost {
+	uint8_t (*foundation_slope)(uint32_t tile, int32_t *z);
+	void (*flood)(uint32_t tile);
+	void (*dry_up)(uint32_t tile);
+};
+extern "C" {
+	uint8_t rttd_flooding_behaviour(uint32_t tile);
+	void rttd_tile_loop_water(uint32_t tile, const RttdFloodHost *h);
+}
+
 #endif /* RTTD_FFI_H */

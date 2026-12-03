@@ -4080,13 +4080,8 @@ static const struct StationTickInit {
 			[](void *s, uint32_t *out) {
 				Station *st = static_cast<Station *>(s);
 				if (st->spread.IsEmpty()) return false;
-				/* GetAcceptanceAroundStation */
 				CargoArray acceptance{};
-				CargoTypes always_accepted{};
-				for (TileIndex tile : st->catchment_tiles) {
-					AddAcceptedCargo(tile, acceptance, always_accepted);
-				}
-				st->always_accepted = always_accepted;
+				std::tie(acceptance, st->always_accepted) = GetAcceptanceAroundStation(st);
 				for (CargoType cargo : EnumRange(NUM_CARGO)) out[cargo] = acceptance[cargo];
 				return true;
 			},

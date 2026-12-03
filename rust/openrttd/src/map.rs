@@ -22,6 +22,7 @@ pub mod clear;
 pub mod tile;
 pub mod tileloop;
 pub mod trees;
+pub mod water;
 
 /// Smallest supported map edge (`MIN_MAP_SIZE`).
 pub const MIN_MAP_SIZE_BITS: u32 = 6;

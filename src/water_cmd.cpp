@@ -50,26 +50,6 @@
 
 #include "safeguards.h"
 
-/**
- * Describes from which directions a specific slope can be flooded (if the tile is floodable at all).
- */
-static const NonSteepSlopeIndexArray<Directions> _flood_from_dirs = {{{
-	{Direction::NW, Direction::SW, Direction::SE, Direction::NE}, // SLOPE_FLAT
-	{Direction::NE, Direction::SE}, // SLOPE_W
-	{Direction::NW, Direction::NE}, // SLOPE_S
-	{Direction::NE}, // SLOPE_SW
-	{Direction::NW, Direction::SW}, // SLOPE_E
-	{}, // SLOPE_EW
-	{Direction::NW}, // SLOPE_SE
-	{Direction::N, Direction::NW, Direction::NE}, // SLOPE_WSE, SLOPE_STEEP_S
-	{Direction::SW, Direction::SE}, // SLOPE_N
-	{Direction::SE}, // SLOPE_NW
-	{}, // SLOPE_NS
-	{Direction::E, Direction::NE, Direction::SE}, // SLOPE_NWS, SLOPE_STEEP_W
-	{Direction::SW}, // SLOPE_NE
-	{Direction::S, Direction::SW, Direction::SE}, // SLOPE_ENW, SLOPE_STEEP_N
-	{Direction::W, Direction::SW, Direction::NW}, // SLOPE_SEN, SLOPE_STEEP_E
-}}};
 
 /**
  * Marks tile dirty if it is a canal or river tile.
@@ -1169,38 +1149,8 @@ static void FloodVehicles(TileIndex tile)
  */
 FloodingBehaviour GetFloodingBehaviour(TileIndex tile)
 {
-	/* FloodingBehaviour::Active: 'single-corner-raised'-coast, sea, sea-shipdepots, sea-buoys, sea-docks (water part), rail with flooded halftile, sea-water-industries, sea-oilrigs
-	 * FloodingBehaviour::DryOut: coast with more than one corner raised, coast with rail-track, coast with trees
-	 * FloodingBehaviour::Passive: (not used)
-	 * FloodingBehaviour::None: canals, rivers, everything else
-	 */
-	switch (GetTileType(tile)) {
-		case TileType::Water:
-			if (IsCoast(tile)) {
-				Slope tileh = GetTileSlope(tile);
-				return IsSlopeWithOneCornerRaised(tileh) ? FloodingBehaviour::Active : FloodingBehaviour::DryOut;
-			}
-			[[fallthrough]];
-		case TileType::Station:
-		case TileType::Industry:
-		case TileType::Object:
-			return GetWaterClass(tile) == WaterClass::Sea ? FloodingBehaviour::Active : FloodingBehaviour::None;
-
-		case TileType::Railway:
-			if (GetRailGroundType(tile) == RailGroundType::HalfTileWater) {
-				return IsSlopeWithOneCornerRaised(GetTileSlope(tile)) ? FloodingBehaviour::Active : FloodingBehaviour::DryOut;
-			}
-			return FloodingBehaviour::None;
-
-		case TileType::Trees:
-			return GetTreeGround(tile) == TreeGround::Shore ? FloodingBehaviour::DryOut : FloodingBehaviour::None;
-
-		case TileType::Void:
-			return FloodingBehaviour::Active;
-
-		default:
-			return FloodingBehaviour::None;
-	}
+	/* Computed in Rust: rust/openrttd/src/map/water.rs. */
+	return static_cast<FloodingBehaviour>(rttd_flooding_behaviour(tile.base()));
 }
 
 /**
@@ -1333,52 +1283,17 @@ void TileLoop_Water(TileIndex tile)
 		if (IsNonFloodingWaterTile(tile)) return;
 	}
 
-	switch (GetFloodingBehaviour(tile)) {
-		case FloodingBehaviour::Active: {
-			bool continue_flooding = false;
-			for (Direction dir : EnumRange(Direction::End)) {
-				TileIndex dest = AddTileIndexDiffCWrap(tile, TileIndexDiffCByDir(dir));
-				/* Contrary to drying up, flooding does not consider TileType::Void tiles. */
-				if (!IsValidTile(dest)) continue;
-				/* do not try to flood water tiles - increases performance a lot */
-				if (IsTileType(dest, TileType::Water)) continue;
-
-				/* Buoys and docks cannot be flooded, and when removed turn into flooding water. */
-				if (IsTileType(dest, TileType::Station) && (IsBuoy(dest) || IsDock(dest))) continue;
-
-				/* This neighbour tile might be floodable later if the tile is cleared, so allow flooding to continue. */
-				continue_flooding = true;
-
-				/* TreeGround::Shore is the sign of a previous flood. */
-				if (IsTileType(dest, TileType::Trees) && GetTreeGround(dest) == TreeGround::Shore) continue;
-
-				auto [slope_dest, z_dest] = GetFoundationSlope(dest);
-				if (z_dest > 0) continue;
-
-				if (!_flood_from_dirs[RemoveSteepSlope(RemoveHalftileSlope(slope_dest))].Test(ReverseDir(dir))) continue;
-
-				DoFloodTile(dest);
-			}
-			if (!continue_flooding && IsTileType(tile, TileType::Water)) SetNonFloodingWaterTile(tile, true);
-			break;
-		}
-
-		case FloodingBehaviour::DryOut: {
-			Slope slope_here = RemoveHalftileSlope(RemoveSteepSlope(std::get<Slope>(GetFoundationSlope(tile))));
-			for (Direction dir : _flood_from_dirs[slope_here]) {
-				TileIndex dest = AddTileIndexDiffCWrap(tile, TileIndexDiffCByDir(dir));
-				/* Contrary to flooding, drying up does consider TileType::Void tiles. */
-				if (dest == INVALID_TILE) continue;
-
-				FloodingBehaviour dest_behaviour = GetFloodingBehaviour(dest);
-				if (dest_behaviour == FloodingBehaviour::Active || dest_behaviour == FloodingBehaviour::Passive) return;
-			}
-			DoDryUp(tile);
-			break;
-		}
-
-		default: return;
-	}
+	/* Which tiles are flooded or dry up is decided in Rust: rust/openrttd/src/map/water.rs. */
+	static const RttdFloodHost host{
+		[](uint32_t t, int32_t *z) -> uint8_t {
+			auto [slope, height] = GetFoundationSlope(TileIndex{t});
+			*z = height;
+			return to_underlying(slope);
+		},
+		[](uint32_t t) { DoFloodTile(TileIndex{t}); },
+		[](uint32_t t) { DoDryUp(TileIndex{t}); },
+	};
+	rttd_tile_loop_water(tile.base(), &host);
 }
 
 void ConvertGroundTilesIntoWaterTiles()
