@@ -588,6 +588,95 @@ function TestAI::RoadExercises(town)
 	AIRoad.SetCurrentRoadType(AIRoadTypeList(AIRoad.ROADTRAMTYPES_ROAD).Begin());
 }
 
+/** Bridges and tunnels: rail and road bridges over the first rail line replaced by the other bridge types, a bridge
+ * ramp under another bridge, aqueducts over valleys, rail and road tunnels into hills, converted and removed. */
+function TestAI::TunnelBridgeExercises(town)
+{
+	local dx = AIMap.GetTileIndex(1, 0), dy = AIMap.GetTileIndex(0, 1);
+	if (rail_path != null) {
+		local done = 0;
+		for (local k = 12; k < rail_path.len() - 12 && done < 2; k += 4) {
+			local t = rail_path[k];
+			local tracks = AIRail.GetRailTracks(t);
+			local perp = tracks == AIRail.RAILTRACK_NE_SW ? dy : tracks == AIRail.RAILTRACK_NW_SE ? dx : null;
+			if (perp == null) continue;
+			local along = perp == dx ? dy : dx;
+			local vt = done == 0 ? AIVehicle.VT_RAIL : AIVehicle.VT_ROAD;
+			local a = null, b = null, bridges = null;
+			foreach (len in [2, 3, 4]) {
+				bridges = AIBridgeList_Length(2 * len + 1);
+				if (bridges.IsEmpty()) continue;
+				local ok = AIBridge.BuildBridge(vt, bridges.Begin(), t - len * perp, t + len * perp);
+				RoadLog("bridge " + vt + " over " + t + " length " + len, ok);
+				if (ok) { a = t - len * perp; b = t + len * perp; break; }
+			}
+			if (a == null) continue;
+			done++;
+			RoadLog("same bridge", AIBridge.BuildBridge(vt, bridges.Begin(), a, b));
+			foreach (type, _ in bridges) RoadLog("replace bridge by " + type, AIBridge.BuildBridge(vt, type, b, a));
+			RoadLog("ramp under the bridge", AIBridge.BuildBridge(AIVehicle.VT_ROAD, bridges.Begin(), t - perp, t - perp + 4 * along));
+			RoadLog("bridge across the bridge", AIBridge.BuildBridge(AIVehicle.VT_ROAD, bridges.Begin(), t - perp - 2 * along, t - perp + 2 * along));
+			if (vt == AIVehicle.VT_RAIL) {
+				local types = AIRailTypeList();
+				if (types.Count() > 1) {
+					local current = AIRail.GetCurrentRailType();
+					types.RemoveItem(current);
+					RoadLog("convert rail bridge", AIRail.ConvertRailType(a, b, types.Begin()));
+					RoadLog("convert rail bridge back", AIRail.ConvertRailType(b, a, current));
+				}
+				RoadLog("remove rail bridge", AIBridge.RemoveBridge(b));
+			} else {
+				RoadLog("demolish road bridge", AITile.DemolishTile(a));
+			}
+		}
+	}
+	if (town == null) return;
+	local loc = AITown.GetLocation(town);
+	RoadLog("tunnel on flat land", AITunnel.BuildTunnel(AIVehicle.VT_RAIL, loc));
+	local tunnels = 0, aqueducts = 0;
+	for (local y = -24; y <= 24 && (tunnels < 4 || aqueducts < 2); y += 3) {
+		for (local x = -24; x <= 24 && (tunnels < 4 || aqueducts < 2); x += 3) {
+			local t = loc + AIMap.GetTileIndex(x, y);
+			if (!AIMap.IsValidTile(t)) continue;
+			local slope = AITile.GetSlope(t);
+			local up = slope == AITile.SLOPE_NE ? -dx : slope == AITile.SLOPE_SW ? dx : slope == AITile.SLOPE_NW ? -dy : slope == AITile.SLOPE_SE ? dy : null;
+			if (up == null || !AITile.IsBuildable(t)) continue;
+			/* An aqueduct over the valley below. */
+			if (aqueducts < 2) {
+				for (local len = 2; len <= 8; len++) {
+					local e = t - len * up;
+					if (!AIMap.IsValidTile(e) || AITile.GetSlope(e) != AITile.GetComplementSlope(slope)) continue;
+					local ok = AIBridge.BuildBridge(AIVehicle.VT_WATER, 0, t, e);
+					RoadLog("aqueduct " + t + " " + e, ok);
+					if (ok) {
+						aqueducts++;
+						RoadLog("remove aqueduct", aqueducts == 1 ? AIBridge.RemoveBridge(e) : AITile.DemolishTile(t));
+					}
+					break;
+				}
+			}
+			if (tunnels >= 4) continue;
+			local vt = tunnels % 2 == 0 ? AIVehicle.VT_RAIL : AIVehicle.VT_ROAD;
+			local ok = AITunnel.BuildTunnel(vt, t);
+			RoadLog("tunnel " + vt + " at " + t, ok);
+			if (!ok) continue;
+			tunnels++;
+			local e = AITunnel.GetOtherTunnelEnd(t);
+			RoadLog("tunnel again", AITunnel.BuildTunnel(vt, t));
+			if (vt == AIVehicle.VT_RAIL) {
+				local types = AIRailTypeList();
+				if (types.Count() > 1) {
+					local current = AIRail.GetCurrentRailType();
+					types.RemoveItem(current);
+					RoadLog("convert tunnel", AIRail.ConvertRailType(t, e, types.Begin()));
+					RoadLog("convert tunnel back", AIRail.ConvertRailType(e, t, current));
+				}
+			}
+			if (tunnels <= 2) RoadLog("remove tunnel", tunnels == 1 ? AITunnel.RemoveTunnel(e) : AITile.DemolishTile(t));
+		}
+	}
+}
+
 /** Track building near the biggest town: a drag on free land, crossing and corner tracks, signals in the way, a train
  * depot built, rotated and built again, removals, a level crossing over a town road and track on the coast. */
 function TestAI::RailExercises(town)
@@ -755,6 +844,7 @@ function TestAI::Start()
 		/* Use the local authority actions of the biggest towns each round, before buying vehicles. */
 		if (round == 3) RoadExercises(first);
 		if (round == 4) RailExercises(first);
+		if (round == 5) TunnelBridgeExercises(first);
 		TownAction(round % 2 == 0 ? first : second, round);
 		foreach (line in lines) {
 			if (line.vehicles.len() < line.max && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);

@@ -1674,4 +1674,110 @@ extern "C" {
 	RttdCmdResult rttd_clear_rail(const RttdClearRail *p, const RttdClearRailHost *h);
 }
 
+/** The ramps of a new bridge (command::tunnelbridge::BridgeRamps). */
+struct RttdBridgeRamps {
+	uint32_t start;
+	uint32_t end;
+	uint8_t owner;
+	uint8_t owner_road;
+	uint8_t owner_tram;
+	uint32_t bridge_type;
+	uint8_t dir;
+	uint8_t transport;
+	uint8_t railtype;
+	uint8_t road_rt;
+	uint8_t tram_rt;
+	bool pbs_reservation;
+};
+/** The C++ parts of building bridges and tunnels (command::tunnelbridge::BuildTunnelBridgeHost). */
+struct RttdBuildTunnelBridgeHost {
+	void *ctx;
+	bool (*landscape_clear)(void *ctx, uint32_t tile, int64_t *cost);
+	bool (*check_build_above)(void *ctx, uint32_t tile, uint8_t axis, int32_t height, int64_t *cost);
+	bool (*terraform)(void *ctx, uint32_t tile, uint8_t slope, int64_t *cost);
+	bool (*has_water_ground)(uint32_t tile);
+	int64_t (*bridge_clear_cost)(uint32_t tile);
+	uint16_t (*bridge_speed)(uint32_t bridge_type);
+	bool (*town_replace)(void *ctx, uint32_t tile, bool slower);
+	int64_t (*rail_build_cost)(uint8_t railtype);
+	int64_t (*road_build_cost)(uint8_t roadtype);
+	void (*add_infrastructure)(uint8_t company, uint8_t transport, uint8_t rt, uint32_t pieces);
+	void (*make_ramps)(const RttdBridgeRamps *ramps);
+	void (*finish_bridge)(uint32_t start, uint32_t end, uint8_t dir, int32_t z, uint8_t company, bool rail);
+	void (*make_tunnel)(uint32_t start, uint32_t end, uint8_t company, uint8_t dir, uint8_t transport, uint8_t railtype, uint8_t road_rt, uint8_t tram_rt);
+	void (*set_tunnel_endtile)(uint32_t tile);
+};
+/** The parameters of building a bridge (command::tunnelbridge::BuildBridge). */
+struct RttdBuildBridge {
+	uint32_t tile_start;
+	uint32_t tile_end;
+	uint8_t transport;
+	uint32_t bridge_type;
+	uint8_t railtype;
+	uint8_t roadtype;
+	bool road_is_tram;
+	uint8_t company;
+	bool valid_company;
+	bool execute;
+	bool query_cost;
+	bool add_costs;
+	bool editor;
+	bool spec_available;
+	uint16_t spec_min_length;
+	uint16_t spec_max_length;
+	uint16_t spec_price;
+	uint16_t spec_speed;
+	uint32_t max_bridge_length;
+	int32_t max_bridge_height;
+	bool build_on_slopes;
+	int64_t foundation_price;
+	int64_t bridge_price;
+	int64_t aqueduct_price;
+};
+/** The parameters of building a tunnel (command::tunnelbridge::BuildTunnel). */
+struct RttdBuildTunnel {
+	uint32_t start_tile;
+	uint8_t transport;
+	uint8_t railtype;
+	uint8_t roadtype;
+	bool road_is_tram;
+	uint8_t company;
+	bool valid_company;
+	bool execute;
+	bool crossing_tunnels;
+	int32_t max_tunnel_length;
+	int64_t tunnel_price;
+};
+/** The C++ parts of removing bridges and tunnels (command::tunnelbridge::ClearTunnelBridgeHost). */
+struct RttdClearTunnelBridgeHost {
+	void *ctx;
+	bool (*check_tile_ownership)(void *ctx, uint32_t tile);
+	bool (*check_ownership)(void *ctx, uint8_t owner, uint32_t tile);
+	bool (*tunnel_bridge_free)(void *ctx, uint32_t tile, uint32_t end);
+	bool (*town_remove)(void *ctx, uint32_t tile);
+	int64_t (*clear_cost)(uint32_t tile, bool tunnel);
+	void (*remove_tunnel)(void *ctx, uint32_t tile, uint32_t end, uint32_t len);
+	void (*remove_bridge_ramps)(void *ctx, uint32_t tile, uint32_t end, uint32_t len);
+	void (*mark_dirty)(uint32_t tile, int32_t offset);
+	void (*finish_rail_bridge)(void *ctx, uint32_t tile, uint32_t end, uint8_t dir, uint8_t owner);
+	void (*set_tunnel_endtile)(uint32_t tile);
+};
+/** The parameters of removing a bridge or tunnel (command::tunnelbridge::ClearTunnelBridge). */
+struct RttdClearTunnelBridge {
+	uint32_t tile;
+	bool execute;
+	bool auto_;
+	uint8_t company;
+	bool water;
+	bool editor;
+	bool dynamite;
+};
+extern "C" {
+	uint8_t rttd_bridge_foundation(uint8_t tileh, uint8_t axis);
+	int32_t rttd_bridge_len_cost_factor(int32_t length);
+	RttdCmdResult rttd_cmd_build_bridge(const RttdBuildBridge *p, const RttdBuildTunnelBridgeHost *h);
+	RttdCmdResult rttd_cmd_build_tunnel(const RttdBuildTunnel *p, const RttdBuildTunnelBridgeHost *h);
+	RttdCmdResult rttd_clear_tunnel_bridge(const RttdClearTunnelBridge *p, const RttdClearTunnelBridgeHost *h);
+}
+
 #endif /* RTTD_FFI_H */

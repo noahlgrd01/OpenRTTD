@@ -93,17 +93,7 @@ void ResetBridges()
  */
 int CalcBridgeLenCostFactor(int length)
 {
-	if (length < 2) return length;
-
-	length -= 2;
-	int sum = 2;
-	for (int delta = 1;; delta++) {
-		for (int count = 0; count < delta; count++) {
-			if (length == 0) return sum;
-			sum += delta;
-			length--;
-		}
-	}
+	return rttd_bridge_len_cost_factor(length);
 }
 
 /**
@@ -114,11 +104,7 @@ int CalcBridgeLenCostFactor(int length)
  */
 Foundation GetBridgeFoundation(Slope tileh, Axis axis)
 {
-	if (tileh == SLOPE_FLAT ||
-			((tileh == SLOPE_NE || tileh == SLOPE_SW) && axis == Axis::X) ||
-			((tileh == SLOPE_NW || tileh == SLOPE_SE) && axis == Axis::Y)) return Foundation::None;
-
-	return (HasSlopeHighestCorner(tileh) ? InclinedFoundation(axis) : FlatteningFoundation(tileh));
+	return static_cast<Foundation>(rttd_bridge_foundation(tileh, to_underlying(axis)));
 }
 
 /**
@@ -298,6 +284,176 @@ static CommandCost CheckBuildAbove(TileIndex tile, DoCommandFlags flags, Axis ax
 	return Command<Commands::LandscapeClear>::Do(flags, tile);
 }
 
+/** The context of a bridge or tunnel command in Rust: its flags, the error of a failed check or sub-command, and
+ * the train whose reservation was freed. */
+struct TunnelBridgeContext {
+	DoCommandFlags flags; ///< The command flags.
+	CommandCost error; ///< The error of the failed check or sub-command.
+	Train *v = nullptr; ///< The train whose reservation was freed.
+};
+
+/** The error messages of command::tunnelbridge. */
+static const StringID _tunnelbridge_errors[] = {
+	INVALID_STRING_ID, STR_ERROR_CAN_T_START_AND_END_ON, STR_ERROR_START_AND_END_MUST_BE_IN, STR_ERROR_BRIDGE_TOO_LONG,
+	STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION, STR_ERROR_BRIDGEHEADS_NOT_SAME_HEIGHT, STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST,
+	STR_ERROR_ALREADY_BUILT, STR_ERROR_AREA_IS_OWNED_BY_ANOTHER, STR_ERROR_BRIDGE_TOO_LOW_FOR_TERRAIN,
+	STR_ERROR_BRIDGE_TOO_HIGH_FOR_TERRAIN, STR_ERROR_SITE_UNSUITABLE_FOR_TUNNEL, STR_ERROR_CAN_T_BUILD_ON_WATER,
+	STR_ERROR_TUNNEL_THROUGH_MAP_BORDER, STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY, STR_ERROR_TUNNEL_TOO_LONG,
+	STR_ERROR_UNABLE_TO_EXCAVATE_LAND, STR_ERROR_MUST_DEMOLISH_TUNNEL_FIRST,
+};
+
+/**
+ * Keep the error of a failed check or sub-command in the context.
+ * @param ctx The TunnelBridgeContext.
+ * @param ret The result of the check.
+ * @return Whether the check succeeded.
+ */
+static bool TunnelBridgeCheck(void *ctx, CommandCost &&ret)
+{
+	if (ret.Succeeded()) return true;
+	static_cast<TunnelBridgeContext *>(ctx)->error = std::move(ret);
+	return false;
+}
+
+/**
+ * The CommandCost of a bridge or tunnel command in Rust.
+ * @param res The result of the command.
+ * @param ctx Its context.
+ * @return The cost or the error.
+ */
+static CommandCost TunnelBridgeResult(const RttdCmdResult &res, TunnelBridgeContext &ctx)
+{
+	switch (res.status) {
+		case 0: return CommandCost(ExpensesType::Construction, res.cost);
+		case 1: return std::move(ctx.error);
+		case 2: return CommandCost(_tunnelbridge_errors[res.error]);
+		default: return CMD_ERROR;
+	}
+}
+
+static const RttdBuildTunnelBridgeHost _build_tunnel_bridge_host{
+	nullptr,
+	[](void *ctx, uint32_t t, int64_t *cost) {
+		CommandCost ret = Command<Commands::LandscapeClear>::Do(static_cast<TunnelBridgeContext *>(ctx)->flags, TileIndex{t});
+		*cost = ret.GetCost().base();
+		return TunnelBridgeCheck(ctx, std::move(ret));
+	},
+	[](void *ctx, uint32_t t, uint8_t axis, int32_t height, int64_t *cost) {
+		CommandCost ret = CheckBuildAbove(TileIndex{t}, static_cast<TunnelBridgeContext *>(ctx)->flags, static_cast<Axis>(axis), height);
+		*cost = ret.GetCost().base();
+		return TunnelBridgeCheck(ctx, std::move(ret));
+	},
+	[](void *ctx, uint32_t t, uint8_t slope, int64_t *cost) {
+		TileIndex end_tile{t};
+		/* Mark the tile as already cleared for the terraform command.
+		 * Do this for all tiles (like trees), not only objects. */
+		ClearedObjectArea *coa = FindClearedObject(end_tile);
+		if (coa == nullptr) {
+			coa = &_cleared_object_areas.emplace_back(end_tile, TileArea(end_tile, 1, 1));
+		}
+
+		/* Hide the tile from the terraforming command */
+		TileIndex old_first_tile = coa->first_tile;
+		coa->first_tile = INVALID_TILE;
+
+		/* Commands::TerraformLand may append further items to _cleared_object_areas, which may re-allocate the
+		 * vector: the index of the area remains valid. */
+		ClearedObjectArea *begin = _cleared_object_areas.data();
+		assert(coa >= begin && coa < begin + _cleared_object_areas.size());
+		size_t coa_index = coa - begin;
+		assert(coa_index < UINT_MAX); // more than 2**32 cleared areas would be a bug in itself
+		coa = nullptr;
+
+		CommandCost ret = ExtractCommandCost(Command<Commands::TerraformLand>::Do(static_cast<TunnelBridgeContext *>(ctx)->flags, end_tile, static_cast<Slope>(slope), false));
+		_cleared_object_areas[(uint)coa_index].first_tile = old_first_tile;
+		*cost = ret.GetCost().base();
+		return ret.Succeeded();
+	},
+	[](uint32_t t) { return HasTileWaterGround(TileIndex{t}); },
+	[](uint32_t t) { return TunnelBridgeClearCost(TileIndex{t}, Price::ClearBridge).base(); },
+	[](uint32_t type) { return GetBridgeSpec(type)->speed; },
+	[](void *ctx, uint32_t t, bool slower) {
+		TunnelBridgeContext *c = static_cast<TunnelBridgeContext *>(ctx);
+		Town *town = ClosestTownFromTile(TileIndex{t}, UINT_MAX);
+		if (town == nullptr) {
+			c->error = CMD_ERROR;
+			return false;
+		}
+		if (slower) {
+			c->error = CommandCostWithParam(STR_ERROR_LOCAL_AUTHORITY_REFUSES_TO_ALLOW_THIS, town->index);
+			return false;
+		}
+		ChangeTownRating(town, RATING_TUNNEL_BRIDGE_UP_STEP, RATING_MAXIMUM, c->flags);
+		return true;
+	},
+	[](uint8_t rt) { return RailBuildCost(static_cast<RailType>(rt)).base(); },
+	[](uint8_t rt) { return RoadBuildCost(static_cast<RoadType>(rt)).base(); },
+	[](uint8_t company, uint8_t transport, uint8_t rt, uint32_t pieces) {
+		Company *c = Company::Get(Owner{company});
+		switch (static_cast<TransportType>(transport)) {
+			case TransportType::Rail: c->infrastructure.rail[static_cast<RailType>(rt)] += pieces; break;
+			case TransportType::Road: c->infrastructure.road[static_cast<RoadType>(rt)] += pieces; break;
+			default: c->infrastructure.water += pieces; break;
+		}
+	},
+	[](const RttdBridgeRamps *r) {
+		TileIndex tile_start{r->start};
+		TileIndex tile_end{r->end};
+		Owner owner{r->owner};
+		DiagDirection dir = static_cast<DiagDirection>(r->dir);
+		switch (static_cast<TransportType>(r->transport)) {
+			case TransportType::Rail: {
+				RailType railtype = static_cast<RailType>(r->railtype);
+				MakeRailBridgeRamp(tile_start, owner, r->bridge_type, dir,                 railtype);
+				MakeRailBridgeRamp(tile_end,   owner, r->bridge_type, ReverseDiagDir(dir), railtype);
+				SetTunnelBridgeReservation(tile_start, r->pbs_reservation);
+				SetTunnelBridgeReservation(tile_end,   r->pbs_reservation);
+				break;
+			}
+
+			case TransportType::Road: {
+				RoadType road_rt = static_cast<RoadType>(r->road_rt);
+				RoadType tram_rt = static_cast<RoadType>(r->tram_rt);
+				MakeRoadBridgeRamp(tile_start, owner, Owner{r->owner_road}, Owner{r->owner_tram}, r->bridge_type, dir, road_rt, tram_rt);
+				MakeRoadBridgeRamp(tile_end,   owner, Owner{r->owner_road}, Owner{r->owner_tram}, r->bridge_type, ReverseDiagDir(dir), road_rt, tram_rt);
+				break;
+			}
+
+			default:
+				MakeAqueductBridgeRamp(tile_start, owner, dir);
+				MakeAqueductBridgeRamp(tile_end,   owner, ReverseDiagDir(dir));
+				CheckForDockingTile(tile_start);
+				CheckForDockingTile(tile_end);
+				break;
+		}
+	},
+	[](uint32_t start, uint32_t end, uint8_t dir, int32_t z, uint8_t company, bool rail) {
+		/* Mark all tiles dirty */
+		MarkBridgeDirty(TileIndex{start}, TileIndex{end}, static_cast<DiagDirection>(dir), z);
+		DirtyCompanyInfrastructureWindows(Owner{company});
+		if (rail) {
+			AddSideToSignalBuffer(TileIndex{start}, DiagDirection::Invalid, Owner{company});
+			YapfNotifyTrackLayoutChange(TileIndex{start}, AxisToTrack(DiagDirToAxis(static_cast<DiagDirection>(dir))));
+		}
+	},
+	[](uint32_t start, uint32_t end, uint8_t company, uint8_t d, uint8_t transport, uint8_t railtype, uint8_t road_rt, uint8_t tram_rt) {
+		TileIndex start_tile{start};
+		TileIndex end_tile{end};
+		DiagDirection direction = static_cast<DiagDirection>(d);
+		if (static_cast<TransportType>(transport) == TransportType::Rail) {
+			MakeRailTunnel(start_tile, Owner{company}, direction,                 static_cast<RailType>(railtype));
+			MakeRailTunnel(end_tile,   Owner{company}, ReverseDiagDir(direction), static_cast<RailType>(railtype));
+			AddSideToSignalBuffer(start_tile, DiagDirection::Invalid, Owner{company});
+			YapfNotifyTrackLayoutChange(start_tile, DiagDirToDiagTrack(direction));
+		} else {
+			MakeRoadTunnel(start_tile, Owner{company}, direction,                 static_cast<RoadType>(road_rt), static_cast<RoadType>(tram_rt));
+			MakeRoadTunnel(end_tile,   Owner{company}, ReverseDiagDir(direction), static_cast<RoadType>(road_rt), static_cast<RoadType>(tram_rt));
+		}
+		DirtyCompanyInfrastructureWindows(Owner{company});
+	},
+	[](uint32_t t) { _build_tunnel_endtile = TileIndex{t}; },
+};
+
 /**
  * Build a Bridge
  * @param flags type of operation
@@ -350,286 +506,26 @@ CommandCost CmdBuildBridge(DoCommandFlags flags, TileIndex tile_end, TileIndex t
 		}
 	}
 
-	if (tile_start == tile_end) {
-		return CommandCost(STR_ERROR_CAN_T_START_AND_END_ON);
-	}
-
-	Axis direction;
-	if (TileX(tile_start) == TileX(tile_end)) {
-		direction = Axis::Y;
-	} else if (TileY(tile_start) == TileY(tile_end)) {
-		direction = Axis::X;
-	} else {
-		return CommandCost(STR_ERROR_START_AND_END_MUST_BE_IN);
-	}
-
-	if (tile_end < tile_start) std::swap(tile_start, tile_end);
-
-	uint bridge_len = GetTunnelBridgeLength(tile_start, tile_end);
-	if (transport_type != TransportType::Water) {
-		/* set and test bridge length, availability */
-		CommandCost ret = CheckBridgeAvailability(bridge_type, bridge_len, flags);
-		if (ret.Failed()) return ret;
-	} else {
-		if (bridge_len > _settings_game.construction.max_bridge_length) return CommandCost(STR_ERROR_BRIDGE_TOO_LONG);
-	}
-	bridge_len += 2; // begin and end tiles/ramps
-
-	auto [tileh_start, z_start] = GetTileSlopeZ(tile_start);
-	auto [tileh_end, z_end] = GetTileSlopeZ(tile_end);
-	bool pbs_reservation = false;
-
-	CommandCost terraform_cost_north = CheckBridgeSlope(BRIDGE_PIECE_NORTH, direction, tileh_start, z_start);
-	CommandCost terraform_cost_south = CheckBridgeSlope(BRIDGE_PIECE_SOUTH, direction, tileh_end,   z_end);
-
-	/* Aqueducts can't be built of flat land. */
-	if (transport_type == TransportType::Water && (tileh_start == SLOPE_FLAT || tileh_end == SLOPE_FLAT)) return CommandCost(STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
-	if (z_start != z_end) return CommandCost(STR_ERROR_BRIDGEHEADS_NOT_SAME_HEIGHT);
-
-	CommandCost cost(ExpensesType::Construction);
-	Owner owner;
-	bool is_new_owner;
-	RoadType road_rt = INVALID_ROADTYPE;
-	RoadType tram_rt = INVALID_ROADTYPE;
-	if (IsBridgeTile(tile_start) && IsBridgeTile(tile_end) &&
-			GetOtherBridgeEnd(tile_start) == tile_end &&
-			GetTunnelBridgeTransportType(tile_start) == transport_type) {
-		/* Replace a current bridge. */
-
-		switch (transport_type) {
-			case TransportType::Rail:
-				/* Keep the reservation, the path stays valid. */
-				pbs_reservation = HasTunnelBridgeReservation(tile_start);
-				break;
-
-			case TransportType::Road:
-				/* Do not remove road types when upgrading a bridge */
-				road_rt = GetRoadTypeRoad(tile_start);
-				tram_rt = GetRoadTypeTram(tile_start);
-				break;
-
-			default: break;
-		}
-
-		/* If this is a railway bridge, make sure the railtypes match. */
-		if (transport_type == TransportType::Rail && GetRailType(tile_start) != railtype) {
-			return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
-		}
-
-		/* If this is a road bridge, make sure the roadtype matches. */
-		if (transport_type == TransportType::Road) {
-			RoadType existing_rt = RoadTypeIsRoad(roadtype) ? road_rt : tram_rt;
-			if (existing_rt != roadtype && existing_rt != INVALID_ROADTYPE) {
-				return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
-			}
-		}
-
-		if (!flags.Test(DoCommandFlag::QueryCost)) {
-			/* Do not replace the bridge with the same bridge type. */
-			if ((bridge_type == GetBridgeType(tile_start)) && (transport_type != TransportType::Road || road_rt == roadtype || tram_rt == roadtype)) {
-				return CommandCost(STR_ERROR_ALREADY_BUILT);
-			}
-
-			/* Do not replace town bridges with lower speed bridges, unless in scenario editor. */
-			if (IsTileOwner(tile_start, OWNER_TOWN) && _game_mode != GameMode::Editor) {
-				Town *t = ClosestTownFromTile(tile_start, UINT_MAX);
-				if (t == nullptr) return CMD_ERROR;
-
-				if (GetBridgeSpec(bridge_type)->speed < GetBridgeSpec(GetBridgeType(tile_start))->speed) {
-					return CommandCostWithParam(STR_ERROR_LOCAL_AUTHORITY_REFUSES_TO_ALLOW_THIS, t->index);
-				} else {
-					ChangeTownRating(t, RATING_TUNNEL_BRIDGE_UP_STEP, RATING_MAXIMUM, flags);
-				}
-			}
-		}
-
-		/* Do not allow replacing another company's bridges. */
-		if (!IsTileOwner(tile_start, company) && !IsTileOwner(tile_start, OWNER_TOWN) && !IsTileOwner(tile_start, OWNER_NONE)) {
-			return CommandCost(STR_ERROR_AREA_IS_OWNED_BY_ANOTHER);
-		}
-
-		/* The cost of clearing the current bridge. */
-		cost.AddCost(bridge_len * TunnelBridgeClearCost(tile_start, Price::ClearBridge));
-		owner = GetTileOwner(tile_start);
-
-		/* If bridge belonged to bankrupt company, it has a new owner now */
-		is_new_owner = (owner == OWNER_NONE);
-		if (is_new_owner) owner = company;
-
-		/* Check if the new bridge is compatible with tiles underneath. */
-		TileIndexDiff delta = (direction == Axis::X ? TileDiffXY(1, 0) : TileDiffXY(0, 1));
-		for (TileIndex tile = tile_start + delta; tile != tile_end; tile += delta) {
-			CommandCost ret = CheckBuildAbove(tile, flags, direction, z_start + 1);
-			if (ret.Failed()) return ret;
-			cost.AddCost(ret.GetCost());
-		}
-	} else {
-		/* Build a new bridge. */
-
-		bool allow_on_slopes = (_settings_game.construction.build_on_slopes && transport_type != TransportType::Water);
-
-		/* Try and clear the start landscape */
-		CommandCost ret = Command<Commands::LandscapeClear>::Do(flags, tile_start);
-		if (ret.Failed()) return ret;
-		cost = ret;
-
-		if (terraform_cost_north.Failed() || (terraform_cost_north.GetCost() != 0 && !allow_on_slopes)) return CommandCost(STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
-		cost.AddCost(terraform_cost_north.GetCost());
-
-		/* Try and clear the end landscape */
-		ret = Command<Commands::LandscapeClear>::Do(flags, tile_end);
-		if (ret.Failed()) return ret;
-		cost.AddCost(ret.GetCost());
-
-		/* false - end tile slope check */
-		if (terraform_cost_south.Failed() || (terraform_cost_south.GetCost() != 0 && !allow_on_slopes)) return CommandCost(STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
-		cost.AddCost(terraform_cost_south.GetCost());
-
-		/* Check for bridges above the bridge ramps. */
-		for (TileIndex tile : {tile_start, tile_end}) {
-			if (!IsBridgeAbove(tile)) continue;
-
-			if (direction == GetBridgeAxis(tile)) return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
-
-			if (z_start + 1 == GetBridgeHeight(GetNorthernBridgeEnd(tile))) return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
-		}
-
-		TileIndexDiff delta = TileOffsByAxis(direction);
-		for (TileIndex tile = tile_start + delta; tile != tile_end; tile += delta) {
-			if (GetTileMaxZ(tile) > z_start) return CommandCost(STR_ERROR_BRIDGE_TOO_LOW_FOR_TERRAIN);
-
-			if (z_start >= (GetTileZ(tile) + _settings_game.construction.max_bridge_height)) {
-				/*
-				 * Disallow too high bridges.
-				 * Properly rendering a map where very high bridges (might) exist is expensive.
-				 * See http://www.tt-forums.net/viewtopic.php?f=33&t=40844&start=980#p1131762
-				 * for a detailed discussion. z_start here is one heightlevel below the bridge level.
-				 */
-				return CommandCost(STR_ERROR_BRIDGE_TOO_HIGH_FOR_TERRAIN);
-			}
-
-			if (IsBridgeAbove(tile)) {
-				/* Disallow crossing bridges for the time being */
-				return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
-			}
-
-			ret = CheckBuildAbove(tile, flags, direction, z_start + 1);
-			if (ret.Failed()) return ret;
-			cost.AddCost(ret.GetCost());
-
-			if (flags.Test(DoCommandFlag::Execute)) {
-				/* We do this here because when replacing a bridge with another
-				 * type calling SetBridgeMiddle isn't needed. After all, the
-				 * tile already has the has_bridge_above bits set. */
-				SetBridgeMiddle(tile, direction);
-			}
-		}
-
-		owner = company;
-		is_new_owner = true;
-	}
-
-	bool hasroad = road_rt != INVALID_ROADTYPE;
-	bool hastram = tram_rt != INVALID_ROADTYPE;
-	if (transport_type == TransportType::Road) {
-		if (RoadTypeIsRoad(roadtype)) road_rt = roadtype;
-		if (RoadTypeIsTram(roadtype)) tram_rt = roadtype;
-	}
-
-	/* do the drill? */
-	if (flags.Test(DoCommandFlag::Execute)) {
-		DiagDirection dir = AxisToDiagDir(direction);
-
-		Company *c = Company::GetIfValid(company);
-		switch (transport_type) {
-			case TransportType::Rail:
-				/* Add to company infrastructure count if required. */
-				if (is_new_owner && c != nullptr) c->infrastructure.rail[railtype] += bridge_len * TUNNELBRIDGE_TRACKBIT_FACTOR;
-				MakeRailBridgeRamp(tile_start, owner, bridge_type, dir,                 railtype);
-				MakeRailBridgeRamp(tile_end,   owner, bridge_type, ReverseDiagDir(dir), railtype);
-				SetTunnelBridgeReservation(tile_start, pbs_reservation);
-				SetTunnelBridgeReservation(tile_end,   pbs_reservation);
-				break;
-
-			case TransportType::Road: {
-				if (is_new_owner) {
-					/* Also give unowned present roadtypes to new owner */
-					if (hasroad && GetRoadOwner(tile_start, RoadTramType::Road) == OWNER_NONE) hasroad = false;
-					if (hastram && GetRoadOwner(tile_start, RoadTramType::Tram) == OWNER_NONE) hastram = false;
-				}
-				if (c != nullptr) {
-					/* Add all new road types to the company infrastructure counter. */
-					if (!hasroad && road_rt != INVALID_ROADTYPE) {
-						/* A full diagonal road tile has two road bits. */
-						c->infrastructure.road[road_rt] += bridge_len * 2 * TUNNELBRIDGE_TRACKBIT_FACTOR;
-					}
-					if (!hastram && tram_rt != INVALID_ROADTYPE) {
-						/* A full diagonal road tile has two road bits. */
-						c->infrastructure.road[tram_rt] += bridge_len * 2 * TUNNELBRIDGE_TRACKBIT_FACTOR;
-					}
-				}
-				Owner owner_road = hasroad ? GetRoadOwner(tile_start, RoadTramType::Road) : company;
-				Owner owner_tram = hastram ? GetRoadOwner(tile_start, RoadTramType::Tram) : company;
-				MakeRoadBridgeRamp(tile_start, owner, owner_road, owner_tram, bridge_type, dir, road_rt, tram_rt);
-				MakeRoadBridgeRamp(tile_end,   owner, owner_road, owner_tram, bridge_type, ReverseDiagDir(dir), road_rt, tram_rt);
-				break;
-			}
-
-			case TransportType::Water:
-				if (is_new_owner && c != nullptr) c->infrastructure.water += bridge_len * TUNNELBRIDGE_TRACKBIT_FACTOR;
-				MakeAqueductBridgeRamp(tile_start, owner, dir);
-				MakeAqueductBridgeRamp(tile_end,   owner, ReverseDiagDir(dir));
-				CheckForDockingTile(tile_start);
-				CheckForDockingTile(tile_end);
-				break;
-
-			default:
-				NOT_REACHED();
-		}
-
-		/* Mark all tiles dirty */
-		MarkBridgeDirty(tile_start, tile_end, AxisToDiagDir(direction), z_start);
-		DirtyCompanyInfrastructureWindows(company);
-	}
-
-	if (flags.Test(DoCommandFlag::Execute) && transport_type == TransportType::Rail) {
-		Track track = AxisToTrack(direction);
-		AddSideToSignalBuffer(tile_start, DiagDirection::Invalid, company);
-		YapfNotifyTrackLayoutChange(tile_start, track);
-	}
-
+	/* The checks, the costs and the bridge middle are in Rust: rust/openrttd/src/command/tunnelbridge.rs. */
+	TunnelBridgeContext ctx{flags, CommandCost()};
+	const BridgeSpec *spec = bridge_type < MAX_BRIDGES ? GetBridgeSpec(bridge_type) : nullptr;
+	Company *c = Company::GetIfValid(company);
 	/* Human players that build bridges get a selection to choose from (DoCommandFlag::QueryCost)
 	 * It's unnecessary to execute this command every time for every bridge.
 	 * So it is done only for humans and cost is computed in bridge_gui.cpp.
 	 * For (non-spectated) AI, Towns this has to be of course calculated. */
-	Company *c = Company::GetIfValid(company);
-	if (!flags.Test(DoCommandFlag::QueryCost) || (c != nullptr && c->is_ai && company != _local_company)) {
-		switch (transport_type) {
-			case TransportType::Road:
-				if (road_rt != INVALID_ROADTYPE) {
-					cost.AddCost(bridge_len * 2 * RoadBuildCost(road_rt));
-				}
-				if (tram_rt != INVALID_ROADTYPE) {
-					cost.AddCost(bridge_len * 2 * RoadBuildCost(tram_rt));
-				}
-				break;
-
-			case TransportType::Rail: cost.AddCost(bridge_len * RailBuildCost(railtype)); break;
-			default: break;
-		}
-
-		if (c != nullptr) bridge_len = CalcBridgeLenCostFactor(bridge_len);
-
-		if (transport_type != TransportType::Water) {
-			cost.AddCost((int64_t)bridge_len * _price[Price::BuildBridge] * GetBridgeSpec(bridge_type)->price >> 8);
-		} else {
-			/* Aqueducts use a separate base cost. */
-			cost.AddCost((int64_t)bridge_len * _price[Price::BuildAqueduct]);
-		}
-
-	}
-
-	return cost;
+	bool add_costs = !flags.Test(DoCommandFlag::QueryCost) || (c != nullptr && c->is_ai && company != _local_company);
+	RttdBuildBridge params{tile_start.base(), tile_end.base(), to_underlying(transport_type), bridge_type, railtype, roadtype,
+			transport_type == TransportType::Road && RoadTypeIsTram(roadtype), company.base(), c != nullptr,
+			flags.Test(DoCommandFlag::Execute), flags.Test(DoCommandFlag::QueryCost), add_costs, _game_mode == GameMode::Editor,
+			spec != nullptr && spec->avail_year <= TimerGameCalendar::year, spec != nullptr ? (uint16_t)spec->min_length : (uint16_t)0,
+			spec != nullptr ? spec->max_length : (uint16_t)0, spec != nullptr ? spec->price : (uint16_t)0, spec != nullptr ? spec->speed : (uint16_t)0,
+			_settings_game.construction.max_bridge_length, _settings_game.construction.max_bridge_height,
+			_settings_game.construction.build_on_slopes, _price[Price::BuildFoundation].base(), _price[Price::BuildBridge].base(),
+			_price[Price::BuildAqueduct].base()};
+	RttdBuildTunnelBridgeHost host = _build_tunnel_bridge_host;
+	host.ctx = &ctx;
+	return TunnelBridgeResult(rttd_cmd_build_bridge(&params, &host), ctx);
 }
 
 
@@ -671,227 +567,39 @@ CommandCost CmdBuildTunnel(DoCommandFlags flags, TileIndex start_tile, Transport
 		}
 	}
 
-	auto [start_tileh, start_z] = GetTileSlopeZ(start_tile);
-	DiagDirection direction = GetInclinedSlopeDirection(start_tileh);
-	if (direction == DiagDirection::Invalid) return CommandCost(STR_ERROR_SITE_UNSUITABLE_FOR_TUNNEL);
-
-	if (HasTileWaterGround(start_tile)) return CommandCost(STR_ERROR_CAN_T_BUILD_ON_WATER);
-
-	CommandCost ret = Command<Commands::LandscapeClear>::Do(flags, start_tile);
-	if (ret.Failed()) return ret;
-
-	/* XXX - do NOT change 'ret' in the loop, as it is used as the price
-	 * for the clearing of the entrance of the tunnel. Assigning it to
-	 * cost before the loop will yield different costs depending on start-
-	 * position, because of increased-cost-by-length: 'cost += cost >> 3' */
-
-	TileIndexDiff delta = TileOffsByDiagDir(direction);
-	DiagDirection tunnel_in_way_dir;
-	if (DiagDirToAxis(direction) == Axis::Y) {
-		tunnel_in_way_dir = (TileX(start_tile) < (Map::MaxX() / 2)) ? DiagDirection::SW : DiagDirection::NE;
-	} else {
-		tunnel_in_way_dir = (TileY(start_tile) < (Map::MaxX() / 2)) ? DiagDirection::SE : DiagDirection::NW;
-	}
-
-	TileIndex end_tile = start_tile;
-
-	/* Tile shift coefficient. Will decrease for very long tunnels to avoid exponential growth of price*/
-	int tiles_coef = 3;
-	/* Number of tiles from start of tunnel */
-	int tiles = 0;
-	/* Number of tiles at which the cost increase coefficient per tile is halved */
-	int tiles_bump = 25;
-
-	CommandCost cost(ExpensesType::Construction);
-	Slope end_tileh;
-	int end_z;
-	for (;;) {
-		end_tile += delta;
-		if (!IsValidTile(end_tile)) return CommandCost(STR_ERROR_TUNNEL_THROUGH_MAP_BORDER);
-		std::tie(end_tileh, end_z) = GetTileSlopeZ(end_tile);
-
-		if (start_z == end_z) break;
-
-		if (!_cheats.crossing_tunnels.value && IsTunnelInWayDir(end_tile, start_z, tunnel_in_way_dir)) {
-			return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
-		}
-
-		tiles++;
-		if (tiles == tiles_bump) {
-			tiles_coef++;
-			tiles_bump *= 2;
-		}
-
-		cost.AddCost(_price[Price::BuildTunnel]);
-		cost.AddCost(cost.GetCost() >> tiles_coef); // add a multiplier for longer tunnels
-	}
-
-	/* Add the cost of the entrance */
-	cost.AddCost(_price[Price::BuildTunnel]);
-	cost.AddCost(ret.GetCost());
-
-	/* if the command fails from here on we want the end tile to be highlighted */
-	_build_tunnel_endtile = end_tile;
-
-	if (tiles > _settings_game.construction.max_tunnel_length) return CommandCost(STR_ERROR_TUNNEL_TOO_LONG);
-
-	if (HasTileWaterGround(end_tile)) return CommandCost(STR_ERROR_CAN_T_BUILD_ON_WATER);
-
-	/* Clear the tile in any case */
-	ret = Command<Commands::LandscapeClear>::Do(flags, end_tile);
-	if (ret.Failed()) return CommandCost(STR_ERROR_UNABLE_TO_EXCAVATE_LAND);
-	cost.AddCost(ret.GetCost());
-
-	/* slope of end tile must be complementary to the slope of the start tile */
-	if (end_tileh != ComplementSlope(start_tileh)) {
-		/* Mark the tile as already cleared for the terraform command.
-		 * Do this for all tiles (like trees), not only objects. */
-		ClearedObjectArea *coa = FindClearedObject(end_tile);
-		if (coa == nullptr) {
-			coa = &_cleared_object_areas.emplace_back(end_tile, TileArea(end_tile, 1, 1));
-		}
-
-		/* Hide the tile from the terraforming command */
-		TileIndex old_first_tile = coa->first_tile;
-		coa->first_tile = INVALID_TILE;
-
-		/* Commands::TerraformLand may append further items to _cleared_object_areas,
-		 * however it will never erase or re-order existing items.
-		 * _cleared_object_areas is a value-type self-resizing vector, therefore appending items
-		 * may result in a backing-store re-allocation, which would invalidate the coa pointer.
-		 * The index of the coa pointer into the _cleared_object_areas vector remains valid,
-		 * and can be used safely after the Commands::TerraformLand operation.
-		 * Deliberately clear the coa pointer to avoid leaving dangling pointers which could
-		 * inadvertently be dereferenced.
-		 */
-		ClearedObjectArea *begin = _cleared_object_areas.data();
-		assert(coa >= begin && coa < begin + _cleared_object_areas.size());
-		size_t coa_index = coa - begin;
-		assert(coa_index < UINT_MAX); // more than 2**32 cleared areas would be a bug in itself
-		coa = nullptr;
-
-		ret = ExtractCommandCost(Command<Commands::TerraformLand>::Do(flags, end_tile, end_tileh & start_tileh, false));
-		_cleared_object_areas[(uint)coa_index].first_tile = old_first_tile;
-		if (ret.Failed()) return CommandCost(STR_ERROR_UNABLE_TO_EXCAVATE_LAND);
-		cost.AddCost(ret.GetCost());
-	}
-	cost.AddCost(_price[Price::BuildTunnel]);
-
-	/* Pay for the rail/road in the tunnel including entrances */
-	switch (transport_type) {
-		case TransportType::Road: cost.AddCost((tiles + 2) * RoadBuildCost(roadtype) * 2); break;
-		case TransportType::Rail: cost.AddCost((tiles + 2) * RailBuildCost(railtype)); break;
-		default: NOT_REACHED();
-	}
-
-	if (flags.Test(DoCommandFlag::Execute)) {
-		Company *c = Company::GetIfValid(company);
-		uint num_pieces = (tiles + 2) * TUNNELBRIDGE_TRACKBIT_FACTOR;
-		if (transport_type == TransportType::Rail) {
-			if (c != nullptr) c->infrastructure.rail[railtype] += num_pieces;
-			MakeRailTunnel(start_tile, company, direction,                 railtype);
-			MakeRailTunnel(end_tile,   company, ReverseDiagDir(direction), railtype);
-			AddSideToSignalBuffer(start_tile, DiagDirection::Invalid, company);
-			YapfNotifyTrackLayoutChange(start_tile, DiagDirToDiagTrack(direction));
-		} else {
-			if (c != nullptr) c->infrastructure.road[roadtype] += num_pieces * 2; // A full diagonal road has two road bits.
-			RoadType road_rt = RoadTypeIsRoad(roadtype) ? roadtype : INVALID_ROADTYPE;
-			RoadType tram_rt = RoadTypeIsTram(roadtype) ? roadtype : INVALID_ROADTYPE;
-			MakeRoadTunnel(start_tile, company, direction,                 road_rt, tram_rt);
-			MakeRoadTunnel(end_tile,   company, ReverseDiagDir(direction), road_rt, tram_rt);
-		}
-		DirtyCompanyInfrastructureWindows(company);
-	}
-
-	return cost;
+	/* The checks and the costs are in Rust: rust/openrttd/src/command/tunnelbridge.rs. */
+	TunnelBridgeContext ctx{flags, CommandCost()};
+	RttdBuildTunnel params{start_tile.base(), to_underlying(transport_type), railtype, roadtype,
+			transport_type == TransportType::Road && RoadTypeIsTram(roadtype), company.base(), Company::IsValidID(company),
+			flags.Test(DoCommandFlag::Execute), _cheats.crossing_tunnels.value, _settings_game.construction.max_tunnel_length,
+			_price[Price::BuildTunnel].base()};
+	RttdBuildTunnelBridgeHost host = _build_tunnel_bridge_host;
+	host.ctx = &ctx;
+	return TunnelBridgeResult(rttd_cmd_build_tunnel(&params, &host), ctx);
 }
 
 
-/**
- * Are we allowed to remove the tunnel or bridge at \a tile?
- * @param tile End point of the tunnel or bridge.
- * @return A succeeded command if the tunnel or bridge may be removed, a failed command otherwise.
- */
-static inline CommandCost CheckAllowRemoveTunnelBridge(TileIndex tile)
-{
-	/* Floods can remove anything as well as the scenario editor */
-	if (_current_company == OWNER_WATER || _game_mode == GameMode::Editor) return CommandCost();
+static const RttdClearTunnelBridgeHost _clear_tunnel_bridge_host{
+	nullptr,
+	[](void *ctx, uint32_t t) { return TunnelBridgeCheck(ctx, CheckTileOwnership(TileIndex{t})); },
+	[](void *ctx, uint8_t owner, uint32_t t) { return TunnelBridgeCheck(ctx, CheckOwnership(Owner{owner}, TileIndex{t})); },
+	[](void *ctx, uint32_t t, uint32_t end) { return TunnelBridgeCheck(ctx, TunnelBridgeIsFree(TileIndex{t}, TileIndex{end})); },
+	[](void *ctx, uint32_t t) {
+		TunnelBridgeContext *c = static_cast<TunnelBridgeContext *>(ctx);
+		Town *town = ClosestTownFromTile(TileIndex{t}, UINT_MAX); // town penalty rating
 
-	switch (GetTunnelBridgeTransportType(tile)) {
-		case TransportType::Road: {
-			RoadType road_rt = GetRoadTypeRoad(tile);
-			RoadType tram_rt = GetRoadTypeTram(tile);
-			Owner road_owner = _current_company;
-			Owner tram_owner = _current_company;
-
-			if (road_rt != INVALID_ROADTYPE) road_owner = GetRoadOwner(tile, RoadTramType::Road);
-			if (tram_rt != INVALID_ROADTYPE) tram_owner = GetRoadOwner(tile, RoadTramType::Tram);
-
-			/* We can remove unowned road and if the town allows it */
-			if (road_owner == OWNER_TOWN && _current_company != OWNER_TOWN && !(_settings_game.construction.extra_dynamite || _cheats.magic_bulldozer.value)) {
-				/* Town does not allow */
-				return CheckTileOwnership(tile);
-			}
-			if (road_owner == OWNER_NONE || road_owner == OWNER_TOWN) road_owner = _current_company;
-			if (tram_owner == OWNER_NONE) tram_owner = _current_company;
-
-			CommandCost ret = CheckOwnership(road_owner, tile);
-			if (ret.Succeeded()) ret = CheckOwnership(tram_owner, tile);
-			return ret;
-		}
-
-		case TransportType::Rail:
-			return CheckOwnership(GetTileOwner(tile));
-
-		case TransportType::Water: {
-			/* Always allow to remove aqueducts without owner. */
-			Owner aqueduct_owner = GetTileOwner(tile);
-			if (aqueduct_owner == OWNER_NONE) aqueduct_owner = _current_company;
-			return CheckOwnership(aqueduct_owner);
-		}
-
-		default: NOT_REACHED();
-	}
-}
-
-/**
- * Remove a tunnel from the game, update town rating, etc.
- * @param tile Tile containing one of the endpoints of the tunnel.
- * @param flags Command flags.
- * @return Succeeded or failed command.
- */
-static CommandCost DoClearTunnel(TileIndex tile, DoCommandFlags flags)
-{
-	CommandCost ret = CheckAllowRemoveTunnelBridge(tile);
-	if (ret.Failed()) return ret;
-
-	TileIndex endtile = GetOtherTunnelEnd(tile);
-
-	ret = TunnelBridgeIsFree(tile, endtile);
-	if (ret.Failed()) return ret;
-
-	_build_tunnel_endtile = endtile;
-
-	Town *t = nullptr;
-	if (IsTileOwner(tile, OWNER_TOWN) && _game_mode != GameMode::Editor) {
-		t = ClosestTownFromTile(tile, UINT_MAX); // town penalty rating
-
-		/* Check if you are allowed to remove the tunnel owned by a town
+		/* Check if you are allowed to remove the tunnel or bridge owned by a town
 		 * Removal depends on difficulty settings */
-		ret = CheckforTownRating(flags, t, TownRatingCheckType::TunnelBridgeRemove);
-		if (ret.Failed()) return ret;
-	}
+		if (!TunnelBridgeCheck(ctx, CheckforTownRating(c->flags, town, TownRatingCheckType::TunnelBridgeRemove))) return false;
 
-	/* checks if the owner is town then decrease town rating by RATING_TUNNEL_BRIDGE_DOWN_STEP until
-	 * you have a "Poor" (0) town rating */
-	if (IsTileOwner(tile, OWNER_TOWN) && _game_mode != GameMode::Editor) {
-		ChangeTownRating(t, RATING_TUNNEL_BRIDGE_DOWN_STEP, RATING_TUNNEL_BRIDGE_MINIMUM, flags);
-	}
-
-	Money base_cost = TunnelBridgeClearCost(tile, Price::ClearTunnel);
-	uint len = GetTunnelBridgeLength(tile, endtile) + 2; // Don't forget the end tiles.
-
-	if (flags.Test(DoCommandFlag::Execute)) {
+		/* decrease town rating by RATING_TUNNEL_BRIDGE_DOWN_STEP until you have a "Poor" (0) town rating */
+		ChangeTownRating(town, RATING_TUNNEL_BRIDGE_DOWN_STEP, RATING_TUNNEL_BRIDGE_MINIMUM, c->flags);
+		return true;
+	},
+	[](uint32_t t, bool tunnel) { return TunnelBridgeClearCost(TileIndex{t}, tunnel ? Price::ClearTunnel : Price::ClearBridge).base(); },
+	[](void *, uint32_t t, uint32_t e, uint32_t len) {
+		TileIndex tile{t};
+		TileIndex endtile{e};
 		if (GetTunnelBridgeTransportType(tile) == TransportType::Rail) {
 			/* We first need to request values before calling DoClearSquare */
 			DiagDirection dir = GetTunnelBridgeDirection(tile);
@@ -928,60 +636,18 @@ static CommandCost DoClearTunnel(TileIndex tile, DoCommandFlags flags)
 			DoClearSquare(tile);
 			DoClearSquare(endtile);
 		}
-	}
-
-	return CommandCost(ExpensesType::Construction, len * base_cost);
-}
-
-
-/**
- * Remove a bridge from the game, update town rating, etc.
- * @param tile Tile containing one of the endpoints of the bridge.
- * @param flags Command flags.
- * @return Succeeded or failed command.
- */
-static CommandCost DoClearBridge(TileIndex tile, DoCommandFlags flags)
-{
-	CommandCost ret = CheckAllowRemoveTunnelBridge(tile);
-	if (ret.Failed()) return ret;
-
-	TileIndex endtile = GetOtherBridgeEnd(tile);
-
-	ret = TunnelBridgeIsFree(tile, endtile);
-	if (ret.Failed()) return ret;
-
-	DiagDirection direction = GetTunnelBridgeDirection(tile);
-	TileIndexDiff delta = TileOffsByDiagDir(direction);
-
-	Town *t = nullptr;
-	if (IsTileOwner(tile, OWNER_TOWN) && _game_mode != GameMode::Editor) {
-		t = ClosestTownFromTile(tile, UINT_MAX); // town penalty rating
-
-		/* Check if you are allowed to remove the bridge owned by a town
-		 * Removal depends on difficulty settings */
-		ret = CheckforTownRating(flags, t, TownRatingCheckType::TunnelBridgeRemove);
-		if (ret.Failed()) return ret;
-	}
-
-	/* checks if the owner is town then decrease town rating by RATING_TUNNEL_BRIDGE_DOWN_STEP until
-	 * you have a "Poor" (0) town rating */
-	if (IsTileOwner(tile, OWNER_TOWN) && _game_mode != GameMode::Editor) {
-		ChangeTownRating(t, RATING_TUNNEL_BRIDGE_DOWN_STEP, RATING_TUNNEL_BRIDGE_MINIMUM, flags);
-	}
-
-	Money base_cost = TunnelBridgeClearCost(tile, Price::ClearBridge);
-	uint len = GetTunnelBridgeLength(tile, endtile) + 2; // Don't forget the end tiles.
-
-	if (flags.Test(DoCommandFlag::Execute)) {
+	},
+	[](void *ctx, uint32_t t, uint32_t e, uint32_t len) {
+		TileIndex tile{t};
+		TileIndex endtile{e};
 		/* read this value before actual removal of bridge */
 		bool rail = GetTunnelBridgeTransportType(tile) == TransportType::Rail;
 		Owner owner = GetTileOwner(tile);
-		int height = GetBridgeHeight(tile);
-		Train *v = nullptr;
+		TunnelBridgeContext *c = static_cast<TunnelBridgeContext *>(ctx);
 
 		if (rail && HasTunnelBridgeReservation(tile)) {
-			v = GetTrainForReservation(tile, DiagDirToDiagTrack(direction));
-			if (v != nullptr) FreeTrainTrackReservation(v);
+			c->v = GetTrainForReservation(tile, DiagDirToDiagTrack(GetTunnelBridgeDirection(tile)));
+			if (c->v != nullptr) FreeTrainTrackReservation(c->v);
 		}
 
 		/* Update company infrastructure counts. */
@@ -998,43 +664,36 @@ static CommandCost DoClearBridge(TileIndex tile, DoCommandFlags flags)
 
 		DoClearSquare(tile);
 		DoClearSquare(endtile);
+	},
+	[](uint32_t t, int32_t offset) { MarkTileDirtyByTile(TileIndex{t}, offset); },
+	[](void *ctx, uint32_t t, uint32_t e, uint8_t d, uint8_t owner) {
+		TileIndex tile{t};
+		TileIndex endtile{e};
+		DiagDirection direction = static_cast<DiagDirection>(d);
+		/* cannot use DiagDirection::Invalid for signal update because the bridge doesn't exist anymore */
+		AddSideToSignalBuffer(tile,    ReverseDiagDir(direction), Owner{owner});
+		AddSideToSignalBuffer(endtile, direction,                 Owner{owner});
 
-		for (TileIndex c = tile + delta; c != endtile; c += delta) {
-			/* do not let trees appear from 'nowhere' after removing bridge */
-			if (IsNormalRoadTile(c) && GetRoadside(c) == Roadside::Trees) {
-				int minz = GetTileMaxZ(c) + 3;
-				if (height < minz) SetRoadside(c, Roadside::Paved);
-			}
-			ClearBridgeMiddle(c);
-			MarkTileDirtyByTile(c, height - TileHeight(c));
-		}
+		Track track = DiagDirToDiagTrack(direction);
+		YapfNotifyTrackLayoutChange(tile,    track);
+		YapfNotifyTrackLayoutChange(endtile, track);
 
-		if (rail) {
-			/* cannot use DiagDirection::Invalid for signal update because the bridge doesn't exist anymore */
-			AddSideToSignalBuffer(tile,    ReverseDiagDir(direction), owner);
-			AddSideToSignalBuffer(endtile, direction,                 owner);
-
-			Track track = DiagDirToDiagTrack(direction);
-			YapfNotifyTrackLayoutChange(tile,    track);
-			YapfNotifyTrackLayoutChange(endtile, track);
-
-			if (v != nullptr) TryPathReserve(v, true);
-		}
-	}
-
-	return CommandCost(ExpensesType::Construction, len * base_cost);
-}
+		Train *v = static_cast<TunnelBridgeContext *>(ctx)->v;
+		if (v != nullptr) TryPathReserve(v, true);
+	},
+	[](uint32_t t) { _build_tunnel_endtile = TileIndex{t}; },
+};
 
 /** @copydoc ClearTileProc */
 static CommandCost ClearTile_TunnelBridge(TileIndex tile, DoCommandFlags flags)
 {
-	if (IsTunnel(tile)) {
-		if (flags.Test(DoCommandFlag::Auto)) return CommandCost(STR_ERROR_MUST_DEMOLISH_TUNNEL_FIRST);
-		return DoClearTunnel(tile, flags);
-	} else { // IsBridge(tile)
-		if (flags.Test(DoCommandFlag::Auto)) return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
-		return DoClearBridge(tile, flags);
-	}
+	/* The checks, the costs and the bridge middle are in Rust: rust/openrttd/src/command/tunnelbridge.rs. */
+	TunnelBridgeContext ctx{flags, CommandCost()};
+	RttdClearTunnelBridge params{tile.base(), flags.Test(DoCommandFlag::Execute), flags.Test(DoCommandFlag::Auto), _current_company.base(),
+			_current_company == OWNER_WATER, _game_mode == GameMode::Editor, _settings_game.construction.extra_dynamite || _cheats.magic_bulldozer.value};
+	RttdClearTunnelBridgeHost host = _clear_tunnel_bridge_host;
+	host.ctx = &ctx;
+	return TunnelBridgeResult(rttd_clear_tunnel_bridge(&params, &host), ctx);
 }
 
 /**
