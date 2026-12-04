@@ -37,6 +37,8 @@
 
 #include "table/strings.h"
 
+#include "rust/rttd_ffi.h"
+
 #include "safeguards.h"
 
 /**
@@ -102,16 +104,8 @@ static Waypoint *FindDeletedWaypointCloseTo(TileIndex tile, StringID str, Compan
  */
 Axis GetAxisForNewRailWaypoint(TileIndex tile)
 {
-	/* The axis for rail waypoints is easy. */
-	if (IsRailWaypointTile(tile)) return GetRailStationAxis(tile);
-
-	/* Non-plain rail type, no valid axis for waypoints. */
-	if (!IsTileType(tile, TileType::Railway) || GetRailTileType(tile) != RailTileType::Normal) return Axis::Invalid;
-
-	TrackBits bits = GetTrackBits(tile);
-	if (bits == Track::X) return Axis::X;
-	if (bits == Track::Y) return Axis::Y;
-	return Axis::Invalid;
+	/* In Rust: rust/openrttd/src/command/waypoint.rs. */
+	return static_cast<Axis>(rttd_axis_for_new_rail_waypoint(tile.base()));
 }
 
 /**
@@ -139,45 +133,45 @@ Axis GetAxisForNewRoadWaypoint(TileIndex tile)
 
 extern CommandCost ClearTile_Station(TileIndex tile, DoCommandFlags flags);
 
+/** The context of a waypoint command in Rust. */
+struct WaypointCommandContext {
+	DoCommandFlags flags; ///< The command flags.
+	CommandCost error; ///< The error of a failed check.
+};
+
+/** The error messages of command::waypoint. */
+static const StringID _waypoint_errors[] = {
+	INVALID_STRING_ID, STR_ERROR_WAYPOINT_ADJOINS_MORE_THAN_ONE_EXISTING, STR_ERROR_NO_SUITABLE_RAILROAD_TRACK, STR_ERROR_FLAT_LAND_REQUIRED,
+	STR_ERROR_SITE_UNSUITABLE, STR_ERROR_TOO_MANY_STATIONS_LOADING, STR_ERROR_BUOY_IS_IN_USE,
+};
+
 /**
- * Check whether the given tile is suitable for a waypoint.
- * @param tile the tile to check for suitability
- * @param axis the axis of the waypoint
- * @param waypoint Waypoint the waypoint to check for is already joined to. If we find another waypoint it can join to it will throw an error.
- * @return The command cost, or rather error when something it wrong.
+ * Keep the error of a failed check in the context.
+ * @param ctx The WaypointCommandContext.
+ * @param ret The result of the check.
+ * @return Whether the check succeeded.
  */
-static CommandCost IsValidTileForWaypoint(TileIndex tile, Axis axis, StationID *waypoint)
+static bool WaypointCheck(void *ctx, CommandCost &&ret)
 {
-	/* if waypoint is set, then we have special handling to allow building on top of already existing waypoints.
-	 * so waypoint points to StationID::Invalid() if we can build on any waypoint.
-	 * Or it points to a waypoint if we're only allowed to build on exactly that waypoint. */
-	if (waypoint != nullptr && IsTileType(tile, TileType::Station)) {
-		if (!IsRailWaypoint(tile)) {
-			return ClearTile_Station(tile, DoCommandFlag::Auto); // get error message
-		} else {
-			StationID wp = GetStationIndex(tile);
-			if (*waypoint == StationID::Invalid()) {
-				*waypoint = wp;
-			} else if (*waypoint != wp) {
-				return CommandCost(STR_ERROR_WAYPOINT_ADJOINS_MORE_THAN_ONE_EXISTING);
-			}
-		}
+	if (ret.Succeeded()) return true;
+	static_cast<WaypointCommandContext *>(ctx)->error = std::move(ret);
+	return false;
+}
+
+/**
+ * The CommandCost of a waypoint command in Rust.
+ * @param res The result of the command.
+ * @param ctx Its context.
+ * @return The cost or the error.
+ */
+static CommandCost WaypointCommandResult(const RttdCmdResult &res, WaypointCommandContext &ctx)
+{
+	switch (res.status) {
+		case 0: return CommandCost(ExpensesType::Construction, res.cost);
+		case 1: return std::move(ctx.error);
+		case 2: return CommandCost(_waypoint_errors[res.error]);
+		default: return CMD_ERROR;
 	}
-
-	if (GetAxisForNewRailWaypoint(tile) != axis) return CommandCost(STR_ERROR_NO_SUITABLE_RAILROAD_TRACK);
-
-	Owner owner = GetTileOwner(tile);
-	CommandCost ret = CheckOwnership(owner);
-	if (ret.Succeeded()) ret = EnsureNoVehicleOnGround(tile);
-	if (ret.Failed()) return ret;
-
-	Slope tileh = GetTileSlope(tile);
-	if (tileh != SLOPE_FLAT &&
-			(!_settings_game.construction.build_on_slopes || IsSteepSlope(tileh) || !(tileh & (0x3 << to_underlying(axis))) || !(tileh & ~(0x3 << to_underlying(axis))))) {
-		return CommandCost(STR_ERROR_FLAT_LAND_REQUIRED);
-	}
-
-	return CommandCost();
 }
 
 extern CommandCost FindJoiningWaypoint(StationID existing_station, StationID station_to_join, bool adjacent, TileArea ta, Waypoint **wp, bool is_road);
@@ -235,35 +229,43 @@ CommandCost CmdBuildRailWaypoint(DoCommandFlags flags, TileIndex start_tile, Axi
 	TileArea new_location(start_tile, width, height);
 	if (CommandCost ret = CheckStationSpread({}, new_location); ret.Failed()) return ret;
 
-	/* only AddCost for non-existing waypoints */
-	CommandCost cost(ExpensesType::Construction);
-	for (TileIndex cur_tile : new_location) {
-		if (!IsRailWaypointTile(cur_tile)) cost.AddCost(_price[Price::BuildWaypointRail]);
-	}
-
-	/* Make sure the area below consists of clear tiles. (OR tiles belonging to a certain rail station) */
-	StationID est = StationID::Invalid();
-
 	const StationSpec *spec = StationClass::Get(spec_class)->GetSpec(spec_index);
 	RailStationTileLayout<StationType::RailWaypoint> stl{spec, count, 1};
-
-	/* Check whether the tiles we're building on are valid rail or not. */
 	TileIndexDiff offset = TileOffsByAxis(OtherAxis(axis));
-	for (auto [i, it, tile] = std::make_tuple(0, stl.begin(), start_tile); i < count; ++i, ++it, tile += offset) {
-		CommandCost ret = IsValidTileForWaypoint(tile, axis, &est);
-		if (ret.Failed()) return ret;
 
-		StationGfx gfx = *it + to_underlying(axis);
-		if (spec != nullptr) {
-			uint32_t platinfo = GetPlatformInfo(gfx, count, 1, i, 0, false);
-			/* As the station is not yet completely finished, the station does not yet exist. */
-			uint16_t callback = GetStationCallback(CBID_STATION_BUILD_TILE_LAYOUT, platinfo, 0, spec, nullptr, INVALID_TILE);
-			if (callback != CALLBACK_FAILED && callback <= UINT8_MAX) gfx = (callback & ~1) + to_underlying(axis);
-		}
-
-		ret = IsRailStationBridgeAboveOk(tile, spec, StationType::RailWaypoint, gfx);
-		if (ret.Failed()) return ret;
-	}
+	/* The cost and the checks of the tiles are in Rust: rust/openrttd/src/command/waypoint.rs. */
+	struct RailWaypointContext : WaypointCommandContext {
+		const StationSpec *spec;
+		uint8_t count;
+		Axis axis;
+		RailStationTileLayout<StationType::RailWaypoint>::Iterator it;
+	} ctx{{flags, CommandCost()}, spec, count, axis, stl.begin()};
+	std::vector<uint32_t> area, parts;
+	for (TileIndex cur_tile : new_location) area.push_back(cur_tile.base());
+	for (uint8_t i = 0; i < count; i++) parts.push_back((start_tile + i * offset).base());
+	RttdRailWaypoint params{area.data(), static_cast<uint32_t>(area.size()), parts.data(), count, to_underlying(axis),
+			_settings_game.construction.build_on_slopes, _price[Price::BuildWaypointRail].base(), StationID::Invalid().base()};
+	RttdRailWaypointHost host{
+		&ctx,
+		[](void *ctx, uint32_t t) { static_cast<WaypointCommandContext *>(ctx)->error = ClearTile_Station(TileIndex{t}, DoCommandFlag::Auto); }, // get error message
+		[](void *ctx, uint8_t owner) { return WaypointCheck(ctx, CheckOwnership(Owner{owner})); },
+		[](void *ctx, uint32_t t) { return WaypointCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+		[](void *ctx, uint32_t t, uint32_t i) {
+			RailWaypointContext *x = static_cast<RailWaypointContext *>(ctx);
+			StationGfx gfx = *x->it + to_underlying(x->axis);
+			++x->it;
+			if (x->spec != nullptr) {
+				uint32_t platinfo = GetPlatformInfo(gfx, x->count, 1, i, 0, false);
+				/* As the station is not yet completely finished, the station does not yet exist. */
+				uint16_t callback = GetStationCallback(CBID_STATION_BUILD_TILE_LAYOUT, platinfo, 0, x->spec, nullptr, INVALID_TILE);
+				if (callback != CALLBACK_FAILED && callback <= UINT8_MAX) gfx = (callback & ~1) + to_underlying(x->axis);
+			}
+			return WaypointCheck(ctx, IsRailStationBridgeAboveOk(TileIndex{t}, x->spec, StationType::RailWaypoint, gfx));
+		},
+	};
+	CommandCost cost = WaypointCommandResult(rttd_rail_waypoint_checks(&params, &host), ctx);
+	if (cost.Failed()) return cost;
+	StationID est{params.existing};
 
 	Waypoint *wp = nullptr;
 	CommandCost ret = FindJoiningWaypoint(est, station_to_join, adjacent, new_location, &wp, false);
@@ -489,87 +491,56 @@ CommandCost CmdBuildRoadWaypoint(DoCommandFlags flags, TileIndex start_tile, Axi
 	return cost;
 }
 
-/**
- * Build a buoy.
- * @param flags operation to perform
- * @param tile tile where to place the buoy
- * @return the cost of this operation or an error
- */
-CommandCost CmdBuildBuoy(DoCommandFlags flags, TileIndex tile)
-{
-	if (!HasTileWaterGround(tile)) return CommandCost(STR_ERROR_SITE_UNSUITABLE);
-	if (CommandCost ret = IsBuoyBridgeAboveOk(tile); ret.Failed()) return ret;
+/** The C++ parts of building and removing buoys. */
+static const RttdBuoyHost _buoy_host{
+	nullptr,
+	[](uint32_t t) { return HasTileWaterGround(TileIndex{t}); },
+	[](void *ctx, uint32_t t) { return WaypointCheck(ctx, IsBuoyBridgeAboveOk(TileIndex{t})); },
+	[](void *, uint32_t t) {
+		/* Check if there is an already existing, deleted, waypoint close to us that we can reuse. */
+		return FindDeletedWaypointCloseTo(TileIndex{t}, STR_SV_STNAME_BUOY, OWNER_NONE, false) != nullptr || Waypoint::CanAllocateItem();
+	},
+	[](void *ctx, uint32_t t, int64_t *cost) {
+		CommandCost ret = Command<Commands::LandscapeClear>::Do(static_cast<WaypointCommandContext *>(ctx)->flags | DoCommandFlag::Auto, TileIndex{t});
+		*cost = ret.GetCost().base();
+		return WaypointCheck(ctx, std::move(ret));
+	},
+	[](void *, uint32_t t, uint8_t water_class) {
+		TileIndex tile{t};
+		WaterClass wc = static_cast<WaterClass>(water_class);
+		Waypoint *wp = FindDeletedWaypointCloseTo(tile, STR_SV_STNAME_BUOY, OWNER_NONE, false);
 
-	if (!IsTileFlat(tile)) return CommandCost(STR_ERROR_SITE_UNSUITABLE);
+			if (wp == nullptr) {
+				wp = Waypoint::Create(tile);
+			} else {
+				/* Move existing (recently deleted) buoy to the new location */
+				wp->xy = tile;
+				InvalidateWindowData(WindowClass::WaypointView, wp->index);
+			}
+			wp->spread.Add(tile);
 
-	/* Check if there is an already existing, deleted, waypoint close to us that we can reuse. */
-	Waypoint *wp = FindDeletedWaypointCloseTo(tile, STR_SV_STNAME_BUOY, OWNER_NONE, false);
-	if (wp == nullptr && !Waypoint::CanAllocateItem()) return CommandCost(STR_ERROR_TOO_MANY_STATIONS_LOADING);
+			wp->string_id = STR_SV_STNAME_BUOY;
 
-	CommandCost cost(ExpensesType::Construction, _price[Price::BuildWaypointBuoy]);
+			wp->facilities.Set(StationFacility::Dock);
+			wp->owner = OWNER_NONE;
 
-	/* Get the water class of the water tile before it is cleared.*/
-	WaterClass wc = GetWaterClass(tile);
+			wp->build_date = TimerGameCalendar::date;
 
-	if (!IsWaterTile(tile)) {
-		CommandCost ret = Command<Commands::LandscapeClear>::Do(flags | DoCommandFlag::Auto, tile);
-		if (ret.Failed()) return ret;
-		cost.AddCost(ret.GetCost());
-	}
+			if (wp->town == nullptr) MakeDefaultName(wp);
 
-	if (flags.Test(DoCommandFlag::Execute)) {
-		if (wp == nullptr) {
-			wp = Waypoint::Create(tile);
-		} else {
-			/* Move existing (recently deleted) buoy to the new location */
-			wp->xy = tile;
+			MakeBuoy(tile, wp->index, wc);
+			CheckForDockingTile(tile);
+			MarkTileDirtyByTile(tile);
+			ClearNeighbourNonFloodingStates(tile);
+
+			wp->UpdateVirtCoord();
 			InvalidateWindowData(WindowClass::WaypointView, wp->index);
-		}
-		wp->spread.Add(tile);
-
-		wp->string_id = STR_SV_STNAME_BUOY;
-
-		wp->facilities.Set(StationFacility::Dock);
-		wp->owner = OWNER_NONE;
-
-		wp->build_date = TimerGameCalendar::date;
-
-		if (wp->town == nullptr) MakeDefaultName(wp);
-
-		MakeBuoy(tile, wp->index, wc);
-		CheckForDockingTile(tile);
-		MarkTileDirtyByTile(tile);
-		ClearNeighbourNonFloodingStates(tile);
-
-		wp->UpdateVirtCoord();
-		InvalidateWindowData(WindowClass::WaypointView, wp->index);
-	}
-
-	return cost;
-}
-
-/**
- * Remove a buoy
- * @param tile TileIndex been queried
- * @param flags operation to perform
- * @pre IsBuoyTile(tile)
- * @return cost or failure of operation
- */
-CommandCost RemoveBuoy(TileIndex tile, DoCommandFlags flags)
-{
-	/* XXX: strange stuff, allow clearing as invalid company when clearing landscape */
-	if (!Company::IsValidID(_current_company) && !flags.Test(DoCommandFlag::Bankrupt)) return CommandCost(INVALID_STRING_ID);
-
-	Waypoint *wp = Waypoint::GetByTile(tile);
-
-	if (HasStationInUse(wp->index, false, _current_company)) return CommandCost(STR_ERROR_BUOY_IS_IN_USE);
-	/* remove the buoy if there is a ship on tile when company goes bankrupt... */
-	if (!flags.Test(DoCommandFlag::Bankrupt)) {
-		CommandCost ret = EnsureNoVehicleOnGround(tile);
-		if (ret.Failed()) return ret;
-	}
-
-	if (flags.Test(DoCommandFlag::Execute)) {
+	},
+	[](uint32_t t) { return HasStationInUse(Waypoint::GetByTile(TileIndex{t})->index, false, _current_company); },
+	[](void *ctx, uint32_t t) { return WaypointCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+	[](uint32_t t) {
+		TileIndex tile{t};
+		Waypoint *wp = Waypoint::GetByTile(tile);
 		wp->facilities.Reset(StationFacility::Dock);
 
 		InvalidateWindowData(WindowClass::WaypointView, wp->index);
@@ -583,9 +554,42 @@ CommandCost RemoveBuoy(TileIndex tile, DoCommandFlags flags)
 
 		wp->UpdateVirtCoord();
 		wp->delete_ctr = 0;
-	}
+	},
+};
 
-	return CommandCost(ExpensesType::Construction, _price[Price::ClearWaypointBuoy]);
+/**
+ * Build a buoy.
+ * @param flags operation to perform
+ * @param tile tile where to place the buoy
+ * @return the cost of this operation or an error
+ */
+CommandCost CmdBuildBuoy(DoCommandFlags flags, TileIndex tile)
+{
+	/* In Rust: rust/openrttd/src/command/waypoint.rs. */
+	WaypointCommandContext ctx{flags, CommandCost()};
+	RttdBuoy params{tile.base(), flags.Test(DoCommandFlag::Execute), flags.Test(DoCommandFlag::Bankrupt), Company::IsValidID(_current_company),
+			_price[Price::BuildWaypointBuoy].base()};
+	RttdBuoyHost host = _buoy_host;
+	host.ctx = &ctx;
+	return WaypointCommandResult(rttd_cmd_build_buoy(&params, &host), ctx);
+}
+
+/**
+ * Remove a buoy
+ * @param tile TileIndex been queried
+ * @param flags operation to perform
+ * @pre IsBuoyTile(tile)
+ * @return cost or failure of operation
+ */
+CommandCost RemoveBuoy(TileIndex tile, DoCommandFlags flags)
+{
+	/* In Rust: rust/openrttd/src/command/waypoint.rs. */
+	WaypointCommandContext ctx{flags, CommandCost()};
+	RttdBuoy params{tile.base(), flags.Test(DoCommandFlag::Execute), flags.Test(DoCommandFlag::Bankrupt), Company::IsValidID(_current_company),
+			_price[Price::ClearWaypointBuoy].base()};
+	RttdBuoyHost host = _buoy_host;
+	host.ctx = &ctx;
+	return WaypointCommandResult(rttd_remove_buoy(&params, &host), ctx);
 }
 
 /**

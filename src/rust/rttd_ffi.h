@@ -2168,4 +2168,50 @@ extern "C" {
 	RttdCmdResult rttd_cmd_clear_area(RttdClearArea *p, const RttdClearAreaHost *h);
 }
 
+/** The C++ parts of building rail waypoints (command::waypoint::RailWaypointHost). */
+struct RttdRailWaypointHost {
+	void *ctx;
+	void (*station_in_the_way)(void *ctx, uint32_t tile);
+	bool (*check_ownership)(void *ctx, uint8_t owner);
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	bool (*bridge_above_ok)(void *ctx, uint32_t tile, uint32_t part);
+};
+/** The parameters of building rail waypoints (command::waypoint::RailWaypoint). */
+struct RttdRailWaypoint {
+	const uint32_t *area;
+	uint32_t area_count;
+	const uint32_t *parts;
+	uint32_t count;
+	uint8_t axis;
+	bool build_on_slopes;
+	int64_t price;
+	uint16_t existing;
+};
+/** The C++ parts of building and removing buoys (command::waypoint::BuoyHost). */
+struct RttdBuoyHost {
+	void *ctx;
+	bool (*has_water_ground)(uint32_t tile);
+	bool (*bridge_above_ok)(void *ctx, uint32_t tile);
+	bool (*can_allocate)(void *ctx, uint32_t tile);
+	bool (*landscape_clear)(void *ctx, uint32_t tile, int64_t *cost);
+	void (*build)(void *ctx, uint32_t tile, uint8_t wc);
+	bool (*in_use)(uint32_t tile);
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	void (*remove)(uint32_t tile);
+};
+/** The parameters of building and removing buoys (command::waypoint::Buoy). */
+struct RttdBuoy {
+	uint32_t tile;
+	bool execute;
+	bool bankrupt;
+	bool valid_company;
+	int64_t price;
+};
+extern "C" {
+	RttdCmdResult rttd_rail_waypoint_checks(RttdRailWaypoint *p, const RttdRailWaypointHost *h);
+	uint8_t rttd_axis_for_new_rail_waypoint(uint32_t tile);
+	RttdCmdResult rttd_cmd_build_buoy(const RttdBuoy *p, const RttdBuoyHost *h);
+	RttdCmdResult rttd_remove_buoy(const RttdBuoy *p, const RttdBuoyHost *h);
+}
+
 #endif /* RTTD_FFI_H */

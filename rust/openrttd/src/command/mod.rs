@@ -20,6 +20,7 @@ pub mod station;
 pub mod tree;
 pub mod tunnelbridge;
 pub mod water;
+pub mod waypoint;
 
 /// The outcome of a command.
 #[repr(C)]

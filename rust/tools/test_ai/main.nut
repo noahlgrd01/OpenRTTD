@@ -870,8 +870,46 @@ function TestAI::StationExercises(town)
 		RoadLog("remove nothing", AIRail.RemoveRailStationTileRectangle(a + 5 * dx, a + 5 * dx, false));
 		RoadLog("demolish station", AITile.DemolishTile(a + 3 * dy));
 		RoadLog("rail waypoint", AIRail.BuildRailWaypoint(a + 4 * dx));
+		RoadLog("rail waypoint again", AIRail.BuildRailWaypoint(a + 4 * dx));
+		RoadLog("rail waypoint on station", AIRail.BuildRailWaypoint(a + 2 * dy));
+		RoadLog("rail waypoint on land", AIRail.BuildRailWaypoint(a - 2 * dy));
+		if (AIRail.BuildRail(a - dy - dx, a - dy, a - dy - dy)) RoadLog("rail waypoint on a curve", AIRail.BuildRailWaypoint(a - dy));
 		RoadLog("remove rail waypoint", AIRail.RemoveRailWaypointTileRectangle(a + 4 * dx, a + 5 * dx, true));
 		break;
+	}
+	/* Rail waypoints on slopes along rail. */
+	local slopes = 0;
+	for (local y = -20; y <= 20 && slopes < 2; y++) {
+		for (local x = -20; x <= 20 && slopes < 2; x++) {
+			local t = loc + AIMap.GetTileIndex(x, y);
+			if (!AIMap.IsValidTile(t) || !AITile.IsBuildable(t) || AITile.GetSlope(t) == AITile.SLOPE_FLAT) continue;
+			if (!AIRail.BuildRailTrack(t, AIRail.RAILTRACK_NE_SW)) continue;
+			slopes++;
+			RoadLog("rail waypoint on slope " + AITile.GetSlope(t), AIRail.BuildRailWaypoint(t));
+		}
+	}
+	/* Buoys on water near the town, on land and coast; removed or demolished. */
+	local buoys = 0, land = 0, coast = 0, tries = 0;
+	for (local y = -30; y <= 30; y++) {
+		for (local x = -30; x <= 30; x++) {
+			local t = loc + AIMap.GetTileIndex(x, y);
+			if (!AIMap.IsValidTile(t)) continue;
+			if (buoys < 2 && tries < 6 && AITile.IsWaterTile(t)) {
+				tries++;
+				local ok = AIMarine.BuildBuoy(t);
+				RoadLog("buoy", ok);
+				if (!ok) continue;
+				buoys++;
+				RoadLog("buoy again", AIMarine.BuildBuoy(t));
+				RoadLog(buoys == 1 ? "remove buoy" : "demolish buoy", buoys == 1 ? AIMarine.RemoveBuoy(t) : AITile.DemolishTile(t));
+			} else if (land < 1 && AITile.IsBuildable(t)) {
+				land++;
+				RoadLog("buoy on land", AIMarine.BuildBuoy(t));
+			} else if (coast < 2 && AITile.IsCoastTile(t)) {
+				coast++;
+				RoadLog("buoy on coast", AIMarine.BuildBuoy(t));
+			}
+		}
 	}
 	/* Docks on the coast near the town, removed again; a small airport, demolished. */
 	local docks = 0;
