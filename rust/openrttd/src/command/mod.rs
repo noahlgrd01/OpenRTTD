@@ -13,6 +13,7 @@
 
 pub mod rail;
 pub mod road;
+pub mod station;
 pub mod tunnelbridge;
 
 /// The outcome of a command.

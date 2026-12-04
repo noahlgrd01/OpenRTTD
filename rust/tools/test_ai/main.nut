@@ -588,6 +588,57 @@ function TestAI::RoadExercises(town)
 	AIRoad.SetCurrentRoadType(AIRoadTypeList(AIRoad.ROADTRAMTYPES_ROAD).Begin());
 }
 
+/** Road stops: drive-through stops on straight town roads (again, as truck stops, in the wrong direction, on
+ * junctions), bay stops beside them, removed again, and the stops of the other company. */
+function TestAI::StationExercises(town)
+{
+	if (town == null) return;
+	local dx = AIMap.GetTileIndex(1, 0), dy = AIMap.GetTileIndex(0, 1);
+	local loc = AITown.GetLocation(town);
+	local stops = 0, junctions = 0, others = 0;
+	for (local y = -10; y <= 10; y++) {
+		for (local x = -10; x <= 10; x++) {
+			local t = loc + AIMap.GetTileIndex(x, y);
+			if (!AIMap.IsValidTile(t)) continue;
+			if (AIRoad.IsRoadStationTile(t) && AITile.GetOwner(t) != AICompany.ResolveCompanyID(AICompany.COMPANY_SELF) && others < 2) {
+				others++;
+				RoadLog("remove stop of others " + t, AIRoad.RemoveRoadStation(t));
+				continue;
+			}
+			if (!AIRoad.IsRoadTile(t) || AIRoad.IsRoadStationTile(t) || AIRoad.IsRoadDepotTile(t) || AIBridge.IsBridgeTile(t) || AITunnel.IsTunnelTile(t)) continue;
+			local n = 0;
+			foreach (d in [dx, dy, -dx, -dy]) if (AIRoad.AreRoadTilesConnected(t, t + d)) n++;
+			local d = AIRoad.AreRoadTilesConnected(t, t + dx) && AIRoad.AreRoadTilesConnected(t, t - dx) ? dx :
+					AIRoad.AreRoadTilesConnected(t, t + dy) && AIRoad.AreRoadTilesConnected(t, t - dy) ? dy : null;
+			if (n >= 3 && junctions < 2) {
+				junctions++;
+				RoadLog("stop on junction " + t, AIRoad.BuildDriveThroughRoadStation(t, t + (d == null ? dx : d), AIRoad.ROADVEHTYPE_BUS, AIStation.STATION_NEW));
+				continue;
+			}
+			if (n != 2 || d == null || stops >= 3) continue;
+			local perp = d == dx ? dy : dx;
+			if (!AIRoad.BuildDriveThroughRoadStation(t, t + d, AIRoad.ROADVEHTYPE_BUS, AIStation.STATION_NEW)) {
+				RoadLog("drive-through stop " + t, false);
+				continue;
+			}
+			stops++;
+			RoadLog("drive-through stop " + t, true);
+			RoadLog("same stop", AIRoad.BuildDriveThroughRoadStation(t, t - d, AIRoad.ROADVEHTYPE_BUS, AIStation.GetStationID(t)));
+			RoadLog("truck stop on bus stop", AIRoad.BuildDriveThroughRoadStation(t, t + d, AIRoad.ROADVEHTYPE_TRUCK, AIStation.STATION_NEW));
+			RoadLog("stop in the other direction", AIRoad.BuildDriveThroughRoadStation(t, t + perp, AIRoad.ROADVEHTYPE_BUS, AIStation.GetStationID(t)));
+			/* A bay stop beside the road, facing it. */
+			foreach (side in [perp, -perp]) {
+				if (!AITile.IsBuildable(t + side)) continue;
+				local ok = AIRoad.BuildRoadStation(t + side, t, AIRoad.ROADVEHTYPE_TRUCK, AIStation.STATION_JOIN_ADJACENT);
+				RoadLog("bay stop " + (t + side), ok);
+				if (ok) RoadLog("remove bay stop", AIRoad.RemoveRoadStation(t + side));
+				break;
+			}
+			if (stops != 2) RoadLog("remove drive-through stop", AIRoad.RemoveRoadStation(t));
+		}
+	}
+}
+
 /** Bridges and tunnels: rail and road bridges over the first rail line replaced by the other bridge types, a bridge
  * ramp under another bridge, aqueducts over valleys, rail and road tunnels into hills, converted and removed. */
 function TestAI::TunnelBridgeExercises(town)
@@ -845,6 +896,7 @@ function TestAI::Start()
 		if (round == 3) RoadExercises(first);
 		if (round == 4) RailExercises(first);
 		if (round == 5) TunnelBridgeExercises(first);
+		if (round == 5) StationExercises(first);
 		TownAction(round % 2 == 0 ? first : second, round);
 		foreach (line in lines) {
 			if (line.vehicles.len() < line.max && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);

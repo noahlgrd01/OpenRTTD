@@ -1780,4 +1780,68 @@ extern "C" {
 	RttdCmdResult rttd_clear_tunnel_bridge(const RttdClearTunnelBridge *p, const RttdClearTunnelBridgeHost *h);
 }
 
+/** The C++ parts of checking a tile for stations (command::station::BuildableHost). */
+struct RttdBuildableHost {
+	void *ctx;
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+};
+/** The C++ parts of checking and building road stops (command::station::RoadStopHost). */
+struct RttdRoadStopHost {
+	void *ctx;
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	bool (*bridge_above_ok)(void *ctx, uint32_t tile, uint8_t layout);
+	void (*station_in_the_way)(void *ctx, uint32_t tile);
+	bool (*check_ownership)(void *ctx, uint8_t owner);
+	bool (*valid_company)(uint8_t owner);
+	bool (*has_power_on_road)(uint8_t enginetype, uint8_t tiletype);
+	int64_t (*road_build_cost)(uint8_t roadtype);
+	bool (*landscape_clear)(void *ctx, uint32_t tile, int64_t *cost);
+	void (*remove_stop)(void *ctx, uint32_t tile);
+	void (*add_stop)(void *ctx, uint32_t tile);
+	void (*road_infrastructure)(uint8_t rt, uint8_t owner, int32_t count);
+	void (*make_stop)(void *ctx, uint32_t tile, uint8_t road_owner, uint8_t tram_owner, uint8_t road_rt, uint8_t tram_rt);
+	void (*finish_stop)(void *ctx, uint32_t tile);
+};
+/** The parameters of road stops (command::station::RoadStop). */
+struct RttdRoadStop {
+	const uint32_t *tiles;
+	uint32_t count;
+	bool drive_through;
+	uint8_t station_type;
+	uint8_t axis;
+	uint8_t ddir;
+	bool join_existing;
+	uint16_t station;
+	uint8_t rt;
+	bool rt_is_tram;
+	int64_t unit_cost;
+	bool build_on_slopes;
+	bool road_stop_on_town_road;
+	bool road_stop_on_competitor_road;
+	int64_t foundation_price;
+	uint8_t company;
+};
+/** The C++ parts of removing road stops (command::station::RemoveRoadStopHost). */
+struct RttdRemoveRoadStopHost {
+	void *ctx;
+	bool (*remove)(void *ctx, uint32_t tile, int64_t *cost);
+	uint16_t (*closest_town)(uint32_t tile);
+	void (*road_infrastructure)(uint8_t rt, uint8_t owner, int32_t count);
+};
+/** The parameters of removing road stops (command::station::RemoveRoadStop). */
+struct RttdRemoveRoadStop {
+	const uint32_t *tiles;
+	uint32_t count;
+	bool waypoint;
+	bool remove_road;
+	bool execute;
+	uint8_t company;
+};
+extern "C" {
+	RttdCmdResult rttd_check_buildable_tile(uint32_t tile, uint8_t invalid_dirs, int32_t *allowed_z, bool allow_steep, bool check_bridge, bool build_on_slopes, int64_t foundation_price, const RttdBuildableHost *h);
+	RttdCmdResult rttd_road_stop_cost(RttdRoadStop *p, const RttdRoadStopHost *h);
+	void rttd_build_road_stop_tiles(const RttdRoadStop *p, const RttdRoadStopHost *h);
+	RttdCmdResult rttd_remove_road_stops(const RttdRemoveRoadStop *p, const RttdRemoveRoadStopHost *h);
+}
+
 #endif /* RTTD_FFI_H */

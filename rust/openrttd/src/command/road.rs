@@ -225,7 +225,7 @@ impl MapState {
 
     /// `MakeRoadNormal`.
     #[allow(clippy::too_many_arguments)]
-    fn make_road_normal(&mut self, t: TileIndex, bits: u8, road_rt: u8, tram_rt: u8, town: u16, road: u8, tram: u8) {
+    pub(crate) fn make_road_normal(&mut self, t: TileIndex, bits: u8, road_rt: u8, tram_rt: u8, town: u16, road: u8, tram: u8) {
         let b = self.base_mut(t);
         b.type_ = (b.type_ & 0x0F) | ((TileType::Road as u8) << 4);
         b.m1 = (b.m1 & !0x1F) | (road & 0x1F);
@@ -614,7 +614,7 @@ fn other_tunnel_bridge_end(m: &MapState, t: TileIndex) -> TileIndex {
 }
 
 /// `MayHaveRoad`.
-fn may_have_road(m: &MapState, t: TileIndex) -> bool {
+pub(crate) fn may_have_road(m: &MapState, t: TileIndex) -> bool {
     match TileType::from_bits(m.tile_type(t)) {
         Some(TileType::Road) => true,
         Some(TileType::Station) => m.is_any_road_stop_tile(t),

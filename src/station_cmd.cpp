@@ -765,6 +765,48 @@ void Station::AfterStationTileSetChange(bool adding, StationType type)
 
 CommandCost ClearTile_Station(TileIndex tile, DoCommandFlags flags);
 
+/** The context of a station command in Rust: its flags, and the error of a failed check or sub-command. */
+struct StationCommandContext {
+	DoCommandFlags flags; ///< The command flags.
+	CommandCost error; ///< The error of the failed check or sub-command.
+};
+
+/** The error messages of command::station. */
+static const StringID _station_errors[] = {
+	INVALID_STRING_ID, STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST, STR_ERROR_FLAT_LAND_REQUIRED, STR_ERROR_DRIVE_THROUGH_DIRECTION,
+	STR_ERROR_DRIVE_THROUGH_CORNER, STR_ERROR_DRIVE_THROUGH_JUNCTION, STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING,
+	STR_ERROR_DRIVE_THROUGH_ON_TOWN_ROAD, STR_ERROR_NO_SUITABLE_ROAD, STR_ERROR_THERE_IS_NO_ROAD, STR_ERROR_THERE_IS_NO_STATION,
+};
+
+/**
+ * Keep the error of a failed check or sub-command in the context.
+ * @param ctx The StationCommandContext.
+ * @param ret The result of the check.
+ * @return Whether the check succeeded.
+ */
+static bool StationCheck(void *ctx, CommandCost &&ret)
+{
+	if (ret.Succeeded()) return true;
+	static_cast<StationCommandContext *>(ctx)->error = std::move(ret);
+	return false;
+}
+
+/**
+ * The CommandCost of a station command in Rust.
+ * @param res The result of the command.
+ * @param ctx Its context.
+ * @return The cost or the error.
+ */
+static CommandCost StationCommandResult(const RttdCmdResult &res, StationCommandContext &ctx)
+{
+	switch (res.status) {
+		case 0: return CommandCost(ExpensesType::Construction, res.cost);
+		case 1: return std::move(ctx.error);
+		case 2: return CommandCost(_station_errors[res.error]);
+		default: return CMD_ERROR;
+	}
+}
+
 /**
  * Checks if the given tile is buildable, flat and has a certain height.
  * @param tile TileIndex to check.
@@ -776,45 +818,14 @@ CommandCost ClearTile_Station(TileIndex tile, DoCommandFlags flags);
  */
 CommandCost CheckBuildableTile(TileIndex tile, DiagDirections invalid_dirs, int &allowed_z, bool allow_steep, bool check_bridge = true)
 {
-	if (check_bridge && IsBridgeAbove(tile)) {
-		return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
-	}
-
-	CommandCost ret = EnsureNoVehicleOnGround(tile);
-	if (ret.Failed()) return ret;
-
-	auto [tileh, z] = GetTileSlopeZ(tile);
-
-	/* Prohibit building if
-	 *   1) The tile is "steep" (i.e. stretches two height levels).
-	 *   2) The tile is non-flat and the build_on_slopes switch is disabled.
-	 */
-	if ((!allow_steep && IsSteepSlope(tileh)) ||
-			((!_settings_game.construction.build_on_slopes) && tileh != SLOPE_FLAT)) {
-		return CommandCost(STR_ERROR_FLAT_LAND_REQUIRED);
-	}
-
-	CommandCost cost(ExpensesType::Construction);
-	int flat_z = z + GetSlopeMaxZ(tileh);
-	if (tileh != SLOPE_FLAT) {
-		/* Forbid building if the tile faces a slope in a invalid direction. */
-		for (DiagDirection dir : EnumRange(DiagDirection::End)) {
-			if (invalid_dirs.Test(dir) && !CanBuildDepotByTileh(dir, tileh)) {
-				return CommandCost(STR_ERROR_FLAT_LAND_REQUIRED);
-			}
-		}
-		cost.AddCost(_price[Price::BuildFoundation]);
-	}
-
-	/* The level of this tile must be equal to allowed_z. */
-	if (allowed_z < 0) {
-		/* First tile. */
-		allowed_z = flat_z;
-	} else if (allowed_z != flat_z) {
-		return CommandCost(STR_ERROR_FLAT_LAND_REQUIRED);
-	}
-
-	return cost;
+	/* In Rust: rust/openrttd/src/command/station.rs. */
+	StationCommandContext ctx{{}, CommandCost()};
+	RttdBuildableHost host{&ctx, [](void *ctx, uint32_t t) { return StationCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); }};
+	int32_t z = allowed_z;
+	CommandCost ret = StationCommandResult(rttd_check_buildable_tile(tile.base(), invalid_dirs.base(), &z, allow_steep, check_bridge,
+			_settings_game.construction.build_on_slopes, _price[Price::BuildFoundation].base(), &host), ctx);
+	allowed_z = z;
+	return ret;
 }
 
 /**
@@ -1043,130 +1054,6 @@ static CommandCost CheckFlatLandRailStation(TileIndex tile_cur, TileIndex north_
 		ret = Command<Commands::LandscapeClear>::Do(flags, tile_cur);
 		if (ret.Failed()) return ret;
 		cost.AddCost(ret.GetCost());
-	}
-
-	return cost;
-}
-
-/**
- * Checks if a road stop can be built at the given tile.
- * @param cur_tile Tile to check.
- * @param allowed_z Height allowed for the tile. If allowed_z is negative, it will be set to the height of this tile.
- * @param spec Spec of road stop to be built.
- * @param flags Operation to perform.
- * @param invalid_dirs Prohibited directions (set of DiagDirections).
- * @param is_drive_through True if trying to build a drive-through station.
- * @param station_type Station type (bus, truck or road waypoint).
- * @param axis Axis of a drive-through road stop.
- * @param station StationID to be queried and returned if available.
- * @param rt Road type to build, may be INVALID_ROADTYPE if an existing road is required.
- * @return The cost in case of success, or an error code if it failed.
- */
-static CommandCost CheckFlatLandRoadStop(TileIndex cur_tile, int &allowed_z, const RoadStopSpec *spec, DoCommandFlags flags, DiagDirections invalid_dirs, bool is_drive_through, StationType station_type, Axis axis, StationID *station, RoadType rt)
-{
-	CommandCost cost(ExpensesType::Construction);
-
-	CommandCost ret = CheckBuildableTile(cur_tile, invalid_dirs, allowed_z, !is_drive_through, false);
-	if (ret.Failed()) return ret;
-	cost.AddCost(ret.GetCost());
-
-	ret = IsRoadStationBridgeAboveOk(cur_tile, spec, station_type, is_drive_through ? GFX_TRUCK_BUS_DRIVETHROUGH_OFFSET + to_underlying(axis) : FindFirstBit(invalid_dirs.base()));
-	if (ret.Failed()) return ret;
-
-	/* If station is set, then we have special handling to allow building on top of already existing stations.
-	 * Station points to StationID::Invalid() if we can build on any station.
-	 * Or it points to a station if we're only allowed to build on exactly that station. */
-	if (station != nullptr && IsTileType(cur_tile, TileType::Station)) {
-		if (!IsAnyRoadStop(cur_tile)) {
-			return ClearTile_Station(cur_tile, DoCommandFlag::Auto); // Get error message.
-		} else {
-			if (station_type != GetStationType(cur_tile) ||
-					is_drive_through != IsDriveThroughStopTile(cur_tile)) {
-				return ClearTile_Station(cur_tile, DoCommandFlag::Auto); // Get error message.
-			}
-			/* Drive-through station in the wrong direction. */
-			if (is_drive_through && IsDriveThroughStopTile(cur_tile) && GetDriveThroughStopAxis(cur_tile) != axis) {
-				return CommandCost(STR_ERROR_DRIVE_THROUGH_DIRECTION);
-			}
-			StationID st = GetStationIndex(cur_tile);
-			if (*station == StationID::Invalid()) {
-				*station = st;
-			} else if (*station != st) {
-				return CommandCost(STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING);
-			}
-		}
-	} else {
-		bool build_over_road = is_drive_through && IsNormalRoadTile(cur_tile);
-		/* Road bits in the wrong direction. */
-		RoadBits rb = IsNormalRoadTile(cur_tile) ? GetAllRoadBits(cur_tile) : RoadBits{};
-		if (build_over_road && rb.Any(AxisToRoadBits(OtherAxis(axis)))) {
-			/* Someone was pedantic and *NEEDED* three fracking different error messages. */
-			switch (rb.Count()) {
-				case 1:
-					return CommandCost(STR_ERROR_DRIVE_THROUGH_DIRECTION);
-
-				case 2:
-					if (rb == ROAD_X || rb == ROAD_Y) return CommandCost(STR_ERROR_DRIVE_THROUGH_DIRECTION);
-					return CommandCost(STR_ERROR_DRIVE_THROUGH_CORNER);
-
-				default: // 3 or 4
-					return CommandCost(STR_ERROR_DRIVE_THROUGH_JUNCTION);
-			}
-		}
-
-		if (build_over_road) {
-			/* There is a road, check if we can build road+tram stop over it. */
-			RoadType road_rt = GetRoadType(cur_tile, RoadTramType::Road);
-			if (road_rt != INVALID_ROADTYPE) {
-				Owner road_owner = GetRoadOwner(cur_tile, RoadTramType::Road);
-				if (road_owner == OWNER_TOWN) {
-					if (!_settings_game.construction.road_stop_on_town_road) return CommandCost(STR_ERROR_DRIVE_THROUGH_ON_TOWN_ROAD);
-				} else if (!_settings_game.construction.road_stop_on_competitor_road && road_owner != OWNER_NONE) {
-					ret = CheckOwnership(road_owner);
-					if (ret.Failed()) return ret;
-				}
-				uint num_pieces = GetRoadBits(cur_tile, RoadTramType::Road).Count();
-
-				if (rt != INVALID_ROADTYPE && RoadTypeIsRoad(rt) && !HasPowerOnRoad(rt, road_rt)) return CommandCost(STR_ERROR_NO_SUITABLE_ROAD);
-
-				if (GetDisallowedRoadDirections(cur_tile).Any() && road_owner != OWNER_TOWN && road_owner != OWNER_NONE) {
-					ret = CheckOwnership(road_owner);
-					if (ret.Failed()) return ret;
-				}
-
-				cost.AddCost(RoadBuildCost(road_rt) * (2 - num_pieces));
-			} else if (rt != INVALID_ROADTYPE && RoadTypeIsRoad(rt)) {
-				cost.AddCost(RoadBuildCost(rt) * 2);
-			}
-
-			/* There is a tram, check if we can build road+tram stop over it. */
-			RoadType tram_rt = GetRoadType(cur_tile, RoadTramType::Tram);
-			if (tram_rt != INVALID_ROADTYPE) {
-				Owner tram_owner = GetRoadOwner(cur_tile, RoadTramType::Tram);
-				if (Company::IsValidID(tram_owner) &&
-						(!_settings_game.construction.road_stop_on_competitor_road ||
-						/* Disallow breaking end-of-line of someone else
-						 * so trams can still reverse on this tile. */
-							GetRoadBits(cur_tile, RoadTramType::Tram).Count() == 1)) {
-					ret = CheckOwnership(tram_owner);
-					if (ret.Failed()) return ret;
-				}
-				uint num_pieces = GetRoadBits(cur_tile, RoadTramType::Tram).Count();
-
-				if (rt != INVALID_ROADTYPE && RoadTypeIsTram(rt) && !HasPowerOnRoad(rt, tram_rt)) return CommandCost(STR_ERROR_NO_SUITABLE_ROAD);
-
-				cost.AddCost(RoadBuildCost(tram_rt) * (2 - num_pieces));
-			} else if (rt != INVALID_ROADTYPE && RoadTypeIsTram(rt)) {
-				cost.AddCost(RoadBuildCost(rt) * 2);
-			}
-		} else if (rt == INVALID_ROADTYPE) {
-			return CommandCost(STR_ERROR_THERE_IS_NO_ROAD);
-		} else {
-			ret = Command<Commands::LandscapeClear>::Do(flags, cur_tile);
-			if (ret.Failed()) return ret;
-			cost.AddCost(ret.GetCost());
-			cost.AddCost(RoadBuildCost(rt) * 2);
-		}
 	}
 
 	return cost;
@@ -1974,6 +1861,117 @@ static CommandCost FindJoiningRoadStop(StationID existing_stop, StationID statio
 	return FindJoiningBaseStation<Station>(STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST, existing_stop, station_to_join, adjacent, ta, st, [](const Station *) -> bool { return true; });
 }
 
+/** The context of checking and building road stops in Rust. */
+struct RoadStopContext : StationCommandContext {
+	const RoadStopSpec *spec = nullptr; ///< The spec of the road stop.
+	StationType station_type = StationType::Bus; ///< The type of the road stop.
+	Station *st = nullptr; ///< The station of the new road stops.
+	bool is_truck = false; ///< Whether truck stops are built.
+	bool drive_through = false; ///< Whether drive-through stops are built.
+	Axis axis = Axis::X; ///< The axis of drive-through stops.
+	DiagDirection ddir = DiagDirection::NE; ///< The entrance of bay stops.
+	uint8_t specindex = 0; ///< The index of the spec in the station.
+	RoadStop *road_stop = nullptr; ///< The road stop being built.
+};
+
+static const RttdRoadStopHost _road_stop_host{
+	nullptr,
+	[](void *ctx, uint32_t t) { return StationCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+	[](void *ctx, uint32_t t, uint8_t layout) {
+		RoadStopContext *c = static_cast<RoadStopContext *>(static_cast<StationCommandContext *>(ctx));
+		return StationCheck(ctx, IsRoadStationBridgeAboveOk(TileIndex{t}, c->spec, c->station_type, layout));
+	},
+	[](void *ctx, uint32_t t) { static_cast<StationCommandContext *>(ctx)->error = ClearTile_Station(TileIndex{t}, DoCommandFlag::Auto); },
+	[](void *ctx, uint8_t owner) { return StationCheck(ctx, CheckOwnership(Owner{owner})); },
+	[](uint8_t owner) { return Company::IsValidID(Owner{owner}); },
+	[](uint8_t a, uint8_t b) { return HasPowerOnRoad(static_cast<RoadType>(a), static_cast<RoadType>(b)); },
+	[](uint8_t rt) { return RoadBuildCost(static_cast<RoadType>(rt)).base(); },
+	[](void *ctx, uint32_t t, int64_t *cost) {
+		CommandCost ret = Command<Commands::LandscapeClear>::Do(static_cast<StationCommandContext *>(ctx)->flags, TileIndex{t});
+		*cost = ret.GetCost().base();
+		return StationCheck(ctx, std::move(ret));
+	},
+	[](void *ctx, uint32_t t) {
+		RoadStopContext *c = static_cast<RoadStopContext *>(static_cast<StationCommandContext *>(ctx));
+		RemoveRoadStop(TileIndex{t}, c->flags, c->specindex);
+	},
+	[](void *ctx, uint32_t t) {
+		RoadStopContext *c = static_cast<RoadStopContext *>(static_cast<StationCommandContext *>(ctx));
+		TileIndex cur_tile{t};
+		Station *st = c->st;
+		if (c->spec != nullptr) {
+			/* Include this road stop spec's animation trigger bitmask
+			 * in the station's cached copy. */
+			st->cached_roadstop_anim_triggers.Set(c->spec->animation.triggers);
+		}
+
+		c->road_stop = RoadStop::Create(cur_tile);
+		/* Insert into linked list of RoadStops. */
+		RoadStop **currstop = FindRoadStopSpot(c->is_truck, st);
+		*currstop = c->road_stop;
+
+		if (c->is_truck) {
+			st->truck_station.Add(cur_tile);
+		} else {
+			st->bus_station.Add(cur_tile);
+		}
+
+		/* Initialize an empty station. */
+		st->AddFacility(c->is_truck ? StationFacility::TruckStop : StationFacility::BusStop, cur_tile);
+
+		st->spread.Add(cur_tile);
+	},
+	[](uint8_t rt, uint8_t owner, int32_t count) { UpdateCompanyRoadInfrastructure(static_cast<RoadType>(rt), Owner{owner}, count); },
+	[](void *ctx, uint32_t t, uint8_t road_owner, uint8_t tram_owner, uint8_t road_rt, uint8_t tram_rt) {
+		RoadStopContext *c = static_cast<RoadStopContext *>(static_cast<StationCommandContext *>(ctx));
+		TileIndex cur_tile{t};
+		Station *st = c->st;
+		if (c->drive_through) {
+			MakeDriveThroughRoadStop(cur_tile, st->owner, Owner{road_owner}, Owner{tram_owner}, st->index, c->is_truck ? StationType::Truck : StationType::Bus,
+					static_cast<RoadType>(road_rt), static_cast<RoadType>(tram_rt), c->axis);
+			c->road_stop->MakeDriveThrough();
+		} else {
+			MakeRoadStop(cur_tile, st->owner, st->index, c->is_truck ? RoadStopType::Truck : RoadStopType::Bus, static_cast<RoadType>(road_rt),
+					static_cast<RoadType>(tram_rt), c->ddir);
+		}
+	},
+	[](void *ctx, uint32_t t) {
+		RoadStopContext *c = static_cast<RoadStopContext *>(static_cast<StationCommandContext *>(ctx));
+		TileIndex cur_tile{t};
+		Station *st = c->st;
+		Company::Get(st->owner)->infrastructure.station++;
+
+		SetCustomRoadStopSpecIndex(cur_tile, c->specindex);
+		if (c->spec != nullptr) {
+			st->SetRoadStopRandomBits(cur_tile, GB(Random(), 0, 8));
+			TriggerRoadStopAnimation(st, cur_tile, StationAnimationTrigger::Built);
+		}
+
+		MarkTileDirtyByTile(cur_tile);
+	},
+};
+
+/**
+ * The parameters of road stops in Rust.
+ * @param tiles The tiles of the area.
+ * @param is_drive_through True if trying to build a drive-through station.
+ * @param station_type Station type (bus, truck or road waypoint).
+ * @param axis Axis of a drive-through road stop.
+ * @param ddir Entrance direction (#DiagDirection) for normal stops.
+ * @param station StationID to be queried, or nullptr.
+ * @param rt Road type to build, may be INVALID_ROADTYPE if an existing road is required.
+ * @param unit_cost The cost to build one road stop of the current type.
+ * @return The parameters.
+ */
+static RttdRoadStop MakeRoadStopParams(const std::vector<uint32_t> &tiles, bool is_drive_through, StationType station_type, Axis axis, DiagDirection ddir, const StationID *station, RoadType rt, Money unit_cost)
+{
+	return RttdRoadStop{tiles.data(), static_cast<uint32_t>(tiles.size()), is_drive_through, to_underlying(station_type), to_underlying(axis),
+			to_underlying(ddir), station != nullptr, station != nullptr ? station->base() : StationID::Invalid().base(), rt,
+			rt != INVALID_ROADTYPE && RoadTypeIsTram(rt), unit_cost.base(), _settings_game.construction.build_on_slopes,
+			_settings_game.construction.road_stop_on_town_road, _settings_game.construction.road_stop_on_competitor_road,
+			_price[Price::BuildFoundation].base(), _current_company.base()};
+}
+
 /**
  * Calculates cost of new road stops within the area.
  * @param tile_area Area to check.
@@ -1990,24 +1988,18 @@ static CommandCost FindJoiningRoadStop(StationID existing_stop, StationID statio
  */
 CommandCost CalculateRoadStopCost(TileArea tile_area, DoCommandFlags flags, bool is_drive_through, StationType station_type, const RoadStopSpec *roadstopspec, Axis axis, DiagDirection ddir, StationID *station, RoadType rt, Money unit_cost)
 {
-	DiagDirections invalid_dirs = is_drive_through ? AxisToDiagDirs(axis) : ddir;
-
-	/* Check every tile in the area. */
-	int allowed_z = -1;
-	CommandCost cost(ExpensesType::Construction);
-	for (TileIndex cur_tile : tile_area) {
-		CommandCost ret = CheckFlatLandRoadStop(cur_tile, allowed_z, roadstopspec, flags, invalid_dirs, is_drive_through, station_type, axis, station, rt);
-		if (ret.Failed()) return ret;
-
-		bool is_preexisting_roadstop = IsTileType(cur_tile, TileType::Station) && IsAnyRoadStop(cur_tile);
-
-		/* Only add costs if a stop doesn't already exist in the location */
-		if (!is_preexisting_roadstop) {
-			cost.AddCost(ret.GetCost());
-			cost.AddCost(unit_cost);
-		}
-	}
-
+	/* The checks and the costs are in Rust: rust/openrttd/src/command/station.rs. */
+	RoadStopContext ctx;
+	ctx.flags = flags;
+	ctx.spec = roadstopspec;
+	ctx.station_type = station_type;
+	std::vector<uint32_t> tiles;
+	for (TileIndex cur_tile : tile_area) tiles.push_back(cur_tile.base());
+	RttdRoadStop params = MakeRoadStopParams(tiles, is_drive_through, station_type, axis, ddir, station, rt, unit_cost);
+	RttdRoadStopHost host = _road_stop_host;
+	host.ctx = static_cast<StationCommandContext *>(&ctx);
+	CommandCost cost = StationCommandResult(rttd_road_stop_cost(&params, &host), ctx);
+	if (station != nullptr) *station = StationID{params.station};
 	return cost;
 }
 
@@ -2107,71 +2099,23 @@ CommandCost CmdBuildRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t width
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		if (specindex.has_value()) AssignSpecToRoadStop(roadstopspec, st, *specindex);
-		/* Check every tile in the area. */
-		for (TileIndex cur_tile : roadstop_area) {
-			/* Get existing road types and owners before any tile clearing */
-			RoadType road_rt = MayHaveRoad(cur_tile) ? GetRoadType(cur_tile, RoadTramType::Road) : INVALID_ROADTYPE;
-			RoadType tram_rt = MayHaveRoad(cur_tile) ? GetRoadType(cur_tile, RoadTramType::Tram) : INVALID_ROADTYPE;
-			Owner road_owner = road_rt != INVALID_ROADTYPE ? GetRoadOwner(cur_tile, RoadTramType::Road) : _current_company;
-			Owner tram_owner = tram_rt != INVALID_ROADTYPE ? GetRoadOwner(cur_tile, RoadTramType::Tram) : _current_company;
-
-			if (IsTileType(cur_tile, TileType::Station) && IsStationRoadStop(cur_tile)) {
-				RemoveRoadStop(cur_tile, flags, *specindex);
-			}
-
-			if (roadstopspec != nullptr) {
-				/* Include this road stop spec's animation trigger bitmask
-				 * in the station's cached copy. */
-				st->cached_roadstop_anim_triggers.Set(roadstopspec->animation.triggers);
-			}
-
-			RoadStop *road_stop = RoadStop::Create(cur_tile);
-			/* Insert into linked list of RoadStops. */
-			RoadStop **currstop = FindRoadStopSpot(is_truck_stop, st);
-			*currstop = road_stop;
-
-			if (is_truck_stop) {
-				st->truck_station.Add(cur_tile);
-			} else {
-				st->bus_station.Add(cur_tile);
-			}
-
-			/* Initialize an empty station. */
-			st->AddFacility(is_truck_stop ? StationFacility::TruckStop : StationFacility::BusStop, cur_tile);
-
-			st->spread.Add(cur_tile);
-
-			RoadStopType rs_type = is_truck_stop ? RoadStopType::Truck : RoadStopType::Bus;
-			if (is_drive_through) {
-				/* Update company infrastructure counts. If the current tile is a normal road tile, remove the old
-				 * bits first. */
-				if (IsNormalRoadTile(cur_tile)) {
-					UpdateCompanyRoadInfrastructure(road_rt, road_owner, -static_cast<int>(GetRoadBits(cur_tile, RoadTramType::Road).Count()));
-					UpdateCompanyRoadInfrastructure(tram_rt, tram_owner, -static_cast<int>(GetRoadBits(cur_tile, RoadTramType::Tram).Count()));
-				}
-
-				if (road_rt == INVALID_ROADTYPE && RoadTypeIsRoad(rt)) road_rt = rt;
-				if (tram_rt == INVALID_ROADTYPE && RoadTypeIsTram(rt)) tram_rt = rt;
-
-				MakeDriveThroughRoadStop(cur_tile, st->owner, road_owner, tram_owner, st->index, (rs_type == RoadStopType::Bus ? StationType::Bus : StationType::Truck), road_rt, tram_rt, axis);
-				road_stop->MakeDriveThrough();
-			} else {
-				if (road_rt == INVALID_ROADTYPE && RoadTypeIsRoad(rt)) road_rt = rt;
-				if (tram_rt == INVALID_ROADTYPE && RoadTypeIsTram(rt)) tram_rt = rt;
-				MakeRoadStop(cur_tile, st->owner, st->index, rs_type, road_rt, tram_rt, ddir);
-			}
-			UpdateCompanyRoadInfrastructure(road_rt, road_owner, ROAD_STOP_TRACKBIT_FACTOR);
-			UpdateCompanyRoadInfrastructure(tram_rt, tram_owner, ROAD_STOP_TRACKBIT_FACTOR);
-			Company::Get(st->owner)->infrastructure.station++;
-
-			SetCustomRoadStopSpecIndex(cur_tile, *specindex);
-			if (roadstopspec != nullptr) {
-				st->SetRoadStopRandomBits(cur_tile, GB(Random(), 0, 8));
-				TriggerRoadStopAnimation(st, cur_tile, StationAnimationTrigger::Built);
-			}
-
-			MarkTileDirtyByTile(cur_tile);
-		}
+		/* The tiles are built in Rust: rust/openrttd/src/command/station.rs. */
+		RoadStopContext ctx;
+		ctx.flags = flags;
+		ctx.spec = roadstopspec;
+		ctx.station_type = is_truck_stop ? StationType::Truck : StationType::Bus;
+		ctx.st = st;
+		ctx.is_truck = is_truck_stop;
+		ctx.drive_through = is_drive_through;
+		ctx.axis = axis;
+		ctx.ddir = ddir;
+		ctx.specindex = *specindex;
+		std::vector<uint32_t> tiles;
+		for (TileIndex cur_tile : roadstop_area) tiles.push_back(cur_tile.base());
+		RttdRoadStop params = MakeRoadStopParams(tiles, is_drive_through, ctx.station_type, axis, ddir, nullptr, rt, unit_cost);
+		RttdRoadStopHost host = _road_stop_host;
+		host.ctx = static_cast<StationCommandContext *>(&ctx);
+		rttd_build_road_stop_tiles(&params, &host);
 
 		if (st != nullptr) {
 			st->AfterStationTileSetChange(true, is_truck_stop ? StationType::Truck: StationType::Bus);
@@ -2371,6 +2315,23 @@ CommandCost RemoveRoadWaypointStop(TileIndex tile, DoCommandFlags flags, int rep
 	return CommandCost(ExpensesType::Construction, spec != nullptr ? spec->GetClearCost(Price::ClearStationTruck) : _price[Price::ClearStationTruck]);
 }
 
+/** The context of removing road stops in Rust. */
+struct RemoveRoadStopContext : StationCommandContext {
+	bool waypoint = false; ///< Whether road waypoints are removed.
+};
+
+static const RttdRemoveRoadStopHost _remove_road_stop_host{
+	nullptr,
+	[](void *ctx, uint32_t t, int64_t *cost) {
+		RemoveRoadStopContext *c = static_cast<RemoveRoadStopContext *>(static_cast<StationCommandContext *>(ctx));
+		CommandCost ret = c->waypoint ? RemoveRoadWaypointStop(TileIndex{t}, c->flags) : RemoveRoadStop(TileIndex{t}, c->flags);
+		*cost = ret.GetCost().base();
+		return StationCheck(ctx, std::move(ret));
+	},
+	[](uint32_t t) { return ClosestTownFromTile(TileIndex{t}, UINT_MAX)->index.base(); },
+	[](uint8_t rt, uint8_t owner, int32_t count) { UpdateCompanyRoadInfrastructure(static_cast<RoadType>(rt), Owner{owner}, count); },
+};
+
 /**
  * Remove a tile area of road stop or road waypoints
  * @param flags operation to perform
@@ -2381,55 +2342,16 @@ CommandCost RemoveRoadWaypointStop(TileIndex tile, DoCommandFlags flags, int rep
  */
 static CommandCost RemoveGenericRoadStop(DoCommandFlags flags, const TileArea &roadstop_area, bool road_waypoint, bool remove_road)
 {
-	CommandCost cost(ExpensesType::Construction);
-	CommandCost last_error(STR_ERROR_THERE_IS_NO_STATION);
-	bool had_success = false;
-
-	for (TileIndex cur_tile : roadstop_area) {
-		/* Make sure the specified tile is a road stop of the correct type */
-		if (!IsTileType(cur_tile, TileType::Station) || !IsAnyRoadStop(cur_tile) || IsRoadWaypoint(cur_tile) != road_waypoint) continue;
-
-		/* Save information on to-be-restored roads before the stop is removed. */
-		RoadBits road_bits{};
-		EnumIndexArray<RoadType, RoadTramType, RoadTramType::End> road_type{INVALID_ROADTYPE, INVALID_ROADTYPE};
-		EnumIndexArray<Owner, RoadTramType, RoadTramType::End> road_owner{OWNER_NONE, OWNER_NONE};
-		if (IsDriveThroughStopTile(cur_tile)) {
-			for (RoadTramType rtt : ROADTRAMTYPES_ALL) {
-				road_type[rtt] = GetRoadType(cur_tile, rtt);
-				if (road_type[rtt] == INVALID_ROADTYPE) continue;
-				road_owner[rtt] = GetRoadOwner(cur_tile, rtt);
-				/* If we don't want to preserve our roads then restore only roads of others. */
-				if (remove_road && road_owner[rtt] == _current_company) road_type[rtt] = INVALID_ROADTYPE;
-			}
-			road_bits = AxisToRoadBits(GetDriveThroughStopAxis(cur_tile));
-		}
-
-		CommandCost ret;
-		if (road_waypoint) {
-			ret = RemoveRoadWaypointStop(cur_tile, flags);
-		} else {
-			ret = RemoveRoadStop(cur_tile, flags);
-		}
-		if (ret.Failed()) {
-			last_error = std::move(ret);
-			continue;
-		}
-		cost.AddCost(ret.GetCost());
-		had_success = true;
-
-		/* Restore roads. */
-		if (flags.Test(DoCommandFlag::Execute) && (road_type[RoadTramType::Road] != INVALID_ROADTYPE || road_type[RoadTramType::Tram] != INVALID_ROADTYPE)) {
-			MakeRoadNormal(cur_tile, road_bits, road_type[RoadTramType::Road], road_type[RoadTramType::Tram], ClosestTownFromTile(cur_tile, UINT_MAX)->index,
-					road_owner[RoadTramType::Road], road_owner[RoadTramType::Tram]);
-
-			/* Update company infrastructure counts. */
-			int count = road_bits.Count();
-			UpdateCompanyRoadInfrastructure(road_type[RoadTramType::Road], road_owner[RoadTramType::Road], count);
-			UpdateCompanyRoadInfrastructure(road_type[RoadTramType::Tram], road_owner[RoadTramType::Tram], count);
-		}
-	}
-
-	return had_success ? cost : last_error;
+	/* The loop and restoring the roads are in Rust: rust/openrttd/src/command/station.rs. */
+	RemoveRoadStopContext ctx;
+	ctx.flags = flags;
+	ctx.waypoint = road_waypoint;
+	std::vector<uint32_t> tiles;
+	for (TileIndex cur_tile : roadstop_area) tiles.push_back(cur_tile.base());
+	RttdRemoveRoadStop params{tiles.data(), static_cast<uint32_t>(tiles.size()), road_waypoint, remove_road, flags.Test(DoCommandFlag::Execute), _current_company.base()};
+	RttdRemoveRoadStopHost host = _remove_road_stop_host;
+	host.ctx = static_cast<StationCommandContext *>(&ctx);
+	return StationCommandResult(rttd_remove_road_stops(&params, &host), ctx);
 }
 
 /**
