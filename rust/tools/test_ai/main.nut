@@ -1383,6 +1383,10 @@ function TestAI::Start()
 		if (round == 6) VehicleExercises();
 		if (round == 6) GroupExercises();
 		if (round == 6) ReplaceExercises();
+		/* Build the rail stations again over themselves, with trains in them. */
+		if (round >= 7) foreach (line in lines) if (line.kind == "rail") {
+			foreach (t in [line.a, line.b]) Log("rail station rebuilt " + AIRail.BuildRailStation(t, AIRail.RAILTRACK_NE_SW, 2, 3, AIStation.GetStationID(t)) + " " + AIError.GetLastErrorString());
+		}
 		TownAction(round % 2 == 0 ? first : second, round);
 		foreach (line in lines) {
 			if (line.vehicles.len() < line.max && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);

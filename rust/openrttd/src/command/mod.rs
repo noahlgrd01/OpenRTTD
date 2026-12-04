@@ -21,6 +21,7 @@ pub mod rail;
 pub mod road;
 pub mod road_convert;
 pub mod station;
+pub mod station_build;
 pub mod tree;
 pub mod tunnelbridge;
 pub mod vehicle;

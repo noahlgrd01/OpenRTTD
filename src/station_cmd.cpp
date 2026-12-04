@@ -1330,104 +1330,78 @@ CommandCost CmdBuildRailStation(DoCommandFlags flags, TileIndex tile_org, RailTy
 			st->cached_anim_triggers.Set(statspec->animation.triggers);
 		}
 
-		Track track = AxisToTrack(axis);
-		Company *c = Company::Get(st->owner);
-		for (auto [i, it, tile_track] = std::make_tuple(0, stl.begin(), tile_org); i != numtracks; ++i, tile_track += track_delta) {
-			for (auto [j, tile] = std::make_tuple(0, tile_track); j != plat_len; ++j, tile += tile_delta, ++it) {
-				if (IsRailStationTile(tile) && HasStationReservation(tile)) {
-					/* Check for trains having a reservation for this tile. */
-					Train *v = GetTrainForReservation(tile, AxisToTrack(GetRailStationAxis(tile)));
-					if (v != nullptr) {
-						affected_vehicles.push_back(v);
-						FreeTrainReservation(v);
-					}
+		/* The tiles are built in Rust: rust/openrttd/src/command/station_build.rs. */
+		struct BuildContext {
+			Station *st;
+			Company *c;
+			const StationSpec *statspec;
+			std::vector<Train *> &affected_vehicles;
+			uint8_t numtracks;
+			uint8_t plat_len;
+			Axis axis;
+		} ctx{st, Company::Get(st->owner), statspec, affected_vehicles, numtracks, plat_len, axis};
+		std::vector<uint8_t> layout;
+		for (auto it = stl.begin(); layout.size() != static_cast<size_t>(numtracks) * plat_len; ++it) layout.push_back(*it);
+		RttdRailStationBuild params{tile_org.base(), to_underlying(axis), numtracks, plat_len, layout.data(), st->owner.base(), st->index.base(), to_underlying(rt), *specindex, statspec != nullptr};
+		RttdRailStationBuildHost host{
+			&ctx,
+			[](void *x, uint32_t tile, uint8_t track) {
+				/* Check for trains having a reservation for this tile. */
+				Train *v = GetTrainForReservation(TileIndex{tile}, static_cast<Track>(track));
+				if (v != nullptr) {
+					static_cast<BuildContext *>(x)->affected_vehicles.push_back(v);
+					FreeTrainReservation(v);
 				}
-
-				/* Railtype can change when overbuilding. */
-				if (IsRailStationTile(tile)) {
-					if (!IsStationTileBlocked(tile)) c->infrastructure.rail[GetRailType(tile)]--;
-					c->infrastructure.station--;
-				}
-
-				/* Remove animation if overbuilding */
-				DeleteAnimatedTile(tile);
-				uint8_t old_specindex = HasStationTileRail(tile) ? GetCustomStationSpecIndex(tile) : 0;
-
-				MakeRailStation(tile, st->owner, st->index, axis, *it, rt);
+			},
+			[](void *x, uint8_t rail_type, int32_t delta) { static_cast<BuildContext *>(x)->c->infrastructure.rail[static_cast<RailType>(rail_type)] += delta; },
+			[](void *x, int32_t delta) { static_cast<BuildContext *>(x)->c->infrastructure.station += delta; },
+			[](uint32_t tile) { DeleteAnimatedTile(TileIndex{tile}); },
+			[](void *x, uint32_t tile, uint8_t old_specindex) {
+				BuildContext *b = static_cast<BuildContext *>(x);
 				/* Free the spec if we overbuild something */
-				DeallocateSpecFromStation(st, old_specindex);
-				if (statspec == nullptr) DeleteNewGRFInspectWindow(GrfSpecFeature::Stations, tile);
+				DeallocateSpecFromStation(b->st, old_specindex);
+				if (b->statspec == nullptr) DeleteNewGRFInspectWindow(GrfSpecFeature::Stations, TileIndex{tile});
+			},
+			[]() -> uint8_t { return GB(Random(), 0, 4); },
+			[](void *x, uint32_t t, uint8_t gfx, uint32_t i, uint32_t j) -> int32_t {
+				BuildContext *b = static_cast<BuildContext *>(x);
+				TileIndex tile{t};
+				int32_t result = -1;
+				uint32_t platinfo = GetPlatformInfo(gfx, b->numtracks, b->plat_len, i, j, false);
 
-				SetCustomStationSpecIndex(tile, *specindex);
-				SetStationTileRandomBits(tile, GB(Random(), 0, 4));
-				SetAnimationFrame(tile, 0);
-
-				if (statspec != nullptr) {
-					uint32_t platinfo = GetPlatformInfo(*it + to_underlying(axis), numtracks, plat_len, i, j, false);
-
-					/* As the station is not yet completely finished, the station does not yet exist. */
-					uint16_t callback = GetStationCallback(CBID_STATION_BUILD_TILE_LAYOUT, platinfo, 0, statspec, nullptr, tile);
-					if (callback != CALLBACK_FAILED) {
-						if (callback <= UINT8_MAX) {
-							SetStationGfx(tile, (callback & ~1) + to_underlying(axis));
-						} else {
-							ErrorUnknownCallbackResult(statspec->grf_prop.grfid, CBID_STATION_BUILD_TILE_LAYOUT, callback);
-						}
+				/* As the station is not yet completely finished, the station does not yet exist. */
+				uint16_t callback = GetStationCallback(CBID_STATION_BUILD_TILE_LAYOUT, platinfo, 0, b->statspec, nullptr, tile);
+				if (callback != CALLBACK_FAILED) {
+					if (callback <= UINT8_MAX) {
+						result = (callback & ~1) + to_underlying(b->axis);
+					} else {
+						ErrorUnknownCallbackResult(b->statspec->grf_prop.grfid, CBID_STATION_BUILD_TILE_LAYOUT, callback);
 					}
-
-					/* Trigger station animation -- after building? */
-					TriggerStationAnimation(st, tile, StationAnimationTrigger::Built);
 				}
+				if (result >= 0) SetStationGfx(tile, static_cast<StationGfx>(result));
 
-				SetRailStationTileFlags(tile, statspec);
-
-				if (!IsStationTileBlocked(tile)) c->infrastructure.rail[rt]++;
-				c->infrastructure.station++;
-			}
-			AddTrackToSignalBuffer(tile_track, track, _current_company);
-			YapfNotifyTrackLayoutChange(tile_track, track);
-		}
+				/* Trigger station animation -- after building? */
+				TriggerStationAnimation(b->st, tile, StationAnimationTrigger::Built);
+				return result;
+			},
+			[](void *x, uint8_t gfx) -> uint8_t {
+				const auto flags = GetStationTileFlags(gfx, static_cast<BuildContext *>(x)->statspec);
+				return (flags.Test(StationSpec::TileFlag::Blocked) ? 1 : 0) | (flags.Test(StationSpec::TileFlag::Pylons) ? 2 : 0) | (flags.Test(StationSpec::TileFlag::NoWires) ? 4 : 0);
+			},
+			[](uint32_t tile_track, uint8_t track) {
+				AddTrackToSignalBuffer(TileIndex{tile_track}, static_cast<Track>(track), _current_company);
+				YapfNotifyTrackLayoutChange(TileIndex{tile_track}, static_cast<Track>(track));
+			},
+		};
+		rttd_build_rail_station_tiles(&params, &host);
 
 		for (uint i = 0; i < affected_vehicles.size(); ++i) {
 			/* Restore reservations of trains. */
 			RestoreTrainReservation(affected_vehicles[i]);
 		}
 
-		/* Check whether we need to expand the reservation of trains already on the station. */
-		TileArea update_reservation_area;
-		if (axis == Axis::X) {
-			update_reservation_area = TileArea(tile_org, 1, numtracks);
-		} else {
-			update_reservation_area = TileArea(tile_org, numtracks, 1);
-		}
-
-		for (TileIndex tile : update_reservation_area) {
-			/* Don't even try to make eye candy parts reserved. */
-			if (IsStationTileBlocked(tile)) continue;
-
-			DiagDirection dir = AxisToDiagDir(axis);
-			TileIndexDiff tile_offset = TileOffsByDiagDir(dir);
-			TileIndex platform_begin = tile;
-			TileIndex platform_end = tile;
-
-			/* We can only account for tiles that are reachable from this tile, so ignore primarily blocked tiles while finding the platform begin and end. */
-			for (TileIndex next_tile = platform_begin - tile_offset; IsCompatibleTrainStationTile(next_tile, platform_begin); next_tile -= tile_offset) {
-				platform_begin = next_tile;
-			}
-			for (TileIndex next_tile = platform_end + tile_offset; IsCompatibleTrainStationTile(next_tile, platform_end); next_tile += tile_offset) {
-				platform_end = next_tile;
-			}
-
-			/* If there is at least on reservation on the platform, we reserve the whole platform. */
-			bool reservation = false;
-			for (TileIndex t = platform_begin; !reservation && t <= platform_end; t += tile_offset) {
-				reservation = HasStationReservation(t);
-			}
-
-			if (reservation) {
-				SetRailStationPlatformReservation(platform_begin, dir, true);
-			}
-		}
+		/* Check whether we need to expand the reservation of trains already on the station; in Rust. */
+		rttd_extend_platform_reservations(tile_org.base(), to_underlying(axis), numtracks);
 
 		st->MarkTilesDirty(false);
 		st->AfterStationTileSetChange(true, StationType::Rail);

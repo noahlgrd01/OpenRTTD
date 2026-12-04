@@ -2467,4 +2467,35 @@ extern "C" {
 	RttdGiveMoney rttd_give_money_checks(bool enabled, int64_t money, int64_t company_money, int64_t loan, bool dest_valid);
 }
 
+/** The C++ parts of building the tiles of a rail station (command::station_build::RailStationBuildHost). */
+struct RttdRailStationBuildHost {
+	void *ctx;
+	void (*free_reservation)(void *ctx, uint32_t tile, uint8_t track);
+	void (*rail_infrastructure)(void *ctx, uint8_t rail_type, int32_t delta);
+	void (*station_infrastructure)(void *ctx, int32_t delta);
+	void (*delete_animated_tile)(uint32_t tile);
+	void (*replaced_spec)(void *ctx, uint32_t tile, uint8_t old_spec_index);
+	uint8_t (*random_bits)();
+	int32_t (*tile_layout)(void *ctx, uint32_t tile, uint8_t gfx, uint32_t track, uint32_t pos);
+	uint8_t (*tile_flags)(void *ctx, uint8_t gfx);
+	void (*track_done)(uint32_t tile, uint8_t track);
+};
+/** The parameters of building the tiles of a rail station (command::station_build::RailStationBuild). */
+struct RttdRailStationBuild {
+	uint32_t tile;
+	uint8_t axis;
+	uint8_t numtracks;
+	uint8_t plat_len;
+	const uint8_t *layout;
+	uint8_t owner;
+	uint16_t station;
+	uint8_t rail_type;
+	uint8_t spec_index;
+	bool has_spec;
+};
+extern "C" {
+	void rttd_build_rail_station_tiles(const RttdRailStationBuild *p, const RttdRailStationBuildHost *h);
+	void rttd_extend_platform_reservations(uint32_t tile, uint8_t axis, uint8_t numtracks);
+}
+
 #endif /* RTTD_FFI_H */
