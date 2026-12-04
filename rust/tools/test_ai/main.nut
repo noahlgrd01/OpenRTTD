@@ -588,6 +588,97 @@ function TestAI::RoadExercises(town)
 	AIRoad.SetCurrentRoadType(AIRoadTypeList(AIRoad.ROADTRAMTYPES_ROAD).Begin());
 }
 
+/** Track building near the biggest town: a drag on free land, crossing and corner tracks, signals in the way, a train
+ * depot built, rotated and built again, removals, a level crossing over a town road and track on the coast. */
+function TestAI::RailExercises(town)
+{
+	if (town == null) return;
+	local dx = AIMap.GetTileIndex(1, 0), dy = AIMap.GetTileIndex(0, 1);
+	local loc = AITown.GetLocation(town);
+	foreach (o in [[12, 4], [4, 12], [-12, 4], [4, -12], [14, 14], [-14, -14], [16, -6], [-6, 16]]) {
+		local s = loc + AIMap.GetTileIndex(o[0], o[1]);
+		local free = true;
+		for (local k = -1; k <= 6 && free; k++) free = AITile.IsBuildable(s + k * dx) && AITile.IsBuildable(s + k * dx + dy);
+		if (!free) continue;
+		if (!AIRail.BuildRail(s - dx, s, s + 6 * dx)) { RoadLog("rail drag " + s, false); continue; }
+		RoadLog("rail drag " + s, true);
+		/* Another rail type on the track: converted when its engines are not powered on the present one. */
+		local railtypes = AIRailTypeList();
+		if (railtypes.Count() > 1) {
+			local current = AIRail.GetCurrentRailType();
+			railtypes.RemoveItem(current);
+			AIRail.SetCurrentRailType(railtypes.Begin());
+			local other = railtypes.Begin();
+			/* Both orders on the drag: one of them converts the track. */
+			foreach (k, types in [[other, current], [current, other]]) {
+				local t = s + (5 - k) * dx;
+				RoadLog("convert to " + types[0], AIRail.ConvertRailType(t, t, types[0]));
+				AIRail.SetCurrentRailType(types[1]);
+				RoadLog("rail type " + types[1] + " over " + AIRail.GetRailType(t), AIRail.BuildRailTrack(t, AIRail.RAILTRACK_NW_NE));
+				RoadLog("rail type now " + AIRail.GetRailType(t), true);
+			}
+			AIRail.SetCurrentRailType(current);
+		}
+		RoadLog("crossing track", AIRail.BuildRailTrack(s + 2 * dx, AIRail.RAILTRACK_NW_SE));
+		RoadLog("crossing track again", AIRail.BuildRailTrack(s + 2 * dx, AIRail.RAILTRACK_NW_SE));
+		RoadLog("corner track", AIRail.BuildRailTrack(s + 3 * dx, AIRail.RAILTRACK_NW_NE));
+		RoadLog("signal", AIRail.BuildSignal(s + 4 * dx, s + 5 * dx, AIRail.SIGNALTYPE_NORMAL));
+		RoadLog("track over signal", AIRail.BuildRailTrack(s + 4 * dx, AIRail.RAILTRACK_NW_SE));
+		RoadLog("parallel track by signal", AIRail.BuildRailTrack(s + 4 * dx, AIRail.RAILTRACK_NW_NE));
+		RoadLog("remove signalled track", AIRail.RemoveRailTrack(s + 4 * dx, AIRail.RAILTRACK_NE_SW));
+		RoadLog("remove crossing track", AIRail.RemoveRailTrack(s + 2 * dx, AIRail.RAILTRACK_NE_SW));
+		RoadLog("remove missing track", AIRail.RemoveRailTrack(s + 2 * dx, AIRail.RAILTRACK_NE_SW));
+		RoadLog("train depot", AIRail.BuildRailDepot(s + dy, s));
+		RoadLog("rotate train depot", AIRail.BuildRailDepot(s + dy, s + dy + dx));
+		RoadLog("same train depot", AIRail.BuildRailDepot(s + dy, s + dy + dx));
+		RoadLog("track on depot", AIRail.BuildRailTrack(s + dy, AIRail.RAILTRACK_NE_SW));
+		RoadLog("remove rail drag", AIRail.RemoveRail(s - dx, s, s + 3 * dx));
+		RoadLog("remove rail drag again", AIRail.RemoveRail(s - dx, s, s + 3 * dx));
+		RoadLog("rail drag over obstacles", AIRail.BuildRailTrack(s + 5 * dx, AIRail.RAILTRACK_NE_SW));
+		/* Diagonal drags of non-diagonal track, then removed. */
+		foreach (d in [[-dx, 3 * dx + 3 * dy], [-dy, 3 * dx + 3 * dy], [dx, -3 * dx + 3 * dy]]) {
+			local t = s + 3 * dy;
+			local ok = AIRail.BuildRail(t + d[0], t, t + d[1]);
+			RoadLog("diagonal drag", ok);
+			if (ok) RoadLog("remove diagonal drag", AIRail.RemoveRail(t + d[0], t, t + d[1]));
+		}
+		break;
+	}
+	/* A level crossing over a straight town road, then removed. */
+	local crossings = 0;
+	foreach (t, _ in TilesAround(town, 6)) {
+		if (crossings >= 2) break;
+		if (!AIRoad.IsRoadTile(t) || AIRoad.IsRoadStationTile(t) || AIRoad.IsRoadDepotTile(t)) continue;
+		local x = AIRoad.AreRoadTilesConnected(t, t + dx) && AIRoad.AreRoadTilesConnected(t, t - dx);
+		local y = AIRoad.AreRoadTilesConnected(t, t + dy) && AIRoad.AreRoadTilesConnected(t, t - dy);
+		if (x == y) continue;
+		local track = x ? AIRail.RAILTRACK_NW_SE : AIRail.RAILTRACK_NE_SW;
+		local ok = AIRail.BuildRailTrack(t, track);
+		RoadLog("rail over road " + t, ok);
+		if (ok) {
+			crossings++;
+			RoadLog("rail over crossing again", AIRail.BuildRailTrack(t, track));
+			RoadLog("remove rail of crossing", AIRail.RemoveRailTrack(t, track));
+		}
+	}
+	/* Track on coast tiles, then removed. */
+	local coast = AITileList();
+	coast.AddRectangle(loc - AIMap.GetTileIndex(20, 20), loc + AIMap.GetTileIndex(20, 20));
+	coast.Valuate(AITile.IsCoastTile); coast.KeepValue(1);
+	local n = 0;
+	foreach (t, _ in coast) {
+		if (n >= 3) break;
+		n++;
+		foreach (track in [AIRail.RAILTRACK_NE_SW, AIRail.RAILTRACK_NW_SE, AIRail.RAILTRACK_NW_NE, AIRail.RAILTRACK_SW_SE, AIRail.RAILTRACK_NW_SW, AIRail.RAILTRACK_NE_SE]) {
+			if (AIRail.BuildRailTrack(t, track)) {
+				RoadLog("coast track " + t + " " + track, true);
+				RoadLog("remove coast track", AIRail.RemoveRailTrack(t, track));
+				break;
+			}
+		}
+	}
+}
+
 function TestAI::TownAction(town, n)
 {
 	if (town == null) return;
@@ -642,8 +733,9 @@ function TestAI::Start()
 		AICompany.SetLoanAmount(AICompany.GetMaxLoanAmount());
 		if (rail_lines < 2 && rail_attempts < 40 && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 60000) RailLine();
 		/* Use the local authority actions of the biggest towns each round, before buying vehicles. */
-		TownAction(round % 2 == 0 ? first : second, round);
 		if (round == 3) RoadExercises(first);
+		if (round == 4) RailExercises(first);
+		TownAction(round % 2 == 0 ? first : second, round);
 		foreach (line in lines) {
 			if (line.vehicles.len() < line.max && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);
 		}

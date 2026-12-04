@@ -1461,4 +1461,105 @@ extern "C" {
 	RttdCmdResult rttd_cmd_build_road_depot(const RttdRoadDepot *p, const RttdRoadDepotHost *h);
 }
 
+/** The parameters of building track (command::rail::BuildRail). */
+struct RttdBuildRail {
+	uint32_t tile;
+	uint8_t railtype;
+	uint8_t track;
+	bool auto_remove_signals;
+	bool execute;
+	bool deity;
+	bool build_on_slopes;
+	bool crossing_with_competitor;
+	int64_t foundation_price;
+	int64_t clear_water_price;
+	int64_t clear_rough_price;
+};
+/** The C++ parts of building track (command::rail::BuildRailHost). */
+struct RttdBuildRailHost {
+	void *ctx;
+	bool (*check_tile_ownership)(void *ctx, uint32_t tile);
+	bool (*check_company_ownership)(void *ctx, uint8_t owner);
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	bool (*no_train_on_track)(void *ctx, uint32_t tile, uint8_t track);
+	bool (*landscape_clear)(void *ctx, uint32_t tile, int64_t *cost);
+	bool (*remove_signal)(void *ctx, uint32_t tile, uint8_t track, int64_t *cost);
+	bool (*convert_rail)(void *ctx, uint32_t tile, uint8_t railtype, int64_t *cost);
+	bool (*is_compatible_rail)(uint8_t tiletype, uint8_t enginetype);
+	bool (*has_power_on_rail)(uint8_t enginetype, uint8_t tiletype);
+	bool (*rail_no_level_crossings)(uint8_t railtype);
+	bool (*road_no_level_crossing)(uint8_t roadtype);
+	int64_t (*rail_build_cost)(uint8_t railtype);
+	int64_t (*road_build_cost)(uint8_t roadtype);
+	void (*add_rail_infrastructure)(uint8_t owner, uint8_t railtype, int32_t delta);
+	void (*make_crossing)(uint32_t tile, uint8_t railtype, uint8_t track, uint32_t new_road_pieces, uint32_t new_tram_pieces);
+	void (*make_rail)(uint32_t tile, uint8_t track, uint8_t railtype, bool water_ground);
+	void (*track_built)(uint32_t tile, uint8_t track);
+};
+/** The parameters of removing track (command::rail::RemoveRail). */
+struct RttdRemoveRail {
+	uint32_t tile;
+	uint8_t track;
+	bool execute;
+	bool water;
+	bool bankrupt;
+};
+/** The C++ parts of removing track (command::rail::RemoveRailHost). */
+struct RttdRemoveRailHost {
+	void *ctx;
+	bool (*check_tile_ownership)(void *ctx, uint32_t tile);
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	bool (*no_train_on_track)(void *ctx, uint32_t tile, uint8_t track);
+	bool (*remove_signal)(void *ctx, uint32_t tile, uint8_t track, int64_t base, int64_t *cost);
+	int64_t (*rail_clear_cost)(uint8_t railtype);
+	void (*free_reservation)(void *ctx, uint32_t tile, uint8_t track);
+	void (*add_rail_infrastructure)(uint8_t owner, uint8_t railtype, int32_t delta);
+	void (*remove_crossing)(void *ctx, uint32_t tile, uint8_t track);
+	void (*clear_rail_tile)(uint32_t tile);
+	void (*track_removed)(void *ctx, uint32_t tile, uint8_t track, uint8_t owner, bool crossing);
+};
+/** The parameters of a track drag (command::rail::RailTrack). */
+struct RttdRailTrack {
+	uint32_t start;
+	uint32_t end;
+	uint8_t track;
+	bool remove;
+	bool fail_on_obstacle;
+};
+/** The C++ parts of a track drag (command::rail::RailTrackHost). */
+struct RttdRailTrackHost {
+	void *ctx;
+	uint8_t (*step)(void *ctx, uint32_t tile, uint8_t track, int64_t *cost);
+};
+/** The parameters of building train depots (command::rail::TrainDepot). */
+struct RttdTrainDepot {
+	uint32_t tile;
+	uint8_t railtype;
+	uint8_t dir;
+	bool execute;
+	bool build_on_slopes;
+	int64_t foundation_price;
+	int64_t depot_price;
+};
+/** The C++ parts of building train depots (command::rail::TrainDepotHost). */
+struct RttdTrainDepotHost {
+	void *ctx;
+	bool (*check_tile_ownership)(void *ctx, uint32_t tile);
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	void (*find_reserving_train)(void *ctx, uint32_t tile, uint8_t track);
+	bool (*landscape_clear)(void *ctx, uint32_t tile, int64_t base, int64_t *cost);
+	uint8_t (*check_bridge_and_pool)(void *ctx, uint32_t tile);
+	void (*free_reservation)(void *ctx);
+	void (*make_depot)(uint32_t tile, uint8_t railtype, uint8_t dir);
+	void (*depot_built)(void *ctx, uint32_t tile, uint8_t dir);
+	int64_t (*rail_build_cost)(uint8_t railtype);
+};
+extern "C" {
+	uint8_t rttd_rail_foundation(uint8_t tileh, uint8_t bits);
+	RttdCmdResult rttd_cmd_build_single_rail(const RttdBuildRail *p, const RttdBuildRailHost *h);
+	RttdCmdResult rttd_cmd_remove_single_rail(const RttdRemoveRail *p, const RttdRemoveRailHost *h);
+	RttdCmdResult rttd_cmd_rail_track(const RttdRailTrack *p, const RttdRailTrackHost *h);
+	RttdCmdResult rttd_cmd_build_train_depot(const RttdTrainDepot *p, const RttdTrainDepotHost *h);
+}
+
 #endif /* RTTD_FFI_H */

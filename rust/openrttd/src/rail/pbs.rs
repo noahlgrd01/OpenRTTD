@@ -200,7 +200,7 @@ pub fn is_waiting_position_free(owner: u8, tile: TileIndex, trackdir: u8, forbid
 }
 
 /// `SetTrackReservation` of a plain rail tile: the first track, and whether the parallel one is reserved too.
-fn set_track_reservation(m: &mut MapState, tile: TileIndex, bits: u8) {
+pub(crate) fn set_track_reservation(m: &mut MapState, tile: TileIndex, bits: u8) {
     debug_assert!(!tracks_overlap(bits));
     let b = m.base_mut(tile);
     let first = if bits == 0 { 0 } else { bits.trailing_zeros() as u16 + 1 };

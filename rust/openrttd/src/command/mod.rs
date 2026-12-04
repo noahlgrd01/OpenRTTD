@@ -11,6 +11,7 @@
 //! the error messages of the command (translated by C++) or the error of a C++ check or sub-command, which C++ keeps
 //! in its command context.
 
+pub mod rail;
 pub mod road;
 
 /// The outcome of a command.

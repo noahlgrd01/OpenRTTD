@@ -242,53 +242,8 @@ static CommandCost EnsureNoTrainOnTrack(TileIndex tile, Track track)
 	return EnsureNoTrainOnTrackBits(tile, track);
 }
 
-/**
- * Check that the new track bits may be built.
- * @param tile %Tile to build on.
- * @param to_build New track bits.
- * @return Succeeded or failed command.
- */
-static CommandCost CheckTrackCombination(TileIndex tile, TrackBits to_build)
-{
-	if (!IsPlainRail(tile)) return CommandCost(STR_ERROR_IMPOSSIBLE_TRACK_COMBINATION);
-
-	/* So, we have a tile with tracks on it (and possibly signals). Let's see
-	 * what tracks first */
-	TrackBits current = GetTrackBits(tile); // The current track layout.
-	TrackBits future = current | to_build;  // The track layout we want to build.
-
-	/* Are we really building something new? */
-	if (current == future) {
-		/* Nothing new is being built */
-		return CommandCost(STR_ERROR_ALREADY_BUILT);
-	}
-
-	/* Normally, we may overlap and any combination is valid */
-	return CommandCost();
-}
 
 
-/** Valid TrackBits on a specific (non-steep)-slope without foundation */
-static constexpr NonSteepSlopeIndexArray<TrackBits> _valid_tracks_without_foundation = {
-	TRACK_BIT_ALL,
-	Track::Right,
-	Track::Upper,
-	Track::X,
-
-	Track::Left,
-	{},
-	Track::Y,
-	Track::Lower,
-
-	Track::Lower,
-	Track::Y,
-	{},
-	Track::Left,
-
-	Track::X,
-	Track::Upper,
-	Track::Right,
-};
 
 /** Valid TrackBits on a specific (non-steep)-slope with leveled foundation */
 static constexpr NonSteepSlopeIndexArray<TrackBits> _valid_tracks_on_leveled_foundation = {{{
@@ -321,72 +276,8 @@ static constexpr NonSteepSlopeIndexArray<TrackBits> _valid_tracks_on_leveled_fou
  */
 Foundation GetRailFoundation(Slope tileh, TrackBits bits)
 {
-	if (bits.None()) return Foundation::None;
-
-	if (IsSteepSlope(tileh)) {
-		/* Test for inclined foundations */
-		if (bits == Track::X) return Foundation::InclinedX;
-		if (bits == Track::Y) return Foundation::InclinedY;
-
-		/* Get higher track */
-		Corner highest_corner = GetHighestSlopeCorner(tileh);
-		TrackBits higher_track = CornerToTrackBits(highest_corner);
-
-		/* Only higher track? */
-		if (bits == higher_track) return HalftileFoundation(highest_corner);
-
-		/* Overlap with higher track? */
-		if (TracksOverlap(bits | higher_track)) return Foundation::Invalid;
-
-		/* either lower track or both higher and lower track */
-		return bits.Any(higher_track) ? Foundation::SteepBoth : Foundation::SteepLower;
-	} else {
-		if (TrackBits{bits}.Reset(_valid_tracks_without_foundation[tileh]).None()) return Foundation::None;
-
-		bool valid_on_leveled = TrackBits{bits}.Reset(_valid_tracks_on_leveled_foundation[tileh]).None();
-
-		Corner track_corner;
-		switch (bits.base()) {
-			case TrackBits{Track::Left}.base(): track_corner = Corner::W; break;
-			case TrackBits{Track::Lower}.base(): track_corner = Corner::S; break;
-			case TrackBits{Track::Right}.base(): track_corner = Corner::E; break;
-			case TrackBits{Track::Upper}.base(): track_corner = Corner::N; break;
-
-			case TRACK_BIT_HORZ.base():
-				if (tileh == SLOPE_N) return HalftileFoundation(Corner::N);
-				if (tileh == SLOPE_S) return HalftileFoundation(Corner::S);
-				return (valid_on_leveled ? Foundation::Leveled : Foundation::Invalid);
-
-			case TRACK_BIT_VERT.base():
-				if (tileh == SLOPE_W) return HalftileFoundation(Corner::W);
-				if (tileh == SLOPE_E) return HalftileFoundation(Corner::E);
-				return (valid_on_leveled ? Foundation::Leveled : Foundation::Invalid);
-
-			case TrackBits{Track::X}.base():
-				if (IsSlopeWithOneCornerRaised(tileh)) return Foundation::InclinedX;
-				return (valid_on_leveled ? Foundation::Leveled : Foundation::Invalid);
-
-			case TrackBits{Track::Y}.base():
-				if (IsSlopeWithOneCornerRaised(tileh)) return Foundation::InclinedY;
-				return (valid_on_leveled ? Foundation::Leveled : Foundation::Invalid);
-
-			default:
-				return (valid_on_leveled ? Foundation::Leveled : Foundation::Invalid);
-		}
-		/* Single diagonal track */
-
-		/* Track must be at least valid on leveled foundation */
-		if (!valid_on_leveled) return Foundation::Invalid;
-
-		/* If slope has three raised corners, build leveled foundation */
-		if (IsSlopeWithThreeCornersRaised(tileh)) return Foundation::Leveled;
-
-		/* If neighboured corners of track_corner are lowered, build halftile foundation */
-		if ((tileh & SlopeWithThreeCornersRaised(OppositeCorner(track_corner))) == SlopeWithOneCornerRaised(track_corner)) return HalftileFoundation(track_corner);
-
-		/* else special anti-zig-zag foundation */
-		return SpecialRailFoundation(track_corner);
-	}
+	/* In Rust: rust/openrttd/src/command/rail.rs. */
+	return static_cast<Foundation>(rttd_rail_foundation(tileh, bits.base()));
 }
 
 
@@ -424,318 +315,190 @@ static inline bool ValParamTrackOrientation(Track track)
 	return IsValidTrack(track);
 }
 
+/** The context of a rail command in Rust: its flags, the error of a failed check or sub-command, and the train
+ * whose reservation was freed. */
+struct RailCommandContext {
+	DoCommandFlags flags; ///< The flags of the command.
+	CommandCost error; ///< The error of a failed check or sub-command.
+	Train *v = nullptr; ///< The train whose reservation was freed.
+	RailType railtype = INVALID_RAILTYPE; ///< The rail type of a drag.
+	bool remove = false; ///< Whether a drag removes track.
+	bool auto_remove_signals = false; ///< Whether a drag removes signals in the way.
+};
+
+/** The error messages of the rail commands, by error code of rust/openrttd/src/command/rail.rs. */
+static const StringID _rail_errors[] = {
+	INVALID_STRING_ID, STR_ERROR_IMPOSSIBLE_TRACK_COMBINATION, STR_ERROR_ALREADY_BUILT, STR_ERROR_CAN_T_BUILD_ON_WATER,
+	STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION, STR_ERROR_MUST_REMOVE_SIGNALS_FIRST, STR_ERROR_ROAD_WORKS_IN_PROGRESS,
+	STR_ERROR_CROSSING_ON_ONEWAY_ROAD, STR_ERROR_CROSSING_DISALLOWED_RAIL, STR_ERROR_CROSSING_DISALLOWED_ROAD,
+	STR_ERROR_THERE_IS_NO_RAILROAD_TRACK, STR_ERROR_FLAT_LAND_REQUIRED,
+};
+
 /**
- * Build a single piece of rail
- * @param flags operation to perform
- * @param tile tile  to build on
- * @param railtype railtype of being built piece (normal, mono, maglev)
- * @param track track-orientation
- * @param auto_remove_signals false = error on signal in the way, true = auto remove signals when in the way
- * @return the cost of this operation or an error
+ * Keep the outcome of a check or sub-command for Rust.
+ * @param ctx The command context.
+ * @param ret The outcome.
+ * @return Whether it succeeded.
  */
-CommandCost CmdBuildSingleRail(DoCommandFlags flags, TileIndex tile, RailType railtype, Track track, bool auto_remove_signals)
+static bool RailCheck(void *ctx, CommandCost &&ret)
 {
-	CommandCost cost(ExpensesType::Construction);
-
-	if (!ValParamRailType(railtype) || !ValParamTrackOrientation(track)) return CMD_ERROR;
-
-	Slope tileh = GetTileSlope(tile);
-	TrackBits trackbit = track;
-
-	switch (GetTileType(tile)) {
-		case TileType::Railway: {
-			CommandCost ret = CheckTileOwnership(tile);
-			if (ret.Failed()) return ret;
-
-			if (!IsPlainRail(tile)) return Command<Commands::LandscapeClear>::Do(flags, tile); // just get appropriate error message
-
-			if (!IsCompatibleRail(GetRailType(tile), railtype)) return CommandCost(STR_ERROR_IMPOSSIBLE_TRACK_COMBINATION);
-
-			ret = CheckTrackCombination(tile, trackbit);
-			if (ret.Succeeded()) ret = EnsureNoTrainOnTrack(tile, track);
-			if (ret.Failed()) return ret;
-
-			ret = CheckRailSlope(tileh, trackbit, GetTrackBits(tile), tile);
-			if (ret.Failed()) return ret;
-			cost.AddCost(ret.GetCost());
-
-			if (HasSignals(tile) && TracksOverlap(GetTrackBits(tile) | track)) {
-				/* If adding the new track causes any overlap, all signals must be removed first */
-				if (!auto_remove_signals) return CommandCost(STR_ERROR_MUST_REMOVE_SIGNALS_FIRST);
-
-				for (Track existing_track : GetTrackBits(tile)) {
-					if (HasSignalOnTrack(tile, existing_track)) {
-						CommandCost ret_remove_signals = Command<Commands::RemoveSignal>::Do(flags, tile, existing_track);
-						if (ret_remove_signals.Failed()) return ret_remove_signals;
-						cost.AddCost(ret_remove_signals.GetCost());
-					}
-				}
-			}
-
-			/* If the rail types don't match, try to convert only if engines of
-			 * the new rail type are not powered on the present rail type and engines of
-			 * the present rail type are powered on the new rail type. */
-			if (GetRailType(tile) != railtype && !HasPowerOnRail(railtype, GetRailType(tile))) {
-				if (HasPowerOnRail(GetRailType(tile), railtype)) {
-					ret = Command<Commands::ConvertRail>::Do(flags, tile, tile, railtype, false);
-					if (ret.Failed()) return ret;
-					cost.AddCost(ret.GetCost());
-				} else {
-					return CMD_ERROR;
-				}
-			}
-
-			if (flags.Test(DoCommandFlag::Execute)) {
-				SetRailGroundType(tile, RailGroundType::Barren);
-				TrackBits bits = GetTrackBits(tile);
-				SetTrackBits(tile, bits | trackbit);
-				/* Subtract old infrastructure count. */
-				uint pieces = bits.Count();
-				if (TracksOverlap(bits)) pieces *= pieces;
-				Company::Get(GetTileOwner(tile))->infrastructure.rail[GetRailType(tile)] -= pieces;
-				/* Add new infrastructure count. */
-				pieces = (bits | trackbit).Count();
-				if (TracksOverlap(bits | trackbit)) pieces *= pieces;
-				Company::Get(GetTileOwner(tile))->infrastructure.rail[GetRailType(tile)] += pieces;
-				DirtyCompanyInfrastructureWindows(GetTileOwner(tile));
-			}
-			break;
-		}
-
-		case TileType::Road: {
-			/* Level crossings may only be built on these slopes */
-			if (!HasBit(VALID_LEVEL_CROSSING_SLOPES, tileh)) return CommandCost(STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
-
-			if (!_settings_game.construction.crossing_with_competitor && _current_company != OWNER_DEITY) {
-				CommandCost ret = CheckTileOwnership(tile);
-				if (ret.Failed()) return ret;
-			}
-
-			CommandCost ret = EnsureNoVehicleOnGround(tile);
-			if (ret.Failed()) return ret;
-
-			if (IsNormalRoad(tile)) {
-				if (HasRoadWorks(tile)) return CommandCost(STR_ERROR_ROAD_WORKS_IN_PROGRESS);
-
-				if (GetDisallowedRoadDirections(tile).Any()) return CommandCost(STR_ERROR_CROSSING_ON_ONEWAY_ROAD);
-
-				if (RailNoLevelCrossings(railtype)) return CommandCost(STR_ERROR_CROSSING_DISALLOWED_RAIL);
-
-				RoadType roadtype_road = GetRoadTypeRoad(tile);
-				RoadType roadtype_tram = GetRoadTypeTram(tile);
-
-				if (roadtype_road != INVALID_ROADTYPE && RoadNoLevelCrossing(roadtype_road)) return CommandCost(STR_ERROR_CROSSING_DISALLOWED_ROAD);
-				if (roadtype_tram != INVALID_ROADTYPE && RoadNoLevelCrossing(roadtype_tram)) return CommandCost(STR_ERROR_CROSSING_DISALLOWED_ROAD);
-
-				RoadBits road = GetRoadBits(tile, RoadTramType::Road);
-				RoadBits tram = GetRoadBits(tile, RoadTramType::Tram);
-				if ((track == Track::X && !(road | tram).Any(ROAD_X)) ||
-						(track == Track::Y && !(road | tram).Any(ROAD_Y))) {
-					Owner road_owner = GetRoadOwner(tile, RoadTramType::Road);
-					Owner tram_owner = GetRoadOwner(tile, RoadTramType::Tram);
-					/* Disallow breaking end-of-line of someone else
-					 * so trams can still reverse on this tile. */
-					if (Company::IsValidID(tram_owner) && tram.Count() == 1) {
-						ret = CheckOwnership(tram_owner);
-						if (ret.Failed()) return ret;
-					}
-
-					uint num_new_road_pieces = road.Any() ? 2 - road.Count() : 0;
-					if (num_new_road_pieces > 0) {
-						cost.AddCost(num_new_road_pieces * RoadBuildCost(roadtype_road));
-					}
-
-					uint num_new_tram_pieces = tram.Any() ? 2 - tram.Count() : 0;
-					if (num_new_tram_pieces > 0) {
-						cost.AddCost(num_new_tram_pieces * RoadBuildCost(roadtype_tram));
-					}
-
-					if (flags.Test(DoCommandFlag::Execute)) {
-						MakeRoadCrossing(tile, road_owner, tram_owner, _current_company, (track == Track::X ? Axis::Y : Axis::X), railtype, roadtype_road, roadtype_tram, GetTownIndex(tile));
-						UpdateLevelCrossing(tile, false);
-						MarkDirtyAdjacentLevelCrossingTiles(tile, GetCrossingRoadAxis(tile));
-						Company::Get(_current_company)->infrastructure.rail[railtype] += LEVELCROSSING_TRACKBIT_FACTOR;
-						DirtyCompanyInfrastructureWindows(_current_company);
-						if (num_new_road_pieces > 0 && Company::IsValidID(road_owner)) {
-							Company::Get(road_owner)->infrastructure.road[roadtype_road] += num_new_road_pieces;
-							DirtyCompanyInfrastructureWindows(road_owner);
-						}
-						if (num_new_tram_pieces > 0 && Company::IsValidID(tram_owner)) {
-							Company::Get(tram_owner)->infrastructure.road[roadtype_tram] += num_new_tram_pieces;
-							DirtyCompanyInfrastructureWindows(tram_owner);
-						}
-					}
-					break;
-				}
-			}
-
-			if (IsLevelCrossing(tile) && GetCrossingRailTrack(tile) == trackbit) {
-				return CommandCost(STR_ERROR_ALREADY_BUILT);
-			}
-			[[fallthrough]];
-		}
-
-		default: {
-			/* Will there be flat water on the lower halftile? */
-			bool water_ground = IsTileType(tile, TileType::Water) && IsSlopeWithOneCornerRaised(tileh);
-
-			CommandCost ret = CheckRailSlope(tileh, trackbit, {}, tile);
-			if (ret.Failed()) return ret;
-			cost.AddCost(ret.GetCost());
-
-			ret = Command<Commands::LandscapeClear>::Do(flags, tile);
-			if (ret.Failed()) return ret;
-			cost.AddCost(ret.GetCost());
-
-			if (water_ground) {
-				cost.AddCost(-_price[Price::ClearWater]);
-				cost.AddCost(_price[Price::ClearRough]);
-			}
-
-			if (flags.Test(DoCommandFlag::Execute)) {
-				MakeRailNormal(tile, _current_company, trackbit, railtype);
-				if (water_ground) {
-					SetRailGroundType(tile, RailGroundType::HalfTileWater);
-					if (IsPossibleDockingTile(tile)) CheckForDockingTile(tile);
-				}
-				Company::Get(_current_company)->infrastructure.rail[railtype]++;
-				DirtyCompanyInfrastructureWindows(_current_company);
-			}
-			break;
-		}
-	}
-
-	if (flags.Test(DoCommandFlag::Execute)) {
-		MarkTileDirtyByTile(tile);
-		AddTrackToSignalBuffer(tile, track, _current_company);
-		YapfNotifyTrackLayoutChange(tile, track);
-	}
-
-	cost.AddCost(RailBuildCost(railtype));
-	return cost;
+	if (ret.Succeeded()) return true;
+	static_cast<RailCommandContext *>(ctx)->error = std::move(ret);
+	return false;
 }
 
 /**
- * Remove a single piece of track
- * @param flags operation to perform
- * @param tile tile to remove track from
- * @param track rail orientation
- * @return the cost of this operation or an error
+ * The command cost of the outcome of a rail command in Rust.
+ * @param res The outcome.
+ * @param ctx The command context.
+ * @return The command cost.
  */
-CommandCost CmdRemoveSingleRail(DoCommandFlags flags, TileIndex tile, Track track)
+static CommandCost RailCommandResult(const RttdCmdResult &res, RailCommandContext &ctx)
 {
-	CommandCost cost(ExpensesType::Construction);
-	bool crossing = false;
-
-	if (!ValParamTrackOrientation(track)) return CMD_ERROR;
-
-	/* Need to read tile owner now because it may change when the rail is removed
-	 * Also, in case of floods, _current_company != owner
-	 * There may be invalid tiletype even in exec run (when removing long track),
-	 * so do not call GetTileOwner(tile) in any case here */
-	Owner owner = INVALID_OWNER;
-
-	Train *v = nullptr;
-
-	switch (GetTileType(tile)) {
-		case TileType::Road: {
-			if (!IsLevelCrossing(tile) || GetCrossingRailTrack(tile) != track) return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
-
-			if (_current_company != OWNER_WATER) {
-				CommandCost ret = CheckTileOwnership(tile);
-				if (ret.Failed()) return ret;
-			}
-
-			if (!flags.Test(DoCommandFlag::Bankrupt)) {
-				CommandCost ret = EnsureNoVehicleOnGround(tile);
-				if (ret.Failed()) return ret;
-			}
-
-			cost.AddCost(RailClearCost(GetRailType(tile)));
-
-			if (flags.Test(DoCommandFlag::Execute)) {
-				UpdateAdjacentLevelCrossingTilesOnLevelCrossingRemoval(tile, GetCrossingRoadAxis(tile));
-
-				if (HasReservedTracks(tile, track)) {
-					v = GetTrainForReservation(tile, track);
-					if (v != nullptr) FreeTrainTrackReservation(v);
-				}
-
-				owner = GetTileOwner(tile);
-				Company::Get(owner)->infrastructure.rail[GetRailType(tile)] -= LEVELCROSSING_TRACKBIT_FACTOR;
-				DirtyCompanyInfrastructureWindows(owner);
-				MakeRoadNormal(tile, GetCrossingRoadBits(tile), GetRoadTypeRoad(tile), GetRoadTypeTram(tile), GetTownIndex(tile), GetRoadOwner(tile, RoadTramType::Road), GetRoadOwner(tile, RoadTramType::Tram));
-				DeleteNewGRFInspectWindow(GrfSpecFeature::RailTypes, tile.base());
-			}
-			break;
-		}
-
-		case TileType::Railway: {
-			TrackBits present;
-			/* There are no rails present at depots. */
-			if (!IsPlainRail(tile)) return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
-
-			if (_current_company != OWNER_WATER) {
-				CommandCost ret = CheckTileOwnership(tile);
-				if (ret.Failed()) return ret;
-			}
-
-			CommandCost ret = EnsureNoTrainOnTrack(tile, track);
-			if (ret.Failed()) return ret;
-
-			present = GetTrackBits(tile);
-			if (!present.Test(track)) return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
-			if (present == TRACK_BIT_CROSS) crossing = true;
-
-			cost.AddCost(RailClearCost(GetRailType(tile)));
-
-			/* Charge extra to remove signals on the track, if they are there */
-			if (HasSignalOnTrack(tile, track)) {
-				cost.AddCost(Command<Commands::RemoveSignal>::Do(flags, tile, track));
-			}
-
-			if (flags.Test(DoCommandFlag::Execute)) {
-				if (HasReservedTracks(tile, track)) {
-					v = GetTrainForReservation(tile, track);
-					if (v != nullptr) FreeTrainTrackReservation(v);
-				}
-
-				owner = GetTileOwner(tile);
-
-				/* Subtract old infrastructure count. */
-				uint pieces = present.Count();
-				if (TracksOverlap(present)) pieces *= pieces;
-				Company::Get(owner)->infrastructure.rail[GetRailType(tile)] -= pieces;
-				/* Add new infrastructure count. */
-				present.Flip(track);
-				pieces = present.Count();
-				if (TracksOverlap(present)) pieces *= pieces;
-				Company::Get(owner)->infrastructure.rail[GetRailType(tile)] += pieces;
-				DirtyCompanyInfrastructureWindows(owner);
-
-				if (present.None()) {
-					Slope tileh = GetTileSlope(tile);
-					/* If there is flat water on the lower halftile, convert the tile to shore so the water remains */
-					if (GetRailGroundType(tile) == RailGroundType::HalfTileWater && IsSlopeWithOneCornerRaised(tileh)) {
-						bool docking = IsDockingTile(tile);
-						MakeShore(tile);
-						SetDockingTile(tile, docking);
-					} else {
-						DoClearSquare(tile);
-					}
-					DeleteNewGRFInspectWindow(GrfSpecFeature::RailTypes, tile.base());
-				} else {
-					SetTrackBits(tile, present);
-					SetTrackReservation(tile, GetRailReservationTrackBits(tile) & present);
-				}
-			}
-			break;
-		}
-
-		default: return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
+	switch (res.status) {
+		case 0: return CommandCost(ExpensesType::Construction, res.cost);
+		case 1: return std::move(ctx.error);
+		case 2: return CommandCost(_rail_errors[res.error]);
+		default: return CMD_ERROR;
 	}
+}
 
-	if (flags.Test(DoCommandFlag::Execute)) {
+/**
+ * Add to the rail infrastructure count of a company.
+ * @param owner The company.
+ * @param railtype The rail type.
+ * @param delta The change.
+ */
+static void AddRailInfrastructure(uint8_t owner, uint8_t railtype, int32_t delta)
+{
+	Company::Get(Owner{owner})->infrastructure.rail[static_cast<RailType>(railtype)] += delta;
+	DirtyCompanyInfrastructureWindows(Owner{owner});
+}
+
+static const RttdBuildRailHost _build_rail_host{
+	nullptr,
+	[](void *ctx, uint32_t t) { return RailCheck(ctx, CheckTileOwnership(TileIndex{t})); },
+	[](void *ctx, uint8_t owner) { return !Company::IsValidID(Owner{owner}) || RailCheck(ctx, CheckOwnership(Owner{owner})); },
+	[](void *ctx, uint32_t t) { return RailCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+	[](void *ctx, uint32_t t, uint8_t track) { return RailCheck(ctx, EnsureNoTrainOnTrack(TileIndex{t}, static_cast<Track>(track))); },
+	[](void *ctx, uint32_t t, int64_t *cost) {
+		CommandCost ret = Command<Commands::LandscapeClear>::Do(static_cast<RailCommandContext *>(ctx)->flags, TileIndex{t});
+		*cost = ret.GetCost().base();
+		return RailCheck(ctx, std::move(ret));
+	},
+	[](void *ctx, uint32_t t, uint8_t track, int64_t *cost) {
+		CommandCost ret = Command<Commands::RemoveSignal>::Do(static_cast<RailCommandContext *>(ctx)->flags, TileIndex{t}, static_cast<Track>(track));
+		*cost = ret.GetCost().base();
+		return RailCheck(ctx, std::move(ret));
+	},
+	[](void *ctx, uint32_t t, uint8_t railtype, int64_t *cost) {
+		CommandCost ret = Command<Commands::ConvertRail>::Do(static_cast<RailCommandContext *>(ctx)->flags, TileIndex{t}, TileIndex{t}, static_cast<RailType>(railtype), false);
+		*cost = ret.GetCost().base();
+		return RailCheck(ctx, std::move(ret));
+	},
+	[](uint8_t a, uint8_t b) { return IsCompatibleRail(static_cast<RailType>(a), static_cast<RailType>(b)); },
+	[](uint8_t a, uint8_t b) { return HasPowerOnRail(static_cast<RailType>(a), static_cast<RailType>(b)); },
+	[](uint8_t rt) { return RailNoLevelCrossings(static_cast<RailType>(rt)); },
+	[](uint8_t rt) { return RoadNoLevelCrossing(static_cast<RoadType>(rt)); },
+	[](uint8_t rt) { return RailBuildCost(static_cast<RailType>(rt)).base(); },
+	[](uint8_t rt) { return RoadBuildCost(static_cast<RoadType>(rt)).base(); },
+	AddRailInfrastructure,
+	[](uint32_t t, uint8_t rt, uint8_t tr, uint32_t num_new_road_pieces, uint32_t num_new_tram_pieces) {
+		TileIndex tile{t};
+		RailType railtype = static_cast<RailType>(rt);
+		Track track = static_cast<Track>(tr);
+		RoadType roadtype_road = GetRoadTypeRoad(tile);
+		RoadType roadtype_tram = GetRoadTypeTram(tile);
+		Owner road_owner = GetRoadOwner(tile, RoadTramType::Road);
+		Owner tram_owner = GetRoadOwner(tile, RoadTramType::Tram);
+		MakeRoadCrossing(tile, road_owner, tram_owner, _current_company, (track == Track::X ? Axis::Y : Axis::X), railtype, roadtype_road, roadtype_tram, GetTownIndex(tile));
+		UpdateLevelCrossing(tile, false);
+		MarkDirtyAdjacentLevelCrossingTiles(tile, GetCrossingRoadAxis(tile));
+		Company::Get(_current_company)->infrastructure.rail[railtype] += LEVELCROSSING_TRACKBIT_FACTOR;
+		DirtyCompanyInfrastructureWindows(_current_company);
+		if (num_new_road_pieces > 0 && Company::IsValidID(road_owner)) {
+			Company::Get(road_owner)->infrastructure.road[roadtype_road] += num_new_road_pieces;
+			DirtyCompanyInfrastructureWindows(road_owner);
+		}
+		if (num_new_tram_pieces > 0 && Company::IsValidID(tram_owner)) {
+			Company::Get(tram_owner)->infrastructure.road[roadtype_tram] += num_new_tram_pieces;
+			DirtyCompanyInfrastructureWindows(tram_owner);
+		}
+	},
+	[](uint32_t t, uint8_t track, uint8_t railtype, bool water_ground) {
+		TileIndex tile{t};
+		MakeRailNormal(tile, _current_company, static_cast<Track>(track), static_cast<RailType>(railtype));
+		if (water_ground) {
+			SetRailGroundType(tile, RailGroundType::HalfTileWater);
+			if (IsPossibleDockingTile(tile)) CheckForDockingTile(tile);
+		}
+		Company::Get(_current_company)->infrastructure.rail[static_cast<RailType>(railtype)]++;
+		DirtyCompanyInfrastructureWindows(_current_company);
+	},
+	[](uint32_t t, uint8_t track) {
+		TileIndex tile{t};
+		MarkTileDirtyByTile(tile);
+		AddTrackToSignalBuffer(tile, static_cast<Track>(track), _current_company);
+		YapfNotifyTrackLayoutChange(tile, static_cast<Track>(track));
+	},
+};
+
+static const RttdRemoveRailHost _remove_rail_host{
+	nullptr,
+	[](void *ctx, uint32_t t) { return RailCheck(ctx, CheckTileOwnership(TileIndex{t})); },
+	[](void *ctx, uint32_t t) { return RailCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+	[](void *ctx, uint32_t t, uint8_t track) { return RailCheck(ctx, EnsureNoTrainOnTrack(TileIndex{t}, static_cast<Track>(track))); },
+	[](void *ctx, uint32_t t, uint8_t track, int64_t base, int64_t *total) {
+		CommandCost cost(ExpensesType::Construction, base);
+		cost.AddCost(Command<Commands::RemoveSignal>::Do(static_cast<RailCommandContext *>(ctx)->flags, TileIndex{t}, static_cast<Track>(track)));
+		*total = cost.GetCost().base();
+		return RailCheck(ctx, std::move(cost));
+	},
+	[](uint8_t rt) { return RailClearCost(static_cast<RailType>(rt)).base(); },
+	[](void *ctx, uint32_t t, uint8_t tr) {
+		TileIndex tile{t};
+		Track track = static_cast<Track>(tr);
+		if (HasReservedTracks(tile, track)) {
+			Train *v = GetTrainForReservation(tile, track);
+			static_cast<RailCommandContext *>(ctx)->v = v;
+			if (v != nullptr) FreeTrainTrackReservation(v);
+		}
+	},
+	AddRailInfrastructure,
+	[](void *ctx, uint32_t t, uint8_t tr) {
+		TileIndex tile{t};
+		Track track = static_cast<Track>(tr);
+		UpdateAdjacentLevelCrossingTilesOnLevelCrossingRemoval(tile, GetCrossingRoadAxis(tile));
+
+		if (HasReservedTracks(tile, track)) {
+			Train *v = GetTrainForReservation(tile, track);
+			static_cast<RailCommandContext *>(ctx)->v = v;
+			if (v != nullptr) FreeTrainTrackReservation(v);
+		}
+
+		Owner owner = GetTileOwner(tile);
+		Company::Get(owner)->infrastructure.rail[GetRailType(tile)] -= LEVELCROSSING_TRACKBIT_FACTOR;
+		DirtyCompanyInfrastructureWindows(owner);
+		MakeRoadNormal(tile, GetCrossingRoadBits(tile), GetRoadTypeRoad(tile), GetRoadTypeTram(tile), GetTownIndex(tile), GetRoadOwner(tile, RoadTramType::Road), GetRoadOwner(tile, RoadTramType::Tram));
+		DeleteNewGRFInspectWindow(GrfSpecFeature::RailTypes, tile.base());
+	},
+	[](uint32_t t) {
+		TileIndex tile{t};
+		Slope tileh = GetTileSlope(tile);
+		/* If there is flat water on the lower halftile, convert the tile to shore so the water remains */
+		if (GetRailGroundType(tile) == RailGroundType::HalfTileWater && IsSlopeWithOneCornerRaised(tileh)) {
+			bool docking = IsDockingTile(tile);
+			MakeShore(tile);
+			SetDockingTile(tile, docking);
+		} else {
+			DoClearSquare(tile);
+		}
+		DeleteNewGRFInspectWindow(GrfSpecFeature::RailTypes, tile.base());
+	},
+	[](void *ctx, uint32_t t, uint8_t tr, uint8_t o, bool crossing) {
+		TileIndex tile{t};
+		Track track = static_cast<Track>(tr);
+		Owner owner{o};
 		/* if we got that far, 'owner' variable is set correctly */
 		assert(Company::IsValidID(owner));
 
@@ -754,10 +517,51 @@ CommandCost CmdRemoveSingleRail(DoCommandFlags flags, TileIndex tile, Track trac
 			YapfNotifyTrackLayoutChange(tile, track);
 		}
 
+		Train *v = static_cast<RailCommandContext *>(ctx)->v;
 		if (v != nullptr) TryPathReserve(v, true);
-	}
+	},
+};
 
-	return cost;
+/**
+ * Build a single piece of rail
+ * @param flags operation to perform
+ * @param tile tile  to build on
+ * @param railtype railtype of being built piece (normal, mono, maglev)
+ * @param track track-orientation
+ * @param auto_remove_signals false = error on signal in the way, true = auto remove signals when in the way
+ * @return the cost of this operation or an error
+ */
+CommandCost CmdBuildSingleRail(DoCommandFlags flags, TileIndex tile, RailType railtype, Track track, bool auto_remove_signals)
+{
+	if (!ValParamRailType(railtype) || !ValParamTrackOrientation(track)) return CMD_ERROR;
+
+	/* The checks, the cost and the track changes are in Rust: rust/openrttd/src/command/rail.rs. */
+	RailCommandContext ctx{flags, CommandCost()};
+	RttdBuildRail params{tile.base(), railtype, to_underlying(track), auto_remove_signals, flags.Test(DoCommandFlag::Execute), _current_company == OWNER_DEITY,
+			_settings_game.construction.build_on_slopes, _settings_game.construction.crossing_with_competitor, _price[Price::BuildFoundation].base(),
+			_price[Price::ClearWater].base(), _price[Price::ClearRough].base()};
+	RttdBuildRailHost host = _build_rail_host;
+	host.ctx = &ctx;
+	return RailCommandResult(rttd_cmd_build_single_rail(&params, &host), ctx);
+}
+
+/**
+ * Remove a single piece of track
+ * @param flags operation to perform
+ * @param tile tile to remove track from
+ * @param track rail orientation
+ * @return the cost of this operation or an error
+ */
+CommandCost CmdRemoveSingleRail(DoCommandFlags flags, TileIndex tile, Track track)
+{
+	if (!ValParamTrackOrientation(track)) return CMD_ERROR;
+
+	/* The checks, the cost and the track changes are in Rust: rust/openrttd/src/command/rail.rs. */
+	RailCommandContext ctx{flags, CommandCost()};
+	RttdRemoveRail params{tile.base(), to_underlying(track), flags.Test(DoCommandFlag::Execute), _current_company == OWNER_WATER, flags.Test(DoCommandFlag::Bankrupt)};
+	RttdRemoveRailHost host = _remove_rail_host;
+	host.ctx = &ctx;
+	return RailCommandResult(rttd_cmd_remove_single_rail(&params, &host), ctx);
 }
 
 
@@ -895,46 +699,25 @@ static CommandCost ValidateAutoDrag(Trackdir *trackdir, TileIndex start, TileInd
  */
 static CommandCost CmdRailTrackHelper(DoCommandFlags flags, TileIndex tile, TileIndex end_tile, RailType railtype, Track track, bool remove, bool auto_remove_signals, bool fail_on_obstacle)
 {
-	CommandCost total_cost(ExpensesType::Construction);
-
 	if ((!remove && !ValParamRailType(railtype)) || !ValParamTrackOrientation(track)) return CMD_ERROR;
 	if (end_tile >= Map::Size() || tile >= Map::Size()) return CMD_ERROR;
 
-	Trackdir trackdir = TrackToTrackdir(track);
-
-	CommandCost ret = ValidateAutoDrag(&trackdir, tile, end_tile);
-	if (ret.Failed()) return ret;
-
-	bool had_success = false;
-	CommandCost last_error = CMD_ERROR;
-	for (;;) {
-		ret = remove ? Command<Commands::RemoveRail>::Do(flags, tile, TrackdirToTrack(trackdir)) : Command<Commands::BuildRail>::Do(flags, tile, railtype, TrackdirToTrack(trackdir), auto_remove_signals);
-		if (!remove && !fail_on_obstacle && last_error.GetErrorMessage() == STR_ERROR_ALREADY_BUILT) had_success = true;
-
-		if (ret.Failed()) {
-			last_error = std::move(ret);
-			if (last_error.GetErrorMessage() != STR_ERROR_ALREADY_BUILT && !remove) {
-				if (fail_on_obstacle) return last_error;
-				if (had_success) break; // Keep going if we haven't constructed any rail yet, skipping the start of the drag
-			}
-
-			/* Ownership errors are more important. */
-			if (last_error.GetErrorMessage() == STR_ERROR_OWNED_BY && remove) break;
-		} else {
-			had_success = true;
-			total_cost.AddCost(ret.GetCost());
-		}
-
-		if (tile == end_tile) break;
-
-		tile += ToTileIndexDiff(_trackdelta[trackdir]);
-
-		/* toggle railbit for the non-diagonal tracks */
-		if (!IsDiagonalTrackdir(trackdir)) trackdir = GetOtherTrackdir(trackdir);
-	}
-
-	if (had_success) return total_cost;
-	return last_error;
+	/* The drag is in Rust: rust/openrttd/src/command/rail.rs. */
+	RailCommandContext ctx{flags, CMD_ERROR};
+	ctx.railtype = railtype;
+	ctx.remove = remove;
+	ctx.auto_remove_signals = auto_remove_signals;
+	RttdRailTrack params{tile.base(), end_tile.base(), to_underlying(track), remove, fail_on_obstacle};
+	RttdRailTrackHost host{&ctx, [](void *ctx, uint32_t t, uint8_t tr, int64_t *cost) -> uint8_t {
+		RailCommandContext *c = static_cast<RailCommandContext *>(ctx);
+		CommandCost ret = c->remove ? Command<Commands::RemoveRail>::Do(c->flags, TileIndex{t}, static_cast<Track>(tr)) : Command<Commands::BuildRail>::Do(c->flags, TileIndex{t}, c->railtype, static_cast<Track>(tr), c->auto_remove_signals);
+		*cost = ret.GetCost().base();
+		if (ret.Succeeded()) return 0;
+		uint8_t kind = ret.GetErrorMessage() == STR_ERROR_ALREADY_BUILT ? 1 : ret.GetErrorMessage() == STR_ERROR_OWNED_BY ? 2 : 3;
+		c->error = std::move(ret);
+		return kind;
+	}};
+	return RailCommandResult(rttd_cmd_rail_track(&params, &host), ctx);
 }
 
 /**
@@ -970,6 +753,54 @@ CommandCost CmdRemoveRailroadTrack(DoCommandFlags flags, TileIndex end_tile, Til
 	return CmdRailTrackHelper(flags, start_tile, end_tile, INVALID_RAILTYPE, track, true, false, false);
 }
 
+static const RttdTrainDepotHost _train_depot_host{
+	nullptr,
+	[](void *ctx, uint32_t t) { return RailCheck(ctx, CheckTileOwnership(TileIndex{t})); },
+	[](void *ctx, uint32_t t) { return RailCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+	[](void *ctx, uint32_t t, uint8_t track) { static_cast<RailCommandContext *>(ctx)->v = GetTrainForReservation(TileIndex{t}, static_cast<Track>(track)); },
+	[](void *ctx, uint32_t t, int64_t base, int64_t *total) {
+		CommandCost cost(ExpensesType::Construction, base);
+		cost.AddCost(Command<Commands::LandscapeClear>::Do(static_cast<RailCommandContext *>(ctx)->flags, TileIndex{t}));
+		*total = cost.GetCost().base();
+		return RailCheck(ctx, std::move(cost));
+	},
+	[](void *ctx, uint32_t t) -> uint8_t {
+		TileIndex tile{t};
+		if (IsBridgeAbove(tile)) {
+			int height_diff = GetTileMaxZ(tile) + MINIMAL_DEPOT_BRIDGE_HEIGHT - GetBridgeHeight(GetSouthernBridgeEnd(tile));
+			if (height_diff > 0) {
+				static_cast<RailCommandContext *>(ctx)->error = CommandCostWithParam(STR_ERROR_BRIDGE_TOO_LOW_FOR_TRAIN_DEPOT, height_diff * TILE_HEIGHT_STEP);
+				return 1;
+			}
+		}
+		return Depot::CanAllocateItem() ? 0 : 2;
+	},
+	[](void *ctx) {
+		Train *v = static_cast<RailCommandContext *>(ctx)->v;
+		if (v != nullptr) FreeTrainTrackReservation(v);
+	},
+	[](uint32_t t, uint8_t railtype, uint8_t dir) {
+		TileIndex tile{t};
+		Depot *d = Depot::Create(tile);
+
+		MakeRailDepot(tile, _current_company, d->index, static_cast<DiagDirection>(dir), static_cast<RailType>(railtype));
+		MakeDefaultName(d);
+
+		Company::Get(_current_company)->infrastructure.rail[static_cast<RailType>(railtype)]++;
+		DirtyCompanyInfrastructureWindows(_current_company);
+	},
+	[](void *ctx, uint32_t t, uint8_t dir) {
+		TileIndex tile{t};
+		MarkTileDirtyByTile(tile);
+		AddSideToSignalBuffer(tile, DiagDirection::Invalid, _current_company);
+		YapfNotifyTrackLayoutChange(tile, DiagDirToDiagTrack(static_cast<DiagDirection>(dir)));
+
+		Train *v = static_cast<RailCommandContext *>(ctx)->v;
+		if (v != nullptr) TryPathReserve(v, true);
+	},
+	[](uint8_t rt) { return RailBuildCost(static_cast<RailType>(rt)).base(); },
+};
+
 /**
  * Build a train depot
  * @param flags operation to perform
@@ -983,81 +814,13 @@ CommandCost CmdBuildTrainDepot(DoCommandFlags flags, TileIndex tile, RailType ra
 	/* check railtype and valid direction for depot (0 through 3), 4 in total */
 	if (!ValParamRailType(railtype) || !IsValidDiagDirection(dir)) return CMD_ERROR;
 
-	Slope tileh = GetTileSlope(tile);
-
-	CommandCost cost(ExpensesType::Construction);
-
-	/* Prohibit construction if
-	 * The tile is non-flat AND
-	 * 1) build-on-slopes is disabled
-	 * 2) the tile is steep i.e. spans two height levels
-	 * 3) the exit points in the wrong direction
-	 */
-
-	if (tileh != SLOPE_FLAT) {
-		if (!_settings_game.construction.build_on_slopes) return CommandCost(STR_ERROR_FLAT_LAND_REQUIRED);
-		if (!CanBuildDepotByTileh(dir, tileh)) return CommandCost(STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
-		cost.AddCost(_price[Price::BuildFoundation]);
-	}
-
-	/* Allow the user to rotate the depot instead of having to destroy it and build it again */
-	bool rotate_existing_depot = false;
-	Train *v = nullptr;
-	if (IsRailDepotTile(tile) && railtype == GetRailType(tile)) {
-		CommandCost ret = CheckTileOwnership(tile);
-		if (ret.Failed()) return ret;
-
-		DiagDirection old_dir = GetRailDepotDirection(tile);
-		if (dir == old_dir) return CommandCost();
-
-		ret = EnsureNoVehicleOnGround(tile);
-		if (ret.Failed()) return ret;
-
-		if (HasDepotReservation(tile)) {
-			v = GetTrainForReservation(tile, DiagDirToDiagTrack(old_dir));
-		}
-
-		rotate_existing_depot = true;
-	}
-
-	if (!rotate_existing_depot) {
-		cost.AddCost(Command<Commands::LandscapeClear>::Do(flags, tile));
-		if (cost.Failed()) return cost;
-
-		if (IsBridgeAbove(tile)) {
-			int height_diff = GetTileMaxZ(tile) + MINIMAL_DEPOT_BRIDGE_HEIGHT - GetBridgeHeight(GetSouthernBridgeEnd(tile));
-			if (height_diff > 0) return CommandCostWithParam(STR_ERROR_BRIDGE_TOO_LOW_FOR_TRAIN_DEPOT, height_diff * TILE_HEIGHT_STEP);
-		}
-
-		if (!Depot::CanAllocateItem()) return CMD_ERROR;
-	}
-
-	if (flags.Test(DoCommandFlag::Execute)) {
-		if (v != nullptr) FreeTrainTrackReservation(v);
-
-		if (rotate_existing_depot) {
-			SetDepotReservation(tile, false);
-			SetRailDepotExitDirection(tile, dir);
-		} else {
-			Depot *d = Depot::Create(tile);
-
-			MakeRailDepot(tile, _current_company, d->index, dir, railtype);
-			MakeDefaultName(d);
-
-			Company::Get(_current_company)->infrastructure.rail[railtype]++;
-			DirtyCompanyInfrastructureWindows(_current_company);
-		}
-
-		MarkTileDirtyByTile(tile);
-		AddSideToSignalBuffer(tile, DiagDirection::Invalid, _current_company);
-		YapfNotifyTrackLayoutChange(tile, DiagDirToDiagTrack(dir));
-
-		if (v != nullptr) TryPathReserve(v, true);
-	}
-
-	cost.AddCost(_price[Price::BuildDepotTrain]);
-	cost.AddCost(RailBuildCost(railtype));
-	return cost;
+	/* The checks, the cost and rotating depots are in Rust: rust/openrttd/src/command/rail.rs. */
+	RailCommandContext ctx{flags, CommandCost()};
+	RttdTrainDepot params{tile.base(), railtype, to_underlying(dir), flags.Test(DoCommandFlag::Execute), _settings_game.construction.build_on_slopes,
+			_price[Price::BuildFoundation].base(), _price[Price::BuildDepotTrain].base()};
+	RttdTrainDepotHost host = _train_depot_host;
+	host.ctx = &ctx;
+	return RailCommandResult(rttd_cmd_build_train_depot(&params, &host), ctx);
 }
 
 /**
