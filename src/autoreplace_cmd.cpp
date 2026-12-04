@@ -34,6 +34,8 @@
 
 #include "table/strings.h"
 
+#include "rust/rttd_ffi.h"
+
 #include "safeguards.h"
 
 extern void ChangeVehicleViewports(VehicleID from_index, VehicleID to_index);
@@ -50,7 +52,8 @@ static bool EnginesHaveCargoInCommon(EngineID engine_a, EngineID engine_b)
 {
 	CargoTypes available_cargoes_a = GetUnionOfArticulatedRefitMasks(engine_a, true);
 	CargoTypes available_cargoes_b = GetUnionOfArticulatedRefitMasks(engine_b, true);
-	return available_cargoes_a.None() || available_cargoes_b.None() || available_cargoes_a.Any(available_cargoes_b);
+	/* In Rust: rust/openrttd/src/command/autoreplace.rs. */
+	return rttd_engines_have_cargo_in_common(available_cargoes_a.base(), available_cargoes_b.base());
 }
 
 /**
@@ -64,38 +67,32 @@ bool CheckAutoreplaceValidity(EngineID from, EngineID to, CompanyID company)
 {
 	assert(Engine::IsValidID(from) && Engine::IsValidID(to));
 
-	const Engine *e_from = Engine::Get(from);
-	const Engine *e_to = Engine::Get(to);
-	VehicleType type = e_from->type;
-
-	/* check that the new vehicle type is available to the company and its type is the same as the original one */
-	if (!IsEngineBuildable(to, type, company)) return false;
-
-	switch (type) {
-		case VehicleType::Train: {
-			/* make sure the railtypes are compatible */
-			if (!GetAllCompatibleRailTypes(e_from->VehInfo<RailVehicleInfo>().railtypes).Any(GetAllCompatibleRailTypes(e_to->VehInfo<RailVehicleInfo>().railtypes))) return false;
-
-			/* make sure we do not replace wagons with engines or vice versa */
-			if ((e_from->VehInfo<RailVehicleInfo>().railveh_type == RailVehicleType::Wagon) != (e_to->VehInfo<RailVehicleInfo>().railveh_type == RailVehicleType::Wagon)) return false;
-			break;
+	/* The checks are in Rust: rust/openrttd/src/command/autoreplace.rs. */
+	auto view = [](const Engine *e) {
+		RttdReplaceEngine r{to_underlying(e->type), 0, false, 0, false, false};
+		switch (e->type) {
+			case VehicleType::Train:
+				r.compatible_railtypes = GetAllCompatibleRailTypes(e->VehInfo<RailVehicleInfo>().railtypes).base();
+				r.wagon = e->VehInfo<RailVehicleInfo>().railveh_type == RailVehicleType::Wagon;
+				break;
+			case VehicleType::Road:
+				r.powered_roadtypes = GetRoadTypeInfo(e->VehInfo<RoadVehicleInfo>().roadtype)->powered_roadtypes.base();
+				r.tram = e->info.misc_flags.Test(EngineMiscFlag::RoadIsTram);
+				break;
+			case VehicleType::Aircraft:
+				r.ctol = (e->VehInfo<AircraftVehicleInfo>().subtype & AIR_CTOL) != 0;
+				break;
+			default: break;
 		}
-
-		case VehicleType::Road:
-			/* make sure the roadtypes are compatible */
-			if (!GetRoadTypeInfo(e_from->VehInfo<RoadVehicleInfo>().roadtype)->powered_roadtypes.Any(GetRoadTypeInfo(e_to->VehInfo<RoadVehicleInfo>().roadtype)->powered_roadtypes)) return false;
-
-			/* make sure that we do not replace a tram with a normal road vehicles or vice versa */
-			if (e_from->info.misc_flags.Test(EngineMiscFlag::RoadIsTram) != e_to->info.misc_flags.Test(EngineMiscFlag::RoadIsTram)) return false;
-			break;
-
-		case VehicleType::Aircraft:
-			/* make sure that we do not replace a plane with a helicopter or vice versa */
-			if ((e_from->VehInfo<AircraftVehicleInfo>().subtype & AIR_CTOL) != (e_to->VehInfo<AircraftVehicleInfo>().subtype & AIR_CTOL)) return false;
-			break;
-
-		default: break;
-	}
+		return r;
+	};
+	const Engine *e_from = Engine::Get(from);
+	/* check that the new vehicle type is available to the company and its type is the same as the original one */
+	bool buildable = IsEngineBuildable(to, e_from->type, company);
+	if (!buildable) return false;
+	RttdReplaceEngine a = view(e_from);
+	RttdReplaceEngine b = view(Engine::Get(to));
+	if (!rttd_autoreplace_valid(&a, &b, buildable)) return false;
 
 	/* the engines needs to be able to carry the same cargo */
 	return EnginesHaveCargoInCommon(from, to);
@@ -177,6 +174,19 @@ static void TransferCargo(Vehicle *old_veh, Vehicle *new_head, bool part_of_chai
 }
 
 /**
+ * The orders of a vehicle for the refit checks in Rust.
+ * @param u The vehicle with the orders.
+ * @return The orders.
+ */
+static std::vector<RttdRefitOrder> RustRefitOrders(const Vehicle *u)
+{
+	std::vector<RttdRefitOrder> orders;
+	if (u->orders == nullptr) return orders;
+	for (const Order &o : u->Orders()) orders.push_back({o.IsRefit(), o.IsAutoRefit(), static_cast<uint8_t>(o.GetRefitCargo())});
+	return orders;
+}
+
+/**
  * Tests whether refit orders that applied to v will also apply to the new vehicle type
  * @param v The vehicle to be replaced
  * @param engine_type The type we want to replace with
@@ -188,15 +198,9 @@ static bool VerifyAutoreplaceRefitForOrders(const Vehicle *v, EngineID engine_ty
 	CargoTypes union_refit_mask_b = GetUnionOfArticulatedRefitMasks(engine_type, false);
 
 	const Vehicle *u = (v->type == VehicleType::Train) ? v->First() : v;
-	for (const Order &o : u->Orders()) {
-		if (!o.IsRefit() || o.IsAutoRefit()) continue;
-		CargoType cargo_type = o.GetRefitCargo();
-
-		if (!union_refit_mask_a.Test(cargo_type)) continue;
-		if (!union_refit_mask_b.Test(cargo_type)) return false;
-	}
-
-	return true;
+	/* In Rust: rust/openrttd/src/command/autoreplace.rs. */
+	std::vector<RttdRefitOrder> orders = RustRefitOrders(u);
+	return rttd_verify_refit_orders(orders.data(), static_cast<uint32_t>(orders.size()), union_refit_mask_a.base(), union_refit_mask_b.base());
 }
 
 /**
@@ -210,16 +214,9 @@ static int GetIncompatibleRefitOrderIdForAutoreplace(const Vehicle *v, EngineID 
 	CargoTypes union_refit_mask = GetUnionOfArticulatedRefitMasks(engine_type, false);
 
 	const Vehicle *u = (v->type == VehicleType::Train) ? v->First() : v;
-
-	const OrderList *orders = u->orders;
-	if (orders == nullptr) return -1;
-	for (VehicleOrderID i = 0; i < orders->GetNumOrders(); i++) {
-		const Order *o = orders->GetOrderAt(i);
-		if (!o->IsRefit()) continue;
-		if (!union_refit_mask.Test(o->GetRefitCargo())) return i;
-	}
-
-	return -1;
+	/* In Rust: rust/openrttd/src/command/autoreplace.rs. */
+	std::vector<RttdRefitOrder> orders = RustRefitOrders(u);
+	return rttd_incompatible_refit_order(orders.data(), static_cast<uint32_t>(orders.size()), union_refit_mask.base());
 }
 
 /**
@@ -240,37 +237,26 @@ static CargoType GetNewCargoTypeForReplace(Vehicle *v, EngineID engine_type, boo
 
 	CargoType cargo_type;
 	CargoTypes cargo_mask = GetCargoTypesOfArticulatedVehicle(v, &cargo_type);
-	if (!HasAtMostOneBit(cargo_mask.base())) {
-		CargoTypes new_engine_default_cargoes = GetCargoTypesOfArticulatedParts(engine_type);
-		if ((cargo_mask & new_engine_default_cargoes) == cargo_mask) {
-			return CARGO_NO_REFIT; // engine_type is already a mixed cargo type which matches the incoming vehicle by default, no refit required
-		}
+	CargoTypes default_cargoes = HasAtMostOneBit(cargo_mask.base()) ? CargoTypes{} : GetCargoTypesOfArticulatedParts(engine_type);
 
-		return INVALID_CARGO; // We cannot refit to mixed cargoes in an automated way
+	/* The train of an old vehicle without capacity, for its cargo. */
+	std::vector<RttdChainPart> chain;
+	if (HasAtMostOneBit(cargo_mask.base()) && !IsValidCargoType(cargo_type) && v->type == VehicleType::Train && part_of_chain) {
+		for (const Vehicle *u = v->First(); u != nullptr; u = u->Next()) chain.push_back({u->GetEngine()->CanCarryCargo(), static_cast<uint8_t>(u->cargo_type)});
 	}
 
-	if (!IsValidCargoType(cargo_type)) {
-		if (v->type != VehicleType::Train) return CARGO_NO_REFIT; // If the vehicle does not carry anything at all, every replacement is fine.
-
-		if (!part_of_chain) return CARGO_NO_REFIT;
-
-		/* the old engine didn't have cargo capacity, but the new one does
-		 * now we will figure out what cargo the train is carrying and refit to fit this */
-
-		for (v = v->First(); v != nullptr; v = v->Next()) {
-			if (!v->GetEngine()->CanCarryCargo()) continue;
-			/* Now we found a cargo type being carried on the train and we will see if it is possible to carry to this one */
-			if (available_cargo_types.Test(v->cargo_type)) return v->cargo_type;
-		}
-
-		return CARGO_NO_REFIT; // We failed to find a cargo type on the old vehicle and we will not refit the new one
-	} else {
-		if (!available_cargo_types.Test(cargo_type)) return INVALID_CARGO; // We can't refit the vehicle to carry the cargo we want
-
-		if (part_of_chain && !VerifyAutoreplaceRefitForOrders(v, engine_type)) return INVALID_CARGO; // Some refit orders lose their effect
-
-		return cargo_type;
-	}
+	/* The decision is in Rust: rust/openrttd/src/command/autoreplace.rs. */
+	struct Ctx {
+		const Vehicle *v;
+		EngineID engine_type;
+	} ctx{v, engine_type};
+	RttdNewCargo params{union_mask.base(), available_cargo_types.base(), cargo_mask.base(), static_cast<uint8_t>(cargo_type), default_cargoes.base(),
+			v->type == VehicleType::Train, part_of_chain, chain.data(), static_cast<uint32_t>(chain.size())};
+	RttdNewCargoHost host{&ctx, [](void *c) {
+		Ctx *x = static_cast<Ctx *>(c);
+		return VerifyAutoreplaceRefitForOrders(x->v, x->engine_type);
+	}};
+	return static_cast<CargoType>(rttd_new_cargo_type_for_replace(&params, &host));
 }
 
 /**
@@ -285,29 +271,27 @@ static CommandCost GetNewEngineType(const Vehicle *v, const Company *c, bool alw
 {
 	assert(v->type != VehicleType::Train || !v->IsArticulatedPart());
 
-	e = EngineID::Invalid();
+	bool rear = v->type == VehicleType::Train && Train::From(v)->IsRearDualheaded();
+	const EngineRenew *er = rear ? nullptr : GetEngineRenew(c->index, v->group_id, v->engine_type, true);
 
-	if (v->type == VehicleType::Train && Train::From(v)->IsRearDualheaded()) {
-		/* we build the rear ends of multiheaded trains with the front ones */
-		return CommandCost();
-	}
-
-	const EngineRenew *er = GetEngineRenew(c->index, v->group_id, v->engine_type, true);
-	e = er == nullptr ? EngineID::Invalid() : er->to;
-	bool replace_when_old = er != nullptr && er->replace_when_old;
-
-	if (!always_replace && replace_when_old && !v->NeedsAutorenewing(c, false)) e = EngineID::Invalid();
-
-	/* Autoreplace, if engine is available */
-	if (e != EngineID::Invalid() && IsEngineBuildable(e, v->type, _current_company)) {
-		return CommandCost();
-	}
-
-	/* Autorenew if needed */
-	if (v->NeedsAutorenewing(c)) e = v->engine_type;
-
-	/* Nothing to do or all is fine? */
-	if (e == EngineID::Invalid() || IsEngineBuildable(e, v->type, _current_company)) return CommandCost();
+	/* The decision is in Rust: rust/openrttd/src/command/autoreplace.rs. */
+	struct Ctx {
+		const Vehicle *v;
+		const Company *c;
+	} ctx{v, c};
+	RttdNewEngine params{rear, er == nullptr ? EngineID::Invalid().base() : er->to.base(), er != nullptr && er->replace_when_old, always_replace, v->engine_type.base()};
+	RttdNewEngineHost host{
+		&ctx,
+		[](void *x, bool use_renew_setting) {
+			Ctx *y = static_cast<Ctx *>(x);
+			return y->v->NeedsAutorenewing(y->c, use_renew_setting);
+		},
+		[](void *x, uint16_t engine) { return IsEngineBuildable(EngineID{engine}, static_cast<Ctx *>(x)->v->type, _current_company); },
+	};
+	uint16_t out;
+	bool ok = rttd_new_engine_type(&params, &host, &out);
+	e = EngineID{out};
+	if (ok) return CommandCost();
 
 	/* The engine we need is not available. Report error to user */
 	return CommandCost(STR_ERROR_RAIL_VEHICLE_NOT_AVAILABLE + to_underlying(v->type));
@@ -756,18 +740,20 @@ CommandCost CmdAutoreplaceVehicle(DoCommandFlags flags, VehicleID veh_id)
 	CommandCost ret = CheckOwnership(v->owner);
 	if (ret.Failed()) return ret;
 
-	if (v->vehstatus.Test(VehState::Crashed)) return CMD_ERROR;
-
-	bool free_wagon = false;
+	/* The checks are in Rust: rust/openrttd/src/command/autoreplace.rs. */
+	RttdAutoreplaceVehicle view{v->vehstatus.Test(VehState::Crashed), v->type == VehicleType::Train, false, false, false, false, v->IsPrimaryVehicle(), false, false};
 	if (v->type == VehicleType::Train) {
-		Train *t = Train::From(v);
-		if (t->IsArticulatedPart() || t->IsRearDualheaded()) return CMD_ERROR;
-		free_wagon = !t->IsFrontEngine();
-		if (free_wagon && t->First()->IsFrontEngine()) return CMD_ERROR;
-	} else {
-		if (!v->IsPrimaryVehicle()) return CMD_ERROR;
+		const Train *t = Train::From(v);
+		view.articulated = t->IsArticulatedPart();
+		view.rear_dualheaded = t->IsRearDualheaded();
+		view.front_engine = t->IsFrontEngine();
+		view.first_front_engine = t->First()->IsFrontEngine();
 	}
-	if (!v->IsChainInDepot()) return CMD_ERROR;
+	/* Only asked when the other checks pass, as before. */
+	bool other_checks = !view.crashed && (view.is_train ? !view.articulated && !view.rear_dualheaded && (view.front_engine || !view.first_front_engine) : view.primary);
+	view.chain_in_depot = other_checks && v->IsChainInDepot();
+	if (rttd_autoreplace_checks(&view).status != 0) return CMD_ERROR;
+	bool free_wagon = view.free_wagon;
 
 	const Company *c = Company::Get(_current_company);
 	bool wagon_removal = c->settings.renew_keep_length;
@@ -843,14 +829,22 @@ CommandCost CmdSetAutoReplace(DoCommandFlags flags, GroupID id_g, EngineID old_e
 
 	CommandCost cost;
 
-	if (Group::IsValidID(id_g) ? Group::Get(id_g)->owner != _current_company : !IsAllGroupID(id_g) && !IsDefaultGroupID(id_g)) return CMD_ERROR;
-	if (!Engine::IsValidID(old_engine_type)) return CMD_ERROR;
-	if (Group::IsValidID(id_g) && Group::Get(id_g)->vehicle_type != Engine::Get(old_engine_type)->type) return CMD_ERROR;
+	/* The checks are in Rust: rust/openrttd/src/command/autoreplace.rs. */
+	const Group *g = Group::GetIfValid(id_g);
+	RttdSetAutoReplace params{id_g.base(), g != nullptr, g != nullptr ? g->owner.base() : uint8_t{0}, g != nullptr ? to_underlying(g->vehicle_type) : uint8_t{0}, _current_company.base(),
+			Engine::IsValidID(old_engine_type), Engine::IsValidID(old_engine_type) ? to_underlying(Engine::Get(old_engine_type)->type) : uint8_t{0},
+			new_engine_type.base(), Engine::IsValidID(new_engine_type)};
+	struct Ctx {
+		EngineID old_engine_type;
+		EngineID new_engine_type;
+	} ctx{old_engine_type, new_engine_type};
+	RttdCmdResult res = rttd_set_autoreplace_checks(&params, &ctx, [](void *c) {
+		Ctx *x = static_cast<Ctx *>(c);
+		return CheckAutoreplaceValidity(x->old_engine_type, x->new_engine_type, _current_company);
+	});
+	if (res.status != 0) return CMD_ERROR;
 
 	if (new_engine_type != EngineID::Invalid()) {
-		if (!Engine::IsValidID(new_engine_type)) return CMD_ERROR;
-		if (!CheckAutoreplaceValidity(old_engine_type, new_engine_type, _current_company)) return CMD_ERROR;
-
 		cost = AddEngineReplacement(flags, c->index, id_g, old_engine_type, new_engine_type, when_old);
 	} else {
 		cost = RemoveEngineReplacement(flags, c->index, id_g, old_engine_type);

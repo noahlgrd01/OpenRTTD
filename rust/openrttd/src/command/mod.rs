@@ -11,6 +11,7 @@
 //! the error messages of the command (translated by C++) or the error of a C++ check or sub-command, which C++ keeps
 //! in its command context.
 
+pub mod autoreplace;
 pub mod group;
 pub mod landscape;
 pub mod misc;

@@ -1273,6 +1273,47 @@ function TestAI::GroupExercises()
 	Log("group: delete " + AIGroup.DeleteGroup(g1) + " " + AIGroup.IsValidGroup(g3) + " " + AIGroup.DeleteGroup(ga));
 }
 
+/** Exercise autoreplace and autorenew: rules between engines of each kind, wrong groups and engines. */
+function TestAI::ReplaceExercises()
+{
+	local done = {};
+	local rich = AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 1000000000;
+	foreach (line in lines) {
+		if (line.kind in done) continue;
+		done[line.kind] <- true;
+		local vt = AIEngine.GetVehicleType(line.engine);
+		/* Engines of the same kind with the cargo of the line first, then a few others. */
+		local good = [], bad = [];
+		foreach (e, _ in AIEngineList(vt)) {
+			if (e == line.engine || !AIEngine.IsBuildable(e)) continue;
+			local same = AIEngine.IsWagon(e) == AIEngine.IsWagon(line.engine) && (AIEngine.GetCargoType(e) == line.cargo || AIEngine.CanRefitCargo(e, line.cargo));
+			if (same && good.len() < 4) good.append(e);
+			if (!same && bad.len() < 2) bad.append(e);
+		}
+		foreach (e in bad) good.append(e);
+		foreach (e in good) {
+			local ok = AIGroup.SetAutoReplace(AIGroup.GROUP_ALL, line.engine, e);
+			Log("replace: " + line.kind + " " + line.engine + " -> " + e + " " + ok + " " + AIError.GetLastErrorString());
+			/* Keep the rules only with infinite money, so that the vehicles are replaced at their next depot visit. */
+			if (ok && !rich) AIGroup.StopAutoReplace(AIGroup.GROUP_ALL, line.engine);
+		}
+		if (line.wagon != null) {
+			foreach (e, _ in AIEngineList(vt)) {
+				if (e == line.wagon || !AIEngine.IsBuildable(e) || !AIEngine.IsWagon(e)) continue;
+				Log("replace: wagon " + line.wagon + " -> " + e + " " + AIGroup.SetAutoReplace(AIGroup.GROUP_DEFAULT, line.wagon, e));
+			}
+			AIGroup.StopAutoReplace(AIGroup.GROUP_DEFAULT, line.wagon);
+		}
+	}
+	local ga = AIGroup.CreateGroup(AIVehicle.VT_AIR, AIGroup.GROUP_INVALID);
+	foreach (line in lines) if (line.kind == "bus") {
+		Log("replace: wrong group " + AIGroup.SetAutoReplace(ga, line.engine, line.engine) + " bad engine " + AIGroup.SetAutoReplace(AIGroup.GROUP_ALL, 60000, line.engine) + " stop " + AIGroup.StopAutoReplace(AIGroup.GROUP_ALL, 60000));
+		break;
+	}
+	AIGroup.DeleteGroup(ga);
+	if (rich) Log("replace: renew " + AICompany.SetAutoRenewMonths(-12) + " " + AICompany.SetAutoRenewStatus(true));
+}
+
 function TestAI::TownAction(town, n)
 {
 	if (town == null) return;
@@ -1337,6 +1378,7 @@ function TestAI::Start()
 		if (round == 5) RoadConvertExercises(first);
 		if (round == 6) VehicleExercises();
 		if (round == 6) GroupExercises();
+		if (round == 6) ReplaceExercises();
 		TownAction(round % 2 == 0 ? first : second, round);
 		foreach (line in lines) {
 			if (line.vehicles.len() < line.max && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);

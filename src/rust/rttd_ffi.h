@@ -2347,4 +2347,90 @@ extern "C" {
 	bool rttd_group_flag_valid(uint8_t flag);
 }
 
+/** What autoreplace needs to know of an engine (command::autoreplace::ReplaceEngine). */
+struct RttdReplaceEngine {
+	uint8_t vtype;
+	uint64_t compatible_railtypes;
+	bool wagon;
+	uint64_t powered_roadtypes;
+	bool tram;
+	bool ctol;
+};
+/** An order of a replaced vehicle (command::autoreplace::RefitOrder). */
+struct RttdRefitOrder {
+	bool is_refit;
+	bool is_auto;
+	uint8_t cargo;
+};
+/** A vehicle of the train of a replaced vehicle (command::autoreplace::ChainPart). */
+struct RttdChainPart {
+	bool can_carry;
+	uint8_t cargo_type;
+};
+/** The parameters of the cargo of a replacement (command::autoreplace::NewCargo). */
+struct RttdNewCargo {
+	uint64_t union_mask;
+	uint64_t available;
+	uint64_t cargo_mask;
+	uint8_t cargo_type;
+	uint64_t default_cargoes;
+	bool is_train;
+	bool part_of_chain;
+	const RttdChainPart *chain;
+	uint32_t chain_count;
+};
+/** The C++ part of the cargo of a replacement (command::autoreplace::NewCargoHost). */
+struct RttdNewCargoHost {
+	void *ctx;
+	bool (*verify_orders)(void *ctx);
+};
+/** The parameters of the engine of a replacement (command::autoreplace::NewEngine). */
+struct RttdNewEngine {
+	bool rear_dualheaded;
+	uint16_t renew_to;
+	bool replace_when_old;
+	bool always_replace;
+	uint16_t engine;
+};
+/** The C++ parts of the engine of a replacement (command::autoreplace::NewEngineHost). */
+struct RttdNewEngineHost {
+	void *ctx;
+	bool (*needs_autorenewing)(void *ctx, bool use_renew_setting);
+	bool (*buildable)(void *ctx, uint16_t e);
+};
+/** The vehicle of CmdAutoreplaceVehicle (command::autoreplace::AutoreplaceVehicle). */
+struct RttdAutoreplaceVehicle {
+	bool crashed;
+	bool is_train;
+	bool articulated;
+	bool rear_dualheaded;
+	bool front_engine;
+	bool first_front_engine;
+	bool primary;
+	bool chain_in_depot;
+	bool free_wagon;
+};
+/** The parameters of the checks of CmdSetAutoReplace (command::autoreplace::SetAutoReplace). */
+struct RttdSetAutoReplace {
+	uint16_t group;
+	bool group_valid;
+	uint8_t group_owner;
+	uint8_t group_vtype;
+	uint8_t company;
+	bool old_valid;
+	uint8_t old_vtype;
+	uint16_t new_engine;
+	bool new_valid;
+};
+extern "C" {
+	bool rttd_engines_have_cargo_in_common(uint64_t a, uint64_t b);
+	bool rttd_autoreplace_valid(const RttdReplaceEngine *from, const RttdReplaceEngine *to, bool buildable);
+	bool rttd_verify_refit_orders(const RttdRefitOrder *orders, uint32_t count, uint64_t old_mask, uint64_t new_mask);
+	int32_t rttd_incompatible_refit_order(const RttdRefitOrder *orders, uint32_t count, uint64_t new_mask);
+	uint8_t rttd_new_cargo_type_for_replace(const RttdNewCargo *p, const RttdNewCargoHost *h);
+	bool rttd_new_engine_type(const RttdNewEngine *p, const RttdNewEngineHost *h, uint16_t *out);
+	RttdCmdResult rttd_autoreplace_checks(RttdAutoreplaceVehicle *v);
+	RttdCmdResult rttd_set_autoreplace_checks(const RttdSetAutoReplace *p, void *ctx, bool (*valid_replacement)(void *ctx));
+}
+
 #endif /* RTTD_FFI_H */
