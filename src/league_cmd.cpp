@@ -19,6 +19,8 @@
 #include "window_func.h"
 #include "core/pool_func.hpp"
 
+#include "rust/rttd_ffi.h"
+
 #include "safeguards.h"
 
 /* Indices and memory of the pools are managed by Rust (rust/openrttd/src/objects/opaque.rs). */
@@ -32,16 +34,16 @@ LeagueTablePool _league_table_pool("LeagueTable"); ///< Pool of league tables.
  */
 bool IsValidLink(Link link)
 {
+	bool exists = false;
 	switch (link.type) {
-		case LinkType::None: return (link.target == 0);
-		case LinkType::Tile: return IsValidTile(link.target);
-		case LinkType::Industry: return Industry::IsValidID(link.target);
-		case LinkType::Town: return Town::IsValidID(link.target);
-		case LinkType::Company: return Company::IsValidID(link.target);
-		case LinkType::StoryPage: return StoryPage::IsValidID(link.target);
-		default: return false;
+		case LinkType::Industry: exists = Industry::IsValidID(link.target); break;
+		case LinkType::Town: exists = Town::IsValidID(link.target); break;
+		case LinkType::Company: exists = Company::IsValidID(link.target); break;
+		case LinkType::StoryPage: exists = StoryPage::IsValidID(link.target); break;
+		default: break;
 	}
-	return false;
+	/* In Rust: rust/openrttd/src/command/misc.rs. */
+	return rttd_valid_link(to_underlying(link.type), link.target, exists);
 }
 
 /**

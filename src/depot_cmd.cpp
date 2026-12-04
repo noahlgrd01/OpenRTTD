@@ -20,6 +20,8 @@
 
 #include "table/strings.h"
 
+#include "rust/rttd_ffi.h"
+
 #include "safeguards.h"
 
 /**
@@ -34,6 +36,23 @@ static bool IsUniqueDepotName(const std::string &name)
 	}
 
 	return true;
+}
+
+/**
+ * The checks of a new name in Rust (rust/openrttd/src/command/misc.rs).
+ * @param text The name.
+ * @param max_chars The maximum length in characters, with the terminator.
+ * @param unique Whether the name must be unique: 0 not unique, 1 unique, 2 not needed.
+ * @return The result of the checks.
+ */
+static inline CommandCost RustNameChecks(const std::string &text, uint max_chars, uint8_t unique)
+{
+	RttdCmdResult res = rttd_name_checks(reinterpret_cast<const uint8_t *>(text.data()), text.size(), max_chars, unique);
+	switch (res.status) {
+		case 0: return CommandCost();
+		case 2: return CommandCost(STR_ERROR_NAME_MUST_BE_UNIQUE);
+		default: return CMD_ERROR;
+	}
 }
 
 /**
@@ -53,10 +72,9 @@ CommandCost CmdRenameDepot(DoCommandFlags flags, DepotID depot_id, const std::st
 
 	bool reset = text.empty();
 
-	if (!reset) {
-		if (Utf8StringLength(text) >= MAX_LENGTH_DEPOT_NAME_CHARS) return CMD_ERROR;
-		if (!IsUniqueDepotName(text)) return CommandCost(STR_ERROR_NAME_MUST_BE_UNIQUE);
-	}
+	/* The checks of the name are in Rust: rust/openrttd/src/command/misc.rs. */
+	ret = RustNameChecks(text, MAX_LENGTH_DEPOT_NAME_CHARS, IsUniqueDepotName(text) ? 1 : 0);
+	if (ret.Failed()) return ret;
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		if (reset) {

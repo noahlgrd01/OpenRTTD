@@ -25,6 +25,8 @@
 
 #include "table/strings.h"
 
+#include "rust/rttd_ffi.h"
+
 #include "safeguards.h"
 
 /**
@@ -40,29 +42,12 @@ CommandCost CmdIncreaseLoan(DoCommandFlags flags, LoanCommand cmd, Money amount)
 {
 	Company *c = Company::Get(_current_company);
 	Money max_loan = c->GetMaxLoan();
-	if (c->current_loan >= max_loan) {
-		return CommandCostWithParam(STR_ERROR_MAXIMUM_PERMITTED_LOAN, max_loan);
-	}
 
-	Money loan;
-	switch (cmd) {
-		default: return CMD_ERROR; // Invalid method
-		case LoanCommand::Interval: // Take some extra loan
-			loan = LOAN_INTERVAL;
-			break;
-		case LoanCommand::Max: // Take a loan as big as possible
-			loan = max_loan - c->current_loan;
-			break;
-		case LoanCommand::Amount: // Take the given amount of loan
-			loan = amount;
-			if (loan < LOAN_INTERVAL || c->current_loan + loan > max_loan || loan % LOAN_INTERVAL != 0) return CMD_ERROR;
-			break;
-	}
-
-	/* In case adding the loan triggers the overflow protection of Money,
-	 * we would essentially be losing money as taking and repaying the loan
-	 * immediately would not get us back to the same bank balance anymore. */
-	if (c->money > Money::max() - loan) return CMD_ERROR;
+	/* The amount and the checks are in Rust: rust/openrttd/src/command/misc.rs. */
+	RttdLoanResult res = rttd_increase_loan(c->current_loan.base(), max_loan.base(), c->money.base(), to_underlying(cmd), amount.base());
+	if (res.status == 2) return CommandCostWithParam(STR_ERROR_MAXIMUM_PERMITTED_LOAN, max_loan);
+	if (res.status != 0) return CMD_ERROR;
+	Money loan = res.amount;
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		c->money        += loan;
@@ -86,27 +71,15 @@ CommandCost CmdDecreaseLoan(DoCommandFlags flags, LoanCommand cmd, Money amount)
 {
 	Company *c = Company::Get(_current_company);
 
-	if (c->current_loan == 0) return CommandCost(STR_ERROR_LOAN_ALREADY_REPAID);
-
-	Money loan;
-	switch (cmd) {
-		default: return CMD_ERROR; // Invalid method
-		case LoanCommand::Interval: // Pay back one step
-			loan = std::min(c->current_loan, (Money)LOAN_INTERVAL);
-			break;
-		case LoanCommand::Max: // Pay back as much as possible
-			loan = std::max(std::min(c->current_loan, GetAvailableMoneyForCommand()), (Money)LOAN_INTERVAL);
-			loan -= loan % LOAN_INTERVAL;
-			break;
-		case LoanCommand::Amount: // Repay the given amount of loan
-			loan = amount;
-			if (loan % LOAN_INTERVAL != 0 || loan < LOAN_INTERVAL || loan > c->current_loan) return CMD_ERROR; // Invalid amount to loan
-			break;
+	/* The amount and the checks are in Rust: rust/openrttd/src/command/misc.rs. */
+	RttdLoanResult res = rttd_decrease_loan(c->current_loan.base(), GetAvailableMoneyForCommand().base(), to_underlying(cmd), amount.base());
+	switch (res.status) {
+		case 0: break;
+		case 3: return CommandCost(STR_ERROR_LOAN_ALREADY_REPAID);
+		case 4: return CommandCostWithParam(STR_ERROR_CURRENCY_REQUIRED, Money(res.amount));
+		default: return CMD_ERROR;
 	}
-
-	if (GetAvailableMoneyForCommand() < loan) {
-		return CommandCostWithParam(STR_ERROR_CURRENCY_REQUIRED, loan);
-	}
+	Money loan = res.amount;
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		c->money        -= loan;
@@ -126,18 +99,15 @@ CommandCost CmdDecreaseLoan(DoCommandFlags flags, LoanCommand cmd, Money amount)
 CommandCost CmdSetCompanyMaxLoan(DoCommandFlags flags, CompanyID company, Money amount)
 {
 	if (_current_company != OWNER_DEITY) return CMD_ERROR;
-	if (amount != COMPANY_MAX_LOAN_DEFAULT) {
-		if (amount < 0 || amount > (Money)MAX_LOAN_LIMIT) return CMD_ERROR;
-	}
+	/* The checks and the rounding are in Rust: rust/openrttd/src/command/misc.rs. */
+	RttdLoanResult rounded = rttd_company_max_loan(amount.base());
+	if (rounded.status != 0) return CMD_ERROR;
 
 	Company *c = Company::GetIfValid(company);
 	if (c == nullptr) return CMD_ERROR;
 
 	if (flags.Test(DoCommandFlag::Execute)) {
-		/* Round the amount down to a multiple of LOAN_INTERVAL. */
-		if (amount != COMPANY_MAX_LOAN_DEFAULT) amount -= (int64_t)amount % LOAN_INTERVAL;
-
-		c->max_loan = amount;
+		c->max_loan = rounded.amount;
 		InvalidateCompanyWindows(c);
 	}
 	return CommandCost();
@@ -167,21 +137,8 @@ static void AskUnsafeUnpauseCallback(Window *, bool confirmed)
  */
 CommandCost CmdPause(DoCommandFlags flags, PauseMode mode, bool pause)
 {
-	switch (mode) {
-		case PauseMode::SaveLoad:
-		case PauseMode::Error:
-		case PauseMode::Normal:
-		case PauseMode::GameScript:
-		case PauseMode::LinkGraph:
-			break;
-
-		case PauseMode::Join:
-		case PauseMode::ActiveClients:
-			if (!_networking) return CMD_ERROR;
-			break;
-
-		default: return CMD_ERROR;
-	}
+	/* In Rust: rust/openrttd/src/command/misc.rs. */
+	if (!rttd_pause_mode_valid(to_underlying(mode), _networking)) return CMD_ERROR;
 	if (flags.Test(DoCommandFlag::Execute)) {
 		if (mode == PauseMode::Normal && _pause_mode.Test(PauseMode::Error)) {
 			ShowQuery(

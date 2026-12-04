@@ -1220,6 +1220,10 @@ function TestAI::VehicleExercises()
 			if (ok) AIVehicle.StartStopVehicle(v);
 		}
 	}
+	if (bus != null) {
+		local sign = AISign.BuildSign(bus.a, "Test sign");
+		Log("misc: sign " + AISign.IsValidSign(sign) + " rename " + AISign.SetName(sign, "Renamed sign") + " " + AISign.GetName(sign) + " remove " + AISign.RemoveSign(sign));
+	}
 	/* Refit a vehicle of each kind to every cargo it can carry. */
 	local done = {};
 	foreach (line in lines) {

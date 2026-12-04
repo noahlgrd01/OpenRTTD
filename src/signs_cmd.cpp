@@ -21,7 +21,26 @@
 
 #include "table/strings.h"
 
+#include "rust/rttd_ffi.h"
+
 #include "safeguards.h"
+
+/**
+ * The checks of a new name in Rust (rust/openrttd/src/command/misc.rs).
+ * @param text The name.
+ * @param max_chars The maximum length in characters, with the terminator.
+ * @param unique Whether the name must be unique: 0 not unique, 1 unique, 2 not needed.
+ * @return The result of the checks.
+ */
+static inline CommandCost RustNameChecks(const std::string &text, uint max_chars, uint8_t unique)
+{
+	RttdCmdResult res = rttd_name_checks(reinterpret_cast<const uint8_t *>(text.data()), text.size(), max_chars, unique);
+	switch (res.status) {
+		case 0: return CommandCost();
+		case 2: return CommandCost(STR_ERROR_NAME_MUST_BE_UNIQUE);
+		default: return CMD_ERROR;
+	}
+}
 
 /**
  * Place a sign at the given coordinates. Ownership of sign has
@@ -37,8 +56,8 @@ std::tuple<CommandCost, SignID> CmdPlaceSign(DoCommandFlags flags, TileIndex til
 	/* Try to locate a new sign */
 	if (!Sign::CanAllocateItem()) return { CommandCost(STR_ERROR_TOO_MANY_SIGNS), SignID::Invalid() };
 
-	/* Check sign text length if any */
-	if (Utf8StringLength(text) >= MAX_LENGTH_SIGN_NAME_CHARS) return { CMD_ERROR, SignID::Invalid() };
+	/* Check sign text length if any; in Rust: rust/openrttd/src/command/misc.rs. */
+	if (RustNameChecks(text, MAX_LENGTH_SIGN_NAME_CHARS, 2).Failed()) return { CMD_ERROR, SignID::Invalid() };
 
 	/* When we execute, really make the sign */
 	if (flags.Test(DoCommandFlag::Execute)) {
@@ -73,7 +92,7 @@ CommandCost CmdRenameSign(DoCommandFlags flags, SignID sign_id, const std::strin
 
 	/* Rename the signs when empty, otherwise remove it */
 	if (!text.empty()) {
-		if (Utf8StringLength(text) >= MAX_LENGTH_SIGN_NAME_CHARS) return CMD_ERROR;
+		if (RustNameChecks(text, MAX_LENGTH_SIGN_NAME_CHARS, 2).Failed()) return CMD_ERROR;
 
 		if (flags.Test(DoCommandFlag::Execute)) {
 			/* Assign the new one */

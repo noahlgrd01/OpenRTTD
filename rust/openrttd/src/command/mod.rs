@@ -12,6 +12,7 @@
 //! in its command context.
 
 pub mod landscape;
+pub mod misc;
 pub mod object;
 pub mod rail;
 pub mod road;

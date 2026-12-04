@@ -2293,4 +2293,18 @@ extern "C" {
 	RttdCmdResult rttd_mass_command(uint8_t kind, const bool *eligible, uint32_t count, bool execute, const RttdMassHost *h);
 }
 
+/** The result of a loan command (command::misc::LoanResult). */
+struct RttdLoanResult {
+	uint8_t status;
+	int64_t amount;
+};
+extern "C" {
+	RttdLoanResult rttd_increase_loan(int64_t current, int64_t max_loan, int64_t money, uint8_t cmd, int64_t amount);
+	RttdLoanResult rttd_decrease_loan(int64_t current, int64_t available, uint8_t cmd, int64_t amount);
+	RttdLoanResult rttd_company_max_loan(int64_t amount);
+	bool rttd_pause_mode_valid(uint8_t mode, bool networking);
+	RttdCmdResult rttd_name_checks(const uint8_t *name, size_t len, uint32_t max_chars, uint8_t unique);
+	bool rttd_valid_link(uint8_t link_type, uint32_t target, bool exists);
+}
+
 #endif /* RTTD_FFI_H */
