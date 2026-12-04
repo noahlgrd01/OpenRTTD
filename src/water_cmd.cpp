@@ -87,6 +87,239 @@ void ClearNeighbourNonFloodingStates(TileIndex tile)
 	}
 }
 
+/** The context of a water command in Rust: its flags, and the error of a failed check or sub-command. */
+struct WaterCommandContext {
+	DoCommandFlags flags; ///< The command flags.
+	CommandCost error; ///< The error of the failed check or sub-command.
+};
+
+/** The error messages of command::water. */
+static const StringID _water_errors[] = {
+	INVALID_STRING_ID, STR_ERROR_MUST_BE_BUILT_ON_WATER, STR_ERROR_SITE_UNSUITABLE, STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION,
+	STR_ERROR_TOO_CLOSE_TO_EDGE_OF_MAP, STR_ERROR_FLAT_LAND_REQUIRED, STR_ERROR_ALREADY_BUILT, STR_ERROR_CAN_T_BUILD_ON_WATER,
+	STR_ERROR_BUILDING_MUST_BE_DEMOLISHED,
+};
+
+/**
+ * Keep the error of a failed check or sub-command in the context.
+ * @param ctx The WaterCommandContext.
+ * @param ret The result of the check.
+ * @return Whether the check succeeded.
+ */
+static bool WaterCheck(void *ctx, CommandCost &&ret)
+{
+	if (ret.Succeeded()) return true;
+	static_cast<WaterCommandContext *>(ctx)->error = std::move(ret);
+	return false;
+}
+
+/**
+ * The CommandCost of a water command in Rust.
+ * @param res The result of the command.
+ * @param ctx Its context.
+ * @return The cost or the error.
+ */
+static CommandCost WaterCommandResult(const RttdCmdResult &res, WaterCommandContext &ctx)
+{
+	switch (res.status) {
+		case 0: return CommandCost(ExpensesType::Construction, res.cost);
+		case 1: return std::move(ctx.error);
+		case 2: return CommandCost(_water_errors[res.error]);
+		default: return CMD_ERROR;
+	}
+}
+
+static const RttdWaterHost _water_host{
+	nullptr,
+	[](uint32_t t) { return HasTileWaterGround(TileIndex{t}); },
+	[](void *ctx, uint32_t t) { return WaterCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+	[](void *ctx, uint32_t t) { return WaterCheck(ctx, CheckTileOwnership(TileIndex{t})); },
+	[](void *ctx, uint32_t t, bool auto_, int64_t *cost) {
+		DoCommandFlags flags = static_cast<WaterCommandContext *>(ctx)->flags;
+		if (auto_) flags.Set(DoCommandFlag::Auto);
+		CommandCost ret = Command<Commands::LandscapeClear>::Do(flags, TileIndex{t});
+		*cost = ret.GetCost().base();
+		return WaterCheck(ctx, std::move(ret));
+	},
+	[](void *ctx, bool lock, int32_t levels) {
+		static_cast<WaterCommandContext *>(ctx)->error = CommandCostWithParam(lock ? STR_ERROR_BRIDGE_TOO_LOW_FOR_LOCK : STR_ERROR_BRIDGE_TOO_LOW_FOR_SHIP_DEPOT, levels * TILE_HEIGHT_STEP);
+	},
+	[]() { return Depot::CanAllocateItem(); },
+	[](void *, uint32_t t1, uint32_t t2, uint8_t a, uint8_t wc1, uint8_t wc2, uint32_t water) {
+		TileIndex tile{t1};
+		TileIndex tile2{t2};
+		Axis axis = static_cast<Axis>(a);
+		Depot *depot = Depot::Create(tile);
+
+		Company::Get(_current_company)->infrastructure.water += water;
+		DirtyCompanyInfrastructureWindows(_current_company);
+
+		MakeShipDepot(tile,  _current_company, depot->index, DepotPart::North, axis, static_cast<WaterClass>(wc1));
+		MakeShipDepot(tile2, _current_company, depot->index, DepotPart::South, axis, static_cast<WaterClass>(wc2));
+		CheckForDockingTile(tile);
+		CheckForDockingTile(tile2);
+		MarkTileDirtyByTile(tile);
+		MarkTileDirtyByTile(tile2);
+		MakeDefaultName(depot);
+	},
+	[](void *, uint32_t t, uint8_t d, uint8_t wc_lower, uint8_t wc_upper, uint8_t wc_middle, uint32_t water) {
+		TileIndex tile{t};
+		DiagDirection dir = static_cast<DiagDirection>(d);
+		TileIndexDiff delta = TileOffsByDiagDir(dir);
+		/* Update company infrastructure counts. */
+		Company *c = Company::GetIfValid(_current_company);
+		if (c != nullptr) {
+			c->infrastructure.water += water;
+			DirtyCompanyInfrastructureWindows(_current_company);
+		}
+
+		MakeLock(tile, _current_company, dir, static_cast<WaterClass>(wc_lower), static_cast<WaterClass>(wc_upper), static_cast<WaterClass>(wc_middle));
+		CheckForDockingTile(tile - delta);
+		CheckForDockingTile(tile + delta);
+		MarkTileDirtyByTile(tile);
+		MarkTileDirtyByTile(tile - delta);
+		MarkTileDirtyByTile(tile + delta);
+		MarkCanalsAndRiversAroundDirty(tile - delta);
+		MarkCanalsAndRiversAroundDirty(tile + delta);
+		InvalidateWaterRegion(tile - delta);
+		InvalidateWaterRegion(tile + delta);
+	},
+	[](void *, uint32_t t, uint8_t wc) {
+		TileIndex current_tile{t};
+		if (IsTileType(current_tile, TileType::Water) && IsCanal(current_tile)) {
+			Owner owner = GetTileOwner(current_tile);
+			if (Company::IsValidID(owner)) {
+				Company::Get(owner)->infrastructure.water--;
+				DirtyCompanyInfrastructureWindows(owner);
+			}
+		}
+
+		switch (static_cast<WaterClass>(wc)) {
+			case WaterClass::River:
+				MakeRiver(current_tile, Random());
+				if (_game_mode == GameMode::Editor) {
+					/* Remove desert directly around the river tile. */
+					for (auto t : SpiralTileSequence(current_tile, RIVER_OFFSET_DESERT_DISTANCE)) {
+						if (GetTropicZone(t) == TropicZone::Desert) SetTropicZone(t, TropicZone::Normal);
+					}
+				}
+				break;
+
+			case WaterClass::Sea:
+				if (TileHeight(current_tile) == 0) {
+					MakeSea(current_tile);
+					break;
+				}
+				[[fallthrough]];
+
+			default:
+				MakeCanal(current_tile, _current_company, Random());
+				if (Company::IsValidID(_current_company)) {
+					Company::Get(_current_company)->infrastructure.water++;
+					DirtyCompanyInfrastructureWindows(_current_company);
+				}
+				break;
+		}
+		MarkTileDirtyByTile(current_tile);
+		MarkCanalsAndRiversAroundDirty(current_tile);
+		CheckForDockingTile(current_tile);
+	},
+	[](void *, uint32_t t, uint8_t d) {
+		TileIndex tile{t};
+		TileIndexDiff delta = TileOffsByDiagDir(static_cast<DiagDirection>(d));
+		/* Remove middle part from company infrastructure count. */
+		Company *c = Company::GetIfValid(GetTileOwner(tile));
+		if (c != nullptr) {
+			c->infrastructure.water -= 3 * LOCK_DEPOT_TILE_FACTOR; // three parts of the lock.
+			DirtyCompanyInfrastructureWindows(c->index);
+		}
+
+		if (GetWaterClass(tile) == WaterClass::River) {
+			MakeRiver(tile, Random());
+		} else {
+			DoClearSquare(tile);
+			ClearNeighbourNonFloodingStates(tile);
+		}
+		MakeWaterKeepingClass(tile + delta, GetTileOwner(tile + delta));
+		MakeWaterKeepingClass(tile - delta, GetTileOwner(tile - delta));
+		MarkCanalsAndRiversAroundDirty(tile);
+		MarkCanalsAndRiversAroundDirty(tile - delta);
+		MarkCanalsAndRiversAroundDirty(tile + delta);
+	},
+	[](void *ctx, uint32_t t, uint32_t t2) {
+		TileIndex tile{t};
+		TileIndex tile2{t2};
+		bool do_clear = static_cast<WaterCommandContext *>(ctx)->flags.Test(DoCommandFlag::ForceClearTile);
+		delete Depot::GetByTile(tile);
+
+		Company *c = Company::GetIfValid(GetTileOwner(tile));
+		if (c != nullptr) {
+			c->infrastructure.water -= 2 * LOCK_DEPOT_TILE_FACTOR;
+			if (do_clear && GetWaterClass(tile) == WaterClass::Canal) c->infrastructure.water--;
+			DirtyCompanyInfrastructureWindows(c->index);
+		}
+
+		if (!do_clear) MakeWaterKeepingClass(tile,  GetTileOwner(tile));
+		MakeWaterKeepingClass(tile2, GetTileOwner(tile2));
+	},
+	[](void *ctx, uint32_t t) {
+		TileIndex tile{t};
+		Owner owner = GetTileOwner(tile);
+		if (IsCanal(tile) && Company::IsValidID(owner)) {
+			Company::Get(owner)->infrastructure.water--;
+			DirtyCompanyInfrastructureWindows(owner);
+		}
+
+		/* Handle local authority impact */
+		if (IsRiver(tile)) {
+			if (Company::IsValidID(_current_company)) {
+				Town *town = ClosestTownFromTile(tile, _settings_game.economy.dist_local_authority);
+				if (town != nullptr) ChangeTownRating(town, RATING_WATER_RIVER_DOWN_STEP, RATING_WATER_MINIMUM, static_cast<WaterCommandContext *>(ctx)->flags);
+			}
+		}
+
+		DoClearSquare(tile);
+		MarkCanalsAndRiversAroundDirty(tile);
+		ClearNeighbourNonFloodingStates(tile);
+	},
+	[](uint32_t t) {
+		TileIndex tile{t};
+		DoClearSquare(tile);
+		MarkCanalsAndRiversAroundDirty(tile);
+		ClearNeighbourNonFloodingStates(tile);
+	},
+};
+
+/**
+ * The parameters of a water command in Rust.
+ * @param flags The command flags.
+ * @param tile The tile of the command.
+ * @return The parameters.
+ */
+static RttdWaterCmd MakeWaterParams(DoCommandFlags flags, TileIndex tile)
+{
+	return RttdWaterCmd{tile.base(), 0, 0, nullptr, 0, flags.Test(DoCommandFlag::Execute), flags.Test(DoCommandFlag::Auto),
+			flags.Test(DoCommandFlag::NoWater), flags.Test(DoCommandFlag::Bankrupt), _current_company.base(), _game_mode == GameMode::Editor,
+			_settings_game.construction.freeform_edges, _price[Price::BuildDepotShip].base(), _price[Price::BuildCanal].base(),
+			_price[Price::BuildLock].base(), _price[Price::ClearCanal].base(), _price[Price::ClearWater].base(), _price[Price::ClearRough].base(),
+			_price[Price::ClearLock].base(), _price[Price::ClearDepotShip].base()};
+}
+
+/**
+ * Run a water command in Rust.
+ * @param flags The command flags.
+ * @param params Its parameters.
+ * @param cmd The command.
+ * @return The cost or the error.
+ */
+static CommandCost RunWaterCommand(DoCommandFlags flags, const RttdWaterCmd &params, RttdCmdResult (*cmd)(const RttdWaterCmd *, const RttdWaterHost *))
+{
+	WaterCommandContext ctx{flags, CommandCost()};
+	RttdWaterHost host = _water_host;
+	host.ctx = &ctx;
+	return WaterCommandResult(cmd(&params, &host), ctx);
+}
+
 /**
  * Build a ship depot.
  * @param flags type of operation
@@ -97,66 +330,11 @@ void ClearNeighbourNonFloodingStates(TileIndex tile)
 CommandCost CmdBuildShipDepot(DoCommandFlags flags, TileIndex tile, Axis axis)
 {
 	if (!IsValidAxis(axis)) return CMD_ERROR;
-	TileIndex tile2 = tile + TileOffsByAxis(axis);
 
-	if (!HasTileWaterGround(tile) || !HasTileWaterGround(tile2)) {
-		return CommandCost(STR_ERROR_MUST_BE_BUILT_ON_WATER);
-	}
-
-	for (Tile t : {tile, tile2}) {
-		if (IsBridgeAbove(t)) {
-			int height_diff = GetTileMaxZ(t) + MINIMAL_DEPOT_BRIDGE_HEIGHT - GetBridgeHeight(GetSouthernBridgeEnd(t));
-			if (height_diff > 0) return CommandCostWithParam(STR_ERROR_BRIDGE_TOO_LOW_FOR_SHIP_DEPOT, height_diff * TILE_HEIGHT_STEP);
-		}
-	}
-
-	if (!IsTileFlat(tile) || !IsTileFlat(tile2)) {
-		/* Prevent depots on rapids */
-		return CommandCost(STR_ERROR_SITE_UNSUITABLE);
-	}
-
-	if (!Depot::CanAllocateItem()) return CMD_ERROR;
-
-	WaterClass wc1 = GetWaterClass(tile);
-	WaterClass wc2 = GetWaterClass(tile2);
-	CommandCost cost = CommandCost(ExpensesType::Construction, _price[Price::BuildDepotShip]);
-
-	bool add_cost = !IsWaterTile(tile);
-	CommandCost ret = Command<Commands::LandscapeClear>::Do(flags | DoCommandFlag::Auto, tile);
-	if (ret.Failed()) return ret;
-	if (add_cost) {
-		cost.AddCost(ret.GetCost());
-	}
-	add_cost = !IsWaterTile(tile2);
-	ret = Command<Commands::LandscapeClear>::Do(flags | DoCommandFlag::Auto, tile2);
-	if (ret.Failed()) return ret;
-	if (add_cost) {
-		cost.AddCost(ret.GetCost());
-	}
-
-	if (flags.Test(DoCommandFlag::Execute)) {
-		Depot *depot = Depot::Create(tile);
-
-		uint new_water_infra = 2 * LOCK_DEPOT_TILE_FACTOR;
-		/* Update infrastructure counts after the tile clears earlier.
-		 * Clearing object tiles may result in water tiles which are already accounted for in the water infrastructure total.
-		 * See: MakeWaterKeepingClass() */
-		if (wc1 == WaterClass::Canal && !(HasTileWaterClass(tile) && GetWaterClass(tile) == WaterClass::Canal && IsTileOwner(tile, _current_company))) new_water_infra++;
-		if (wc2 == WaterClass::Canal && !(HasTileWaterClass(tile2) && GetWaterClass(tile2) == WaterClass::Canal && IsTileOwner(tile2, _current_company))) new_water_infra++;
-
-		Company::Get(_current_company)->infrastructure.water += new_water_infra;
-		DirtyCompanyInfrastructureWindows(_current_company);
-
-		MakeShipDepot(tile,  _current_company, depot->index, DepotPart::North, axis, wc1);
-		MakeShipDepot(tile2, _current_company, depot->index, DepotPart::South, axis, wc2);
-		CheckForDockingTile(tile);
-		CheckForDockingTile(tile2);
-		MarkTileDirtyByTile(tile);
-		MarkTileDirtyByTile(tile2);
-		MakeDefaultName(depot);
-	}
-
-	return cost;
+	/* The checks and the costs are in Rust: rust/openrttd/src/command/water.rs. */
+	RttdWaterCmd params = MakeWaterParams(flags, tile);
+	params.axis = to_underlying(axis);
+	return RunWaterCommand(flags, params, rttd_cmd_build_ship_depot);
 }
 
 /**
@@ -262,41 +440,6 @@ void MakeWaterKeepingClass(TileIndex tile, Owner o)
 	MarkTileDirtyByTile(tile);
 }
 
-static CommandCost RemoveShipDepot(TileIndex tile, DoCommandFlags flags)
-{
-	if (!IsShipDepot(tile)) return CMD_ERROR;
-
-	CommandCost ret = CheckTileOwnership(tile);
-	if (ret.Failed()) return ret;
-
-	TileIndex tile2 = GetOtherShipDepotTile(tile);
-
-	/* do not check for ship on tile when company goes bankrupt */
-	if (!flags.Test(DoCommandFlag::Bankrupt)) {
-		ret = EnsureNoVehicleOnGround(tile);
-		if (ret.Succeeded()) ret = EnsureNoVehicleOnGround(tile2);
-		if (ret.Failed()) return ret;
-	}
-
-	bool do_clear = flags.Test(DoCommandFlag::ForceClearTile);
-
-	if (flags.Test(DoCommandFlag::Execute)) {
-		delete Depot::GetByTile(tile);
-
-		Company *c = Company::GetIfValid(GetTileOwner(tile));
-		if (c != nullptr) {
-			c->infrastructure.water -= 2 * LOCK_DEPOT_TILE_FACTOR;
-			if (do_clear && GetWaterClass(tile) == WaterClass::Canal) c->infrastructure.water--;
-			DirtyCompanyInfrastructureWindows(c->index);
-		}
-
-		if (!do_clear) MakeWaterKeepingClass(tile,  GetTileOwner(tile));
-		MakeWaterKeepingClass(tile2, GetTileOwner(tile2));
-	}
-
-	return CommandCost(ExpensesType::Construction, _price[Price::ClearDepotShip]);
-}
-
 /**
  * Get the minimal height required for a bridge above a lock part.
  * @param lock_part the lock part.
@@ -314,151 +457,14 @@ static uint8_t GetLockPartMinimalBridgeHeight(LockPart lock_part)
 
 /**
  * Builds a lock.
- * @param tile Central tile of the lock.
- * @param dir Uphill direction.
- * @param flags Operation to perform.
- * @return The cost in case of success, or an error code if it failed.
- */
-static CommandCost DoBuildLock(TileIndex tile, DiagDirection dir, DoCommandFlags flags)
-{
-	CommandCost cost(ExpensesType::Construction);
-
-	TileIndexDiff delta = TileOffsByDiagDir(dir);
-	CommandCost ret = EnsureNoVehicleOnGround(tile);
-	if (ret.Succeeded()) ret = EnsureNoVehicleOnGround(tile + delta);
-	if (ret.Succeeded()) ret = EnsureNoVehicleOnGround(tile - delta);
-	if (ret.Failed()) return ret;
-
-	/* middle tile */
-	WaterClass wc_middle = HasTileWaterGround(tile) ? GetWaterClass(tile) : WaterClass::Canal;
-	ret = Command<Commands::LandscapeClear>::Do(flags, tile);
-	if (ret.Failed()) return ret;
-	cost.AddCost(ret.GetCost());
-
-	/* lower tile */
-	if (!IsWaterTile(tile - delta)) {
-		ret = Command<Commands::LandscapeClear>::Do(flags, tile - delta);
-		if (ret.Failed()) return ret;
-		cost.AddCost(ret.GetCost());
-		cost.AddCost(_price[Price::BuildCanal]);
-	}
-	if (!IsTileFlat(tile - delta)) {
-		return CommandCost(STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
-	}
-	WaterClass wc_lower = IsWaterTile(tile - delta) ? GetWaterClass(tile - delta) : WaterClass::Canal;
-
-	/* upper tile */
-	if (!IsWaterTile(tile + delta)) {
-		ret = Command<Commands::LandscapeClear>::Do(flags, tile + delta);
-		if (ret.Failed()) return ret;
-		cost.AddCost(ret.GetCost());
-		cost.AddCost(_price[Price::BuildCanal]);
-	}
-	if (!IsTileFlat(tile + delta)) {
-		return CommandCost(STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
-	}
-	WaterClass wc_upper = IsWaterTile(tile + delta) ? GetWaterClass(tile + delta) : WaterClass::Canal;
-
-	for (LockPart lock_part = LockPart::Middle; TileIndex t : {tile, tile - delta, tile + delta}) {
-		if (IsBridgeAbove(t)) {
-			int height_diff = GetTileMaxZ(tile) + GetLockPartMinimalBridgeHeight(lock_part) - GetBridgeHeight(GetSouthernBridgeEnd(t));
-			if (height_diff > 0) return CommandCostWithParam(STR_ERROR_BRIDGE_TOO_LOW_FOR_LOCK, height_diff * TILE_HEIGHT_STEP);
-		}
-		++lock_part;
-	}
-
-	if (flags.Test(DoCommandFlag::Execute)) {
-		/* Update company infrastructure counts. */
-		Company *c = Company::GetIfValid(_current_company);
-		if (c != nullptr) {
-			/* Counts for the water. */
-			if (!IsWaterTile(tile - delta)) c->infrastructure.water++;
-			if (!IsWaterTile(tile + delta)) c->infrastructure.water++;
-			/* Count for the lock itself. */
-			c->infrastructure.water += 3 * LOCK_DEPOT_TILE_FACTOR; // Lock is three tiles.
-			DirtyCompanyInfrastructureWindows(_current_company);
-		}
-
-		MakeLock(tile, _current_company, dir, wc_lower, wc_upper, wc_middle);
-		CheckForDockingTile(tile - delta);
-		CheckForDockingTile(tile + delta);
-		MarkTileDirtyByTile(tile);
-		MarkTileDirtyByTile(tile - delta);
-		MarkTileDirtyByTile(tile + delta);
-		MarkCanalsAndRiversAroundDirty(tile - delta);
-		MarkCanalsAndRiversAroundDirty(tile + delta);
-		InvalidateWaterRegion(tile - delta);
-		InvalidateWaterRegion(tile + delta);
-	}
-	cost.AddCost(_price[Price::BuildLock]);
-
-	return cost;
-}
-
-/**
- * Remove a lock.
- * @param tile Central tile of the lock.
- * @param flags Operation to perform.
- * @return The cost in case of success, or an error code if it failed.
- */
-static CommandCost RemoveLock(TileIndex tile, DoCommandFlags flags)
-{
-	if (GetTileOwner(tile) != OWNER_NONE) {
-		CommandCost ret = CheckTileOwnership(tile);
-		if (ret.Failed()) return ret;
-	}
-
-	TileIndexDiff delta = TileOffsByDiagDir(GetLockDirection(tile));
-
-	/* make sure no vehicle is on the tile. */
-	CommandCost ret = EnsureNoVehicleOnGround(tile);
-	if (ret.Succeeded()) ret = EnsureNoVehicleOnGround(tile + delta);
-	if (ret.Succeeded()) ret = EnsureNoVehicleOnGround(tile - delta);
-	if (ret.Failed()) return ret;
-
-	if (flags.Test(DoCommandFlag::Execute)) {
-		/* Remove middle part from company infrastructure count. */
-		Company *c = Company::GetIfValid(GetTileOwner(tile));
-		if (c != nullptr) {
-			c->infrastructure.water -= 3 * LOCK_DEPOT_TILE_FACTOR; // three parts of the lock.
-			DirtyCompanyInfrastructureWindows(c->index);
-		}
-
-		if (GetWaterClass(tile) == WaterClass::River) {
-			MakeRiver(tile, Random());
-		} else {
-			DoClearSquare(tile);
-			ClearNeighbourNonFloodingStates(tile);
-		}
-		MakeWaterKeepingClass(tile + delta, GetTileOwner(tile + delta));
-		MakeWaterKeepingClass(tile - delta, GetTileOwner(tile - delta));
-		MarkCanalsAndRiversAroundDirty(tile);
-		MarkCanalsAndRiversAroundDirty(tile - delta);
-		MarkCanalsAndRiversAroundDirty(tile + delta);
-	}
-
-	return CommandCost(ExpensesType::Construction, _price[Price::ClearLock]);
-}
-
-/**
- * Builds a lock.
  * @param flags type of operation
  * @param tile tile where to place the lock
  * @return the cost of this operation or an error
  */
 CommandCost CmdBuildLock(DoCommandFlags flags, TileIndex tile)
 {
-	DiagDirection dir = GetInclinedSlopeDirection(GetTileSlope(tile));
-	if (dir == DiagDirection::Invalid) return CommandCost(STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
-
-	TileIndex lower_tile = TileAddByDiagDir(tile, ReverseDiagDir(dir));
-
-	/* If freeform edges are disabled, don't allow building on edge tiles. */
-	if (!_settings_game.construction.freeform_edges && (!IsInsideMM(TileX(lower_tile), 1, Map::MaxX() - 1) || !IsInsideMM(TileY(lower_tile), 1, Map::MaxY() - 1))) {
-		return CommandCost(STR_ERROR_TOO_CLOSE_TO_EDGE_OF_MAP);
-	}
-
-	return DoBuildLock(tile, dir, flags);
+	/* In Rust: rust/openrttd/src/command/water.rs. */
+	return RunWaterCommand(flags, MakeWaterParams(flags, tile), rttd_cmd_build_lock);
 }
 
 /**
@@ -492,165 +498,22 @@ CommandCost CmdBuildCanal(DoCommandFlags flags, TileIndex tile, TileIndex start_
 	/* Outside of the editor you can only build canals, not oceans */
 	if (wc != WaterClass::Canal && _game_mode != GameMode::Editor) return CMD_ERROR;
 
-	CommandCost cost(ExpensesType::Construction);
-
-	for (TileIndex current_tile : CreateOrthoDiagonalArea(tile, start_tile, diagonal)) {
-		CommandCost ret;
-
-		Slope slope = GetTileSlope(current_tile);
-		if (slope != SLOPE_FLAT && (wc != WaterClass::River || !IsInclinedSlope(slope))) {
-			return CommandCost(STR_ERROR_FLAT_LAND_REQUIRED);
-		}
-
-		bool water = IsWaterTile(current_tile);
-
-		/* Outside the editor, prevent building canals over your own or OWNER_NONE owned canals */
-		if (water && IsCanal(current_tile) && _game_mode != GameMode::Editor && (IsTileOwner(current_tile, _current_company) || IsTileOwner(current_tile, OWNER_NONE))) continue;
-
-		ret = Command<Commands::LandscapeClear>::Do(flags, current_tile);
-		if (ret.Failed()) return ret;
-
-		if (!water) cost.AddCost(ret.GetCost());
-
-		if (flags.Test(DoCommandFlag::Execute)) {
-			if (IsTileType(current_tile, TileType::Water) && IsCanal(current_tile)) {
-				Owner owner = GetTileOwner(current_tile);
-				if (Company::IsValidID(owner)) {
-					Company::Get(owner)->infrastructure.water--;
-					DirtyCompanyInfrastructureWindows(owner);
-				}
-			}
-
-			switch (wc) {
-				case WaterClass::River:
-					MakeRiver(current_tile, Random());
-					if (_game_mode == GameMode::Editor) {
-						/* Remove desert directly around the river tile. */
-						for (auto t : SpiralTileSequence(current_tile, RIVER_OFFSET_DESERT_DISTANCE)) {
-							if (GetTropicZone(t) == TropicZone::Desert) SetTropicZone(t, TropicZone::Normal);
-						}
-					}
-					break;
-
-				case WaterClass::Sea:
-					if (TileHeight(current_tile) == 0) {
-						MakeSea(current_tile);
-						break;
-					}
-					[[fallthrough]];
-
-				default:
-					MakeCanal(current_tile, _current_company, Random());
-					if (Company::IsValidID(_current_company)) {
-						Company::Get(_current_company)->infrastructure.water++;
-						DirtyCompanyInfrastructureWindows(_current_company);
-					}
-					break;
-			}
-			MarkTileDirtyByTile(current_tile);
-			MarkCanalsAndRiversAroundDirty(current_tile);
-			CheckForDockingTile(current_tile);
-		}
-
-		cost.AddCost(_price[Price::BuildCanal]);
-	}
-
-	if (cost.GetCost() == 0) {
-		return CommandCost(STR_ERROR_ALREADY_BUILT);
-	} else {
-		return cost;
-	}
+	/* The checks and the costs are in Rust: rust/openrttd/src/command/water.rs. */
+	std::vector<uint32_t> tiles;
+	for (TileIndex current_tile : CreateOrthoDiagonalArea(tile, start_tile, diagonal)) tiles.push_back(current_tile.base());
+	RttdWaterCmd params = MakeWaterParams(flags, tile);
+	params.wc = to_underlying(wc);
+	params.tiles = tiles.data();
+	params.count = static_cast<uint32_t>(tiles.size());
+	return RunWaterCommand(flags, params, rttd_cmd_build_canal);
 }
 
 
 /** @copydoc ClearTileProc */
 static CommandCost ClearTile_Water(TileIndex tile, DoCommandFlags flags)
 {
-	switch (GetWaterTileType(tile)) {
-		case WaterTileType::Clear:
-		case WaterTileType::ClearRocks: {
-			if (flags.Test(DoCommandFlag::NoWater)) return CommandCost(STR_ERROR_CAN_T_BUILD_ON_WATER);
-
-			Money base_cost = IsCanal(tile) ? _price[Price::ClearCanal] : _price[Price::ClearWater];
-			/* Make sure freeform edges are allowed or it's not an edge tile. */
-			if (!_settings_game.construction.freeform_edges && (!IsInsideMM(TileX(tile), 1, Map::MaxX() - 1) ||
-					!IsInsideMM(TileY(tile), 1, Map::MaxY() - 1))) {
-				return CommandCost(STR_ERROR_TOO_CLOSE_TO_EDGE_OF_MAP);
-			}
-
-			/* Make sure no vehicle is on the tile */
-			CommandCost ret = EnsureNoVehicleOnGround(tile);
-			if (ret.Failed()) return ret;
-
-			Owner owner = GetTileOwner(tile);
-			if (owner != OWNER_WATER && owner != OWNER_NONE) {
-				ret = CheckTileOwnership(tile);
-				if (ret.Failed()) return ret;
-			}
-
-			if (flags.Test(DoCommandFlag::Execute)) {
-				if (IsCanal(tile) && Company::IsValidID(owner)) {
-					Company::Get(owner)->infrastructure.water--;
-					DirtyCompanyInfrastructureWindows(owner);
-				}
-
-				/* Handle local authority impact */
-				if (IsRiver(tile)) {
-					if (Company::IsValidID(_current_company)) {
-						Town *town = ClosestTownFromTile(tile, _settings_game.economy.dist_local_authority);
-						if (town != nullptr) ChangeTownRating(town, RATING_WATER_RIVER_DOWN_STEP, RATING_WATER_MINIMUM, flags);
-					}
-				}
-
-				DoClearSquare(tile);
-				MarkCanalsAndRiversAroundDirty(tile);
-				ClearNeighbourNonFloodingStates(tile);
-			}
-
-			return CommandCost(ExpensesType::Construction, base_cost);
-		}
-
-		case WaterTileType::Coast:
-		case WaterTileType::CoastRocks: {
-			Slope slope = GetTileSlope(tile);
-
-			/* Make sure no vehicle is on the tile */
-			CommandCost ret = EnsureNoVehicleOnGround(tile);
-			if (ret.Failed()) return ret;
-
-			if (flags.Test(DoCommandFlag::Execute)) {
-				DoClearSquare(tile);
-				MarkCanalsAndRiversAroundDirty(tile);
-				ClearNeighbourNonFloodingStates(tile);
-			}
-			if (IsSlopeWithOneCornerRaised(slope)) {
-				return CommandCost(ExpensesType::Construction, _price[Price::ClearWater]);
-			} else {
-				return CommandCost(ExpensesType::Construction, _price[Price::ClearRough]);
-			}
-		}
-
-		case WaterTileType::Lock: {
-			static const EnumIndexArray<DiagDirectionIndexArray<TileIndexDiffC>, LockPart, LockPart::End> _lock_tomiddle_offs{{{
-				/*   NE       SE        SW      NW       */
-				{{{ { 0,  0}, {0,  0}, { 0, 0}, {0,  0} }}}, // LockPart::Middle
-				{{{ {-1,  0}, {0,  1}, { 1, 0}, {0, -1} }}}, // LockPart::Lower
-				{{{ { 1,  0}, {0, -1}, {-1, 0}, {0,  1} }}}, // LockPart::Upper
-			}}};
-
-			if (flags.Test(DoCommandFlag::Auto)) return CommandCost(STR_ERROR_BUILDING_MUST_BE_DEMOLISHED);
-			if (_current_company == OWNER_WATER) return CMD_ERROR;
-			/* move to the middle tile.. */
-			return RemoveLock(tile + ToTileIndexDiff(_lock_tomiddle_offs[GetLockPart(tile)][GetLockDirection(tile)]), flags);
-		}
-
-		case WaterTileType::Depot:
-			if (flags.Test(DoCommandFlag::Auto)) return CommandCost(STR_ERROR_BUILDING_MUST_BE_DEMOLISHED);
-			return RemoveShipDepot(tile, flags);
-
-		default:
-			NOT_REACHED();
-	}
+	/* In Rust: rust/openrttd/src/command/water.rs. */
+	return RunWaterCommand(flags, MakeWaterParams(flags, tile), rttd_clear_water);
 }
 
 /**

@@ -15,6 +15,7 @@ pub mod rail;
 pub mod road;
 pub mod station;
 pub mod tunnelbridge;
+pub mod water;
 
 /// The outcome of a command.
 #[repr(C)]

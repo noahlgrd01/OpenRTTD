@@ -588,6 +588,70 @@ function TestAI::RoadExercises(town)
 	AIRoad.SetCurrentRoadType(AIRoadTypeList(AIRoad.ROADTRAMTYPES_ROAD).Begin());
 }
 
+/** Canals, locks and ship depots near a town, built and demolished again. */
+function TestAI::WaterExercises(town)
+{
+	local loc = AITown.GetLocation(town);
+	local canals = 0, locks = 0, depots = 0, coast = 0, sea = 0;
+	for (local y = -25; y <= 25; y++) {
+		for (local x = -25; x <= 25; x++) {
+			local t = loc + AIMap.GetTileIndex(x, y);
+			if (!AIMap.IsValidTile(t)) continue;
+			local slope = AITile.GetSlope(t);
+			local inclined = slope == AITile.SLOPE_NE || slope == AITile.SLOPE_SE || slope == AITile.SLOPE_SW || slope == AITile.SLOPE_NW;
+			if (canals < 3 && AITile.IsBuildable(t) && (slope == AITile.SLOPE_FLAT || canals == 2 && slope != AITile.SLOPE_FLAT)) {
+				local ok = AIMarine.BuildCanal(t);
+				RoadLog("canal", ok);
+				canals++;
+				if (ok) {
+					RoadLog("canal again", AIMarine.BuildCanal(t));
+					RoadLog(canals == 1 ? "remove canal" : "demolish canal", canals == 1 ? AIMarine.RemoveCanal(t) : AITile.DemolishTile(t));
+				}
+			}
+			if (locks < 3 && (AITile.IsBuildable(t) || AITile.IsCoastTile(t)) && (inclined || locks == 2 && slope != AITile.SLOPE_FLAT)) {
+				local ok = AIMarine.BuildLock(t);
+				RoadLog("lock", ok);
+				locks++;
+				if (ok) {
+					RoadLog("lock again", AIMarine.BuildLock(t));
+					RoadLog("canal on lock", AIMarine.BuildCanal(t));
+					local d = [AIMap.GetTileIndex(1, 0), AIMap.GetTileIndex(0, 1), AIMap.GetTileIndex(-1, 0), AIMap.GetTileIndex(0, -1)];
+					local part = t;
+					foreach (o in d) if (AIMarine.IsLockTile(t + o)) part = t + o;
+					RoadLog(locks == 1 ? "remove lock" : "demolish lock part", locks == 1 ? AIMarine.RemoveLock(t) : AITile.DemolishTile(part));
+				}
+			}
+			if (depots < 2 && AITile.IsWaterTile(t) && AITile.IsWaterTile(t + AIMap.GetTileIndex(1, 0))) {
+				local ok = AIMarine.BuildWaterDepot(t, t + AIMap.GetTileIndex(1, 0));
+				RoadLog("ship depot", ok);
+				if (ok) {
+					depots++;
+					RoadLog(depots == 1 ? "remove ship depot" : "demolish ship depot", depots == 1 ? AIMarine.RemoveWaterDepot(t) : AITile.DemolishTile(t + AIMap.GetTileIndex(1, 0)));
+				}
+			}
+			if (depots < 3 && AITile.IsBuildable(t) && AITile.IsBuildable(t + AIMap.GetTileIndex(0, 1)) && depots == 2) {
+				RoadLog("ship depot on land", AIMarine.BuildWaterDepot(t, t + AIMap.GetTileIndex(0, 1)));
+				depots++;
+			}
+			if (coast < 2 && AITile.IsCoastTile(t)) {
+				RoadLog("demolish coast", AITile.DemolishTile(t));
+				coast++;
+			}
+			if (sea < 2 && AITile.IsSeaTile(t)) {
+				RoadLog("demolish sea", AITile.DemolishTile(t));
+				sea++;
+			}
+		}
+	}
+	/* A canal along a stretch of land, removed again. */
+	local t = loc + AIMap.GetTileIndex(6, 6);
+	if (AIMap.IsValidTile(t)) {
+		local ok = AIMarine.BuildCanal(t);
+		RoadLog("canal stretch", ok);
+		if (ok) RoadLog("remove canal stretch", AIMarine.RemoveCanal(t));
+	}
+}
+
 /** Road stops: drive-through stops on straight town roads (again, as truck stops, in the wrong direction, on
  * junctions), bay stops beside them, removed again, and the stops of the other company. */
 function TestAI::StationExercises(town)
@@ -946,6 +1010,7 @@ function TestAI::Start()
 		if (round == 4) RailExercises(first);
 		if (round == 5) TunnelBridgeExercises(first);
 		if (round == 5) StationExercises(first);
+		if (round == 5) WaterExercises(first);
 		TownAction(round % 2 == 0 ? first : second, round);
 		foreach (line in lines) {
 			if (line.vehicles.len() < line.max && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);

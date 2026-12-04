@@ -1943,4 +1943,51 @@ extern "C" {
 	RttdCmdResult rttd_remove_dock(const RttdRemoveDock *p, const RttdRemoveDockHost *h);
 }
 
+/** The C++ parts of the water commands (command::water::WaterHost). */
+struct RttdWaterHost {
+	void *ctx;
+	bool (*has_water_ground)(uint32_t tile);
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	bool (*check_tile_ownership)(void *ctx, uint32_t tile);
+	bool (*landscape_clear)(void *ctx, uint32_t tile, bool auto_, int64_t *cost);
+	void (*bridge_too_low)(void *ctx, bool lock, int32_t levels);
+	bool (*can_allocate_depot)();
+	void (*make_ship_depot)(void *ctx, uint32_t tile, uint32_t tile2, uint8_t axis, uint8_t wc1, uint8_t wc2, uint32_t water);
+	void (*make_lock)(void *ctx, uint32_t tile, uint8_t dir, uint8_t wc_lower, uint8_t wc_upper, uint8_t wc_middle, uint32_t water);
+	void (*make_water)(void *ctx, uint32_t tile, uint8_t wc);
+	void (*remove_lock)(void *ctx, uint32_t tile, uint8_t dir);
+	void (*remove_ship_depot)(void *ctx, uint32_t tile, uint32_t tile2);
+	void (*remove_water)(void *ctx, uint32_t tile);
+	void (*remove_coast)(uint32_t tile);
+};
+/** The parameters of the water commands (command::water::WaterCmd). */
+struct RttdWaterCmd {
+	uint32_t tile;
+	uint8_t axis;
+	uint8_t wc;
+	const uint32_t *tiles;
+	uint32_t count;
+	bool execute;
+	bool auto_;
+	bool no_water;
+	bool bankrupt;
+	uint8_t company;
+	bool editor;
+	bool freeform_edges;
+	int64_t depot_price;
+	int64_t canal_price;
+	int64_t lock_price;
+	int64_t clear_canal_price;
+	int64_t clear_water_price;
+	int64_t clear_rough_price;
+	int64_t clear_lock_price;
+	int64_t clear_depot_price;
+};
+extern "C" {
+	RttdCmdResult rttd_cmd_build_ship_depot(const RttdWaterCmd *p, const RttdWaterHost *h);
+	RttdCmdResult rttd_cmd_build_lock(const RttdWaterCmd *p, const RttdWaterHost *h);
+	RttdCmdResult rttd_cmd_build_canal(const RttdWaterCmd *p, const RttdWaterHost *h);
+	RttdCmdResult rttd_clear_water(const RttdWaterCmd *p, const RttdWaterHost *h);
+}
+
 #endif /* RTTD_FFI_H */

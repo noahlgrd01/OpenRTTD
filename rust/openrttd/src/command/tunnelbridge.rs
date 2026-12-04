@@ -136,7 +136,7 @@ fn apply_bridge_foundation(f: u8, s: u8) -> (i32, u8) {
 
 impl MapState {
     /// `GetBridgeHeight` of a bridge ramp.
-    fn bridge_ramp_height(&self, t: TileIndex) -> i32 {
+    pub(crate) fn bridge_ramp_height(&self, t: TileIndex) -> i32 {
         let (tileh, h) = self.tile_slope_z(t);
         let f = bridge_foundation(tileh, self.tunnel_bridge_direction(t) & 1);
         h + 1 + apply_bridge_foundation(f, tileh).0
@@ -145,6 +145,19 @@ impl MapState {
     /// `GetBridgeAxis` of a tile under a bridge.
     fn bridge_axis(&self, t: TileIndex) -> u8 {
         ((self.base(t).type_ >> 2) & 3) - 1
+    }
+
+    /// `GetSouthernBridgeEnd` of a tile under a bridge.
+    pub(crate) fn southern_bridge_end(&self, t: TileIndex) -> TileIndex {
+        let dir = axis_to_diagdir(self.bridge_axis(t));
+        let back = reverse_diagdir(dir);
+        let mut tile = t;
+        loop {
+            tile = self.tile_add_diagdir(tile, dir as usize);
+            if self.is_bridge_tile(tile) && self.tunnel_bridge_direction(tile) == back {
+                return tile;
+            }
+        }
     }
 
     /// `GetNorthernBridgeEnd` of a tile under a bridge.
