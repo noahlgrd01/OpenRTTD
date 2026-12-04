@@ -518,8 +518,19 @@ function TestAI::RoadExercises(town)
 				bridge = [t - len * perp, perp];
 				RoadLog("road onto bridge head", AIRoad.BuildRoad(t - (len + 1) * perp, t - len * perp));
 				RoadLog("road onto other head", AIRoad.BuildRoad(t + len * perp, t + (len + 1) * perp));
+				RoadLog("remove road before bridge", AIRoad.RemoveRoad(t - (len + 2) * perp, t - (len + 1) * perp));
 				break;
 			}
+		}
+	}
+	/* Remove the road of the first level crossing (the rail becomes plain again). */
+	if (rail_path != null) {
+		for (local k = 6; k < rail_path.len() - 6; k += 5) {
+			local t = rail_path[k];
+			if (!AIRail.IsLevelCrossingTile(t)) continue;
+			local perp = AIRoad.IsRoadTile(t + dx) ? dx : dy;
+			RoadLog("remove crossing " + t, AIRoad.RemoveRoad(t - perp, t + perp));
+			break;
 		}
 	}
 	if (town == null) return;
@@ -535,6 +546,18 @@ function TestAI::RoadExercises(town)
 		RoadLog("one-way again " + a + " - " + b, AIRoad.BuildOneWayRoad(a + dx, b - dx));
 		RoadLog("junction on one-way " + (a + 2 * dx), AIRoad.BuildRoad(a + 2 * dx, a + 2 * dx + dy));
 		RoadLog("road again " + a + " - " + b, AIRoad.BuildRoad(a, b));
+		/* A road depot beside it, rotated, then built again facing the same way. */
+		local depot = a + 3 * dx - dy;
+		if (AIRoad.BuildRoadDepot(depot, depot + dy)) {
+			RoadLog("road depot " + depot, true);
+			RoadLog("rotate road depot", AIRoad.BuildRoadDepot(depot, depot - dx));
+			RoadLog("same road depot", AIRoad.BuildRoadDepot(depot, depot - dx));
+		}
+		/* Remove part of it: half a tile, then whole tiles, then what is no longer there. */
+		RoadLog("remove half " + b, AIRoad.RemoveRoad(b, b - dx));
+		RoadLog("remove " + a + " - " + (a + 2 * dx), AIRoad.RemoveRoad(a, a + 2 * dx));
+		RoadLog("remove again " + a, AIRoad.RemoveRoad(a, a + dx));
+		RoadLog("remove full " + (b - 2 * dx), AIRoad.RemoveRoadFull(b - 2 * dx, b - dx));
 		break;
 	}
 	/* Tram tracks on the town roads, stubs first so trams can reverse, then extended; then on the bridge and the

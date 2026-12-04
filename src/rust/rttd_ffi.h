@@ -1369,12 +1369,96 @@ struct RttdBuildRoadHost {
 	uint8_t (*any_road_bits)(uint32_t tile, bool tram);
 	uint8_t (*drive_through_axis)(uint32_t tile);
 	void (*make_crossing)(uint32_t tile, uint8_t company, uint8_t road_axis, uint8_t rt, bool tram, uint16_t town);
-	void (*update_infrastructure)(uint8_t rt, uint8_t owner, uint32_t count);
+	void (*update_infrastructure)(uint8_t rt, uint8_t owner, int32_t count);
 	void (*mark_dirty)(uint32_t tile);
 	void (*mark_bridge_dirty)(uint32_t tile);
 };
 extern "C" {
 	RttdCmdResult rttd_cmd_build_road(const RttdBuildRoad *p, const RttdBuildRoadHost *h);
+}
+/** The parameters of removing road (command::road::RemoveRoad). */
+struct RttdRemoveRoad {
+	uint32_t tile;
+	uint8_t pieces;
+	bool tram;
+	bool execute;
+	bool town_check;
+	bool water;
+	bool build_on_slopes;
+	int64_t foundation_price;
+};
+/** The C++ parts of removing road (command::road::RemoveRoadHost). */
+struct RttdRemoveRoadHost {
+	void *ctx;
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	bool (*tunnel_bridge_free)(void *ctx, uint32_t tile, uint32_t end);
+	bool (*check_allow_remove)(void *ctx, uint32_t tile, uint8_t pieces, uint8_t owner, bool tram, bool town_check);
+	bool (*landscape_clear)(void *ctx, uint32_t tile, int64_t *cost);
+	uint8_t (*drive_through_axis)(uint32_t tile);
+	int64_t (*clear_cost)(uint8_t rt);
+	void (*update_infrastructure)(uint8_t rt, uint8_t owner, int32_t count);
+	void (*delete_road_works)(uint32_t tile);
+	uint16_t (*closest_town)(uint32_t tile);
+	void (*clear_square)(uint32_t tile);
+	void (*remove_crossing)(uint32_t tile, uint8_t rt, uint8_t owner, bool tram);
+	void (*mark_dirty)(uint32_t tile);
+	void (*mark_bridge_dirty)(uint32_t tile);
+};
+/** The parameters of building or removing long roads (command::road::LongRoad). */
+struct RttdLongRoad {
+	uint32_t start;
+	uint32_t end;
+	uint8_t rt;
+	uint8_t axis;
+	uint8_t drd;
+	bool start_half;
+	bool end_half;
+	bool is_ai;
+	bool execute;
+	uint32_t map_size_x;
+	int64_t money_available;
+};
+/** The C++ parts of long roads (command::road::LongRoadHost). */
+struct RttdLongRoadHost {
+	void *ctx;
+	bool (*can_connect)(uint32_t tile, uint8_t rt, uint8_t dir);
+	uint8_t (*build)(void *ctx, uint32_t tile, uint8_t bits, uint8_t drd, int64_t *cost);
+	bool (*remove)(void *ctx, uint32_t tile, uint8_t bits, bool execute, bool town_check, int64_t *cost);
+};
+/** The outcome of removing long roads (command::road::RemoveLongResult). */
+struct RttdRemoveLongResult {
+	RttdCmdResult result;
+	bool out_of_money;
+	uint32_t start;
+	uint32_t end;
+	bool start_half;
+	bool end_half;
+};
+/** The parameters of building road depots (command::road::RoadDepot). */
+struct RttdRoadDepot {
+	uint32_t tile;
+	uint8_t rt;
+	uint8_t dir;
+	bool execute;
+	bool build_on_slopes;
+	int64_t foundation_price;
+	int64_t depot_price;
+};
+/** The C++ parts of building road depots (command::road::RoadDepotHost). */
+struct RttdRoadDepotHost {
+	void *ctx;
+	bool (*check_tile_ownership)(void *ctx, uint32_t tile);
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	bool (*landscape_clear)(void *ctx, uint32_t tile, int64_t base, int64_t *cost);
+	uint8_t (*check_bridge_and_pool)(void *ctx, uint32_t tile);
+	void (*make_depot)(uint32_t tile, uint8_t rt, uint8_t dir);
+	void (*mark_dirty)(uint32_t tile);
+};
+extern "C" {
+	RttdCmdResult rttd_cmd_remove_road(const RttdRemoveRoad *p, const RttdRemoveRoadHost *h);
+	RttdCmdResult rttd_cmd_build_long_road(const RttdLongRoad *p, const RttdLongRoadHost *h);
+	RttdRemoveLongResult rttd_cmd_remove_long_road(const RttdLongRoad *p, const RttdLongRoadHost *h);
+	RttdCmdResult rttd_cmd_build_road_depot(const RttdRoadDepot *p, const RttdRoadDepotHost *h);
 }
 
 #endif /* RTTD_FFI_H */

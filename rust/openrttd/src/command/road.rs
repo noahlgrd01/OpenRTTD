@@ -63,6 +63,9 @@ pub const ERR_ALREADY_BUILT: u8 = 3;
 pub const ERR_CROSSING_DISALLOWED_ROAD: u8 = 4;
 pub const ERR_LAND_SLOPED_IN_WRONG_DIRECTION: u8 = 5;
 pub const ERR_CROSSING_DISALLOWED_RAIL: u8 = 6;
+pub const ERR_THERE_IS_NO_ROAD: u8 = 7;
+pub const ERR_THERE_IS_NO_TRAMWAY: u8 = 8;
+pub const ERR_FLAT_LAND_REQUIRED: u8 = 9;
 
 /// `_invalid_tileh_slopes_road`: the inverse of the mixable road bits on a leveled slope, and of the allowed
 /// straight roads on a slope (with and without a foundation), by non-steep slope.
@@ -269,7 +272,7 @@ pub struct BuildRoadHost {
     /// Make a level crossing of a rail tile (with its rail infrastructure, signals and redraws).
     pub make_crossing: unsafe extern "C" fn(tile: u32, company: u8, road_axis: u8, rt: u8, tram: bool, town: u16),
     /// `UpdateCompanyRoadInfrastructure(rt, owner, count)`.
-    pub update_infrastructure: unsafe extern "C" fn(rt: u8, owner: u8, count: u32),
+    pub update_infrastructure: unsafe extern "C" fn(rt: u8, owner: u8, count: i32),
     /// `MarkTileDirtyByTile` and `MarkBridgeDirty`.
     pub mark_dirty: unsafe extern "C" fn(tile: u32),
     pub mark_bridge_dirty: unsafe extern "C" fn(tile: u32),
@@ -587,7 +590,7 @@ pub fn build_road(p: &BuildRoad, h: &BuildRoadHost) -> CmdResult {
         if m.is_tile_type(tile, TileType::TunnelBridge) {
             num_pieces *= TUNNELBRIDGE_TRACKBIT_FACTOR;
         }
-        cb!(h.update_infrastructure(rt, m.road_owner_rtt(tile, tram), num_pieces));
+        cb!(h.update_infrastructure(rt, m.road_owner_rtt(tile, tram), num_pieces as i32));
 
         if !tram && m.is_tile_type(tile, TileType::Road) && m.road_tile_type(tile) == ROAD_TILE_NORMAL {
             existing |= pieces;
@@ -610,6 +613,572 @@ fn other_tunnel_bridge_end(m: &MapState, t: TileIndex) -> TileIndex {
     if m.is_tunnel(t) { m.other_tunnel_end(t) } else { m.other_bridge_end(t) }
 }
 
+/// `MayHaveRoad`.
+fn may_have_road(m: &MapState, t: TileIndex) -> bool {
+    match TileType::from_bits(m.tile_type(t)) {
+        Some(TileType::Road) => true,
+        Some(TileType::Station) => m.is_any_road_stop_tile(t),
+        Some(TileType::TunnelBridge) => m.tunnel_bridge_transport_type(t) == TRANSPORT_ROAD,
+        _ => false,
+    }
+}
+
+/// `SetTileOwner`.
+fn set_tile_owner(m: &mut MapState, t: TileIndex, o: u8) {
+    let b = m.base_mut(t);
+    b.m1 = (b.m1 & !0x1F) | (o & 0x1F);
+}
+
+/// The error "there is no road" or "there is no tramway".
+fn no_road(tram: bool) -> CmdResult {
+    CmdResult::error(if tram { ERR_THERE_IS_NO_TRAMWAY } else { ERR_THERE_IS_NO_ROAD })
+}
+
+/// The C++ parts of removing roads.
+#[repr(C)]
+pub struct RemoveRoadHost {
+    pub ctx: *mut c_void,
+    /// `EnsureNoVehicleOnGround(tile)`.
+    pub no_vehicle: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> bool,
+    /// `TunnelBridgeIsFree` between both ends.
+    pub tunnel_bridge_free: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, end: u32) -> bool,
+    /// `CheckAllowRemoveRoad(tile, pieces, owner, rtt, flags, town_check)`.
+    pub check_allow_remove: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, pieces: u8, owner: u8, tram: bool, town_check: bool) -> bool,
+    /// `Command<Commands::LandscapeClear>::Do(flags, tile)`, its cost in `cost`.
+    pub landscape_clear: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, cost: *mut i64) -> bool,
+    /// The road axis of a drive through stop, or 0xFF when the tile is not one.
+    pub drive_through_axis: unsafe extern "C" fn(tile: u32) -> u8,
+    /// `RoadClearCost(rt)`.
+    pub clear_cost: unsafe extern "C" fn(rt: u8) -> i64,
+    /// `UpdateCompanyRoadInfrastructure(rt, owner, count)`.
+    pub update_infrastructure: unsafe extern "C" fn(rt: u8, owner: u8, count: i32),
+    /// Delete the road works effect vehicles of a flooded tile.
+    pub delete_road_works: unsafe extern "C" fn(tile: u32),
+    /// The town closest to a tile (`CalcClosestTownFromTile`), or `TownID::Invalid()`.
+    pub closest_town: unsafe extern "C" fn(tile: u32) -> u16,
+    /// `DoClearSquare(tile)`.
+    pub clear_square: unsafe extern "C" fn(tile: u32),
+    /// Remove a road type from a level crossing (after the infrastructure update the rail becomes plain rail when
+    /// no other road type is left), with the redraws and the adjacent crossings.
+    pub remove_crossing: unsafe extern "C" fn(tile: u32, rt: u8, owner: u8, tram: bool),
+    /// `MarkTileDirtyByTile` and `MarkBridgeDirty`.
+    pub mark_dirty: unsafe extern "C" fn(tile: u32),
+    pub mark_bridge_dirty: unsafe extern "C" fn(tile: u32),
+}
+
+/// The parameters of `RemoveRoad`.
+#[repr(C)]
+pub struct RemoveRoad {
+    pub tile: u32,
+    pub pieces: u8,
+    pub tram: bool,
+    pub execute: bool,
+    pub town_check: bool,
+    /// `_current_company == OWNER_WATER`.
+    pub water: bool,
+    /// `_settings_game.construction.build_on_slopes`.
+    pub build_on_slopes: bool,
+    /// `_price[Price::BuildFoundation]`.
+    pub foundation_price: i64,
+}
+
+/// `RemoveRoad`: remove road pieces of one road/tram type from a tile.
+pub fn remove_road(p: &RemoveRoad, h: &RemoveRoadHost) -> CmdResult {
+    let ctx = h.ctx;
+    let tile = p.tile;
+    let tram = p.tram;
+    let mut pieces = p.pieces;
+    debug_assert!(pieces != 0);
+    let m = map();
+
+    let existing_rt = if may_have_road(m, tile) { m.road_type(tile, tram as u8) } else { INVALID_ROADTYPE };
+    // The tile doesn't have the given road type.
+    if existing_rt == INVALID_ROADTYPE {
+        return no_road(tram);
+    }
+
+    match TileType::from_bits(m.tile_type(tile)) {
+        Some(TileType::Road) => {
+            if !cb!(h.no_vehicle(ctx, tile)) {
+                return CmdResult::context_error();
+            }
+        }
+        Some(TileType::Station) => {
+            if cb!(h.drive_through_axis(tile)) == 0xFF {
+                return CmdResult::cmd_error();
+            }
+            if !cb!(h.no_vehicle(ctx, tile)) {
+                return CmdResult::context_error();
+            }
+        }
+        Some(TileType::TunnelBridge) => {
+            if m.tunnel_bridge_transport_type(tile) != TRANSPORT_ROAD {
+                return CmdResult::cmd_error();
+            }
+            if !cb!(h.tunnel_bridge_free(ctx, tile, other_tunnel_bridge_end(m, tile))) {
+                return CmdResult::context_error();
+            }
+        }
+        _ => return CmdResult::cmd_error(),
+    }
+
+    if !cb!(h.check_allow_remove(ctx, tile, pieces, m.road_owner_rtt(tile, tram), tram, p.town_check)) {
+        return CmdResult::context_error();
+    }
+
+    let m = map();
+    if !m.is_tile_type(tile, TileType::Road) {
+        // If it's the last road type, just clear the whole tile.
+        if m.road_type(tile, (!tram) as u8) == INVALID_ROADTYPE {
+            let mut c = 0;
+            return if cb!(h.landscape_clear(ctx, tile, &mut c)) { CmdResult::ok(c) } else { CmdResult::context_error() };
+        }
+
+        if m.is_tile_type(tile, TileType::TunnelBridge) {
+            // Removing any road bit in the bridge axis removes the road type (that's what removing long roads needs).
+            let axis_bits = if m.tunnel_bridge_direction(tile) & 1 == 0 { ROAD_X } else { ROAD_Y };
+            if axis_bits & pieces == 0 {
+                return no_road(tram);
+            }
+            let other_end = other_tunnel_bridge_end(m, tile);
+            // Pay for every tile of the bridge or tunnel.
+            let len = m.tunnel_bridge_length(other_end, tile) + 2;
+            let cost = ((len * 2) as i64).saturating_mul(cb!(h.clear_cost(existing_rt)));
+            if p.execute {
+                // A full diagonal road tile has two road bits.
+                cb!(h.update_infrastructure(existing_rt, m.road_owner_rtt(tile, tram), -((len * 2 * TUNNELBRIDGE_TRACKBIT_FACTOR) as i32)));
+                let m = map();
+                m.set_road_type(other_end, tram, INVALID_ROADTYPE);
+                m.set_road_type(tile, tram, INVALID_ROADTYPE);
+                // If the owner of the bridge sells all its road, also move the ownership to the owner of the other
+                // road type, unless the bridge owner is a town.
+                let other_owner = m.road_owner_rtt(tile, !tram);
+                if m.tile_owner(tile) != other_owner && m.tile_owner(tile) != OWNER_TOWN {
+                    set_tile_owner(m, tile, other_owner);
+                    set_tile_owner(m, other_end, other_owner);
+                }
+                // Mark tiles dirty that have been repaved.
+                if m.is_tunnel(tile) {
+                    cb!(h.mark_dirty(tile));
+                    cb!(h.mark_dirty(other_end));
+                } else {
+                    cb!(h.mark_bridge_dirty(tile));
+                }
+            }
+            return CmdResult::ok(cost);
+        }
+
+        // A drive through stop.
+        let cost = cb!(h.clear_cost(existing_rt)).saturating_mul(2);
+        if p.execute {
+            // A full diagonal road tile has two road bits.
+            cb!(h.update_infrastructure(existing_rt, m.road_owner_rtt(tile, tram), -2));
+            map().set_road_type(tile, tram, INVALID_ROADTYPE);
+            cb!(h.mark_dirty(tile));
+        }
+        return CmdResult::ok(cost);
+    }
+
+    match m.road_tile_type(tile) {
+        ROAD_TILE_NORMAL => {
+            let mut tileh = m.tile_slope_z(tile).0;
+            // Steep slopes behave the same as slopes with one corner raised.
+            if tileh & SLOPE_STEEP != 0 {
+                tileh = steep_to_one_corner(tileh);
+            }
+            let mut present = m.road_bits(tile, tram as u8);
+            let other = m.road_bits(tile, (!tram) as u8);
+            let f = road_foundation(tileh, present);
+            let road_works = (m.ext(tile).m6 >> 3) & 7 >= ROADSIDE_GRASS_ROAD_WORKS;
+
+            if road_works && !p.water {
+                return CmdResult::error(ERR_ROAD_WORKS_IN_PROGRESS);
+            }
+
+            // Autocomplete to a straight road if the bits of the other road types result in another foundation,
+            // or if building on slopes is disabled (`tileh & SLOPE_ELEVATED`: tileh is not steep here).
+            let invalid = INVALID_TILEH_SLOPES_ROAD[0][(tileh & 0x0F) as usize];
+            if (is_straight_road(other) && other & invalid != 0) || (tileh != 0 && !p.build_on_slopes) {
+                pieces |= mirror_road_bits(pieces);
+            }
+
+            // Limit the bits to delete to the existing bits.
+            pieces &= present;
+            if pieces == 0 {
+                return no_road(tram);
+            }
+
+            // Now set present what it will be after the remove.
+            present ^= pieces;
+
+            // Check for invalid road bit combinations on slopes.
+            if tileh != 0 && present != 0 && invalid & present == present {
+                return CmdResult::cmd_error();
+            }
+
+            if p.execute {
+                if road_works {
+                    // A flooded tile with road works: remove the effect vehicle too.
+                    cb!(h.delete_road_works(tile));
+                }
+                let m = map();
+                cb!(h.update_infrastructure(existing_rt, m.road_owner_rtt(tile, tram), -(pieces.count_ones() as i32)));
+
+                if present == 0 {
+                    if m.road_type(tile, (!tram) as u8) == INVALID_ROADTYPE {
+                        // No other road type, just clear the tile (includes the redraw).
+                        cb!(h.clear_square(tile));
+                    } else {
+                        if !tram && m.road_owner_rtt(tile, tram) == OWNER_TOWN {
+                            // Update the nearest town index.
+                            let town = cb!(h.closest_town(tile));
+                            map().base_mut(tile).m2 = town;
+                        }
+                        let m = map();
+                        if !tram {
+                            m.set_road_drd(tile, 0);
+                        }
+                        m.set_road_bits(tile, 0, tram);
+                        m.set_road_type(tile, tram, INVALID_ROADTYPE);
+                        cb!(h.mark_dirty(tile));
+                    }
+                } else {
+                    // Removing bits always leaves something that is not a complete straight road tile; trams have
+                    // no one-way flags.
+                    if !tram {
+                        m.set_road_drd(tile, 0);
+                    }
+                    m.set_road_bits(tile, present, tram);
+                    cb!(h.mark_dirty(tile));
+                }
+            }
+
+            let mut cost = (pieces.count_ones() as i64).saturating_mul(cb!(h.clear_cost(existing_rt)));
+            // Building a foundation has to be paid for.
+            if f == FOUNDATION_NONE && road_foundation(tileh, present) != FOUNDATION_NONE {
+                cost = cost.saturating_add(p.foundation_price);
+            }
+            CmdResult::ok(cost)
+        }
+        ROAD_TILE_CROSSING => {
+            if pieces & !m.crossing_road_bits(tile) & ROAD_ALL != 0 {
+                return CmdResult::cmd_error();
+            }
+            if p.execute {
+                cb!(h.remove_crossing(tile, existing_rt, m.road_owner_rtt(tile, tram), tram));
+            }
+            CmdResult::ok(cb!(h.clear_cost(existing_rt)).saturating_mul(2))
+        }
+        _ => CmdResult::cmd_error(),
+    }
+}
+
+/// The C++ parts of building and removing long roads.
+#[repr(C)]
+pub struct LongRoadHost {
+    pub ctx: *mut c_void,
+    /// `CanConnectToRoad(tile, rt, dir)`.
+    pub can_connect: unsafe extern "C" fn(tile: u32, rt: u8, dir: u8) -> bool,
+    /// `Command<Commands::BuildRoad>::Do(flags, tile, bits, rt, drd, TownID::Invalid())`, its cost in `cost`: 0 on
+    /// success, 1 on the error "already built", 2 on another error. Errors become the last error of the context.
+    pub build: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, bits: u8, drd: u8, cost: *mut i64) -> u8,
+    /// Remove road bits with `RemoveRoad` (`execute` limited by the flags of the command); on failure its error is
+    /// kept in the context unless the last error is "owned by" or "local authority refuses".
+    pub remove: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, bits: u8, execute: bool, town_check: bool, cost: *mut i64) -> bool,
+}
+
+/// The parameters of `CmdBuildLongRoad` and `CmdRemoveLongRoad`, after validation.
+#[repr(C)]
+pub struct LongRoad {
+    pub start: u32,
+    pub end: u32,
+    pub rt: u8,
+    /// `Axis`: X 0, Y 1.
+    pub axis: u8,
+    pub drd: u8,
+    pub start_half: bool,
+    pub end_half: bool,
+    pub is_ai: bool,
+    pub execute: bool,
+    /// `MapSizeX()`, for the tile offsets.
+    pub map_size_x: u32,
+    /// `GetAvailableMoneyForCommand()`, when removing.
+    pub money_available: i64,
+}
+
+/// `TileOffsByDiagDir`.
+fn diagdir_offset(dir: u8, map_size_x: u32) -> u32 {
+    match dir {
+        0 => 0u32.wrapping_sub(1),          // NE: x - 1
+        1 => map_size_x,                    // SE: y + 1
+        2 => 1,                             // SW: x + 1
+        _ => 0u32.wrapping_sub(map_size_x), // NW: y - 1
+    }
+}
+
+/// `DRD_NORTHBOUND | DRD_SOUTHBOUND` flipping of a one-way road direction.
+fn flip_drd(drd: u8) -> u8 {
+    if drd == 1 || drd == 2 { drd ^ 3 } else { drd }
+}
+
+/// `CmdBuildLongRoad`.
+pub fn build_long_road(p: &LongRoad, h: &LongRoadHost) -> CmdResult {
+    let ctx = h.ctx;
+    let (start_tile, end_tile) = (p.start, p.end);
+    let (mut start_half, mut end_half, mut drd) = (p.start_half, p.end_half, p.drd);
+    // `AxisToDiagDir`: X → SW, Y → SE.
+    let mut dir = if p.axis == 0 { 2 } else { 1 };
+
+    // Swap direction, also the half-tile drag variables.
+    if start_tile > end_tile || (start_tile == end_tile && start_half) {
+        dir ^= 2;
+        start_half = !start_half;
+        end_half = !end_half;
+        drd = flip_drd(drd);
+    }
+    // On the X axis, the initial bits are swapped so they are interpreted correctly by the track status;
+    // also when just clicking on one tile.
+    if (p.axis == 1) == (start_tile == end_tile && start_half == end_half) {
+        drd = flip_drd(drd);
+    }
+
+    let mut cost: i64 = 0;
+    let mut tile = start_tile;
+    let (mut had_bridge, mut had_tunnel, mut had_success) = (false, false, false);
+    let axis_bits = if p.axis == 0 { ROAD_X } else { ROAD_Y };
+    loop {
+        let mut bits = axis_bits;
+        // Which road parts are built.
+        if !p.is_ai && start_tile != end_tile {
+            // Only build the first and last road bit if they can connect to something.
+            if tile == end_tile && !cb!(h.can_connect(tile, p.rt, dir)) {
+                bits = diagdir_to_road_bits(dir ^ 2);
+            } else if tile == start_tile && !cb!(h.can_connect(tile, p.rt, dir ^ 2)) {
+                bits = diagdir_to_road_bits(dir);
+            }
+        } else {
+            // Road parts only have to be built at the start tile or at the end tile.
+            if tile == end_tile && !end_half {
+                bits &= diagdir_to_road_bits(dir ^ 2);
+            }
+            if tile == start_tile && start_half {
+                bits &= diagdir_to_road_bits(dir);
+            }
+        }
+
+        let mut c = 0;
+        match cb!(h.build(ctx, tile, bits, drd, &mut c)) {
+            0 => {
+                had_success = true;
+                // Only pay for the upgrade on one side of the bridges and tunnels.
+                let m = map();
+                if m.is_tile_type(tile, TileType::TunnelBridge) {
+                    let seen = if m.is_tunnel(tile) { &mut had_tunnel } else { &mut had_bridge };
+                    if !*seen || m.tunnel_bridge_direction(tile) == dir {
+                        cost = cost.saturating_add(c);
+                    }
+                    *seen = true;
+                } else {
+                    cost = cost.saturating_add(c);
+                }
+            }
+            1 => {
+                if !p.is_ai {
+                    had_success = true;
+                }
+            }
+            _ => {
+                if p.is_ai {
+                    return CmdResult::context_error();
+                }
+                // Keep going if no road was built yet, skipping the start of the drag.
+                if had_success {
+                    break;
+                }
+            }
+        }
+
+        if tile == end_tile {
+            break;
+        }
+        tile = tile.wrapping_add(diagdir_offset(dir, p.map_size_x));
+    }
+
+    if had_success { CmdResult::ok(cost) } else { CmdResult::context_error() }
+}
+
+/// The outcome of `CmdRemoveLongRoad`: the command result, and whether the company ran out of money (the C++ then
+/// estimates the cost of the whole removal).
+#[repr(C)]
+pub struct RemoveLongResult {
+    pub result: CmdResult,
+    pub out_of_money: bool,
+    /// The tiles and halves after swapping, for the estimate.
+    pub start: u32,
+    pub end: u32,
+    pub start_half: bool,
+    pub end_half: bool,
+}
+
+/// `CmdRemoveLongRoad`.
+pub fn remove_long_road(p: &LongRoad, h: &LongRoadHost) -> RemoveLongResult {
+    let ctx = h.ctx;
+    let (mut start_tile, mut end_tile, mut start_half, mut end_half) = (p.start, p.end, p.start_half, p.end_half);
+    // Swap the start and end tiles, also the half-tile drag variables.
+    if start_tile > end_tile || (start_tile == end_tile && start_half) {
+        std::mem::swap(&mut start_tile, &mut end_tile);
+        std::mem::swap(&mut start_half, &mut end_half);
+    }
+    let mut out = RemoveLongResult { result: CmdResult::ok(0), out_of_money: false, start: start_tile, end: end_tile, start_half, end_half };
+
+    let mut cost: i64 = 0;
+    let mut money_spent: i64 = 0;
+    let mut tile = start_tile;
+    let mut had_success = false;
+    let axis_bits = if p.axis == 0 { ROAD_X } else { ROAD_Y };
+    // The start tile is the smaller one.
+    loop {
+        let mut bits = axis_bits;
+        if tile == end_tile && !end_half {
+            bits &= ROAD_NW | ROAD_NE;
+        }
+        if tile == start_tile && start_half {
+            bits &= ROAD_SE | ROAD_SW;
+        }
+
+        // Try to remove the halves.
+        if bits != 0 {
+            let mut c = 0;
+            if cb!(h.remove(ctx, tile, bits, false, true, &mut c)) {
+                if p.execute {
+                    money_spent = money_spent.saturating_add(c);
+                    if money_spent > 0 && money_spent > p.money_available {
+                        out.result = CmdResult::ok(cost);
+                        out.out_of_money = true;
+                        return out;
+                    }
+                    let mut ignored = 0;
+                    cb!(h.remove(ctx, tile, bits, true, false, &mut ignored));
+                }
+                cost = cost.saturating_add(c);
+                had_success = true;
+            }
+        }
+
+        if tile == end_tile {
+            break;
+        }
+        // `TileOffsByAxis`.
+        tile = tile.wrapping_add(if p.axis == 0 { 1 } else { p.map_size_x });
+    }
+
+    out.result = if had_success { CmdResult::ok(cost) } else { CmdResult::context_error() };
+    out
+}
+
+/// The C++ parts of building road depots.
+#[repr(C)]
+pub struct RoadDepotHost {
+    pub ctx: *mut c_void,
+    /// `CheckTileOwnership(tile)`, `EnsureNoVehicleOnGround(tile)`.
+    pub check_tile_ownership: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> bool,
+    pub no_vehicle: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> bool,
+    /// `cost.AddCost(Command<Commands::LandscapeClear>::Do(flags, tile))` on a construction cost of `base`: the total
+    /// in `cost`; on failure that combined cost is the error of the context.
+    pub landscape_clear: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, base: i64, cost: *mut i64) -> bool,
+    /// The bridge height check above the tile (error with the missing height), and `Depot::CanAllocateItem()`
+    /// (`CMD_ERROR`): 0 when both pass, 1 for the error of the context, 2 for `CMD_ERROR`.
+    pub check_bridge_and_pool: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> u8,
+    /// Create the depot: `Depot::Create`, `MakeRoadDepot`, `MakeDefaultName` and the infrastructure count.
+    pub make_depot: unsafe extern "C" fn(tile: u32, rt: u8, dir: u8),
+    pub mark_dirty: unsafe extern "C" fn(tile: u32),
+}
+
+/// The parameters of `CmdBuildRoadDepot`.
+#[repr(C)]
+pub struct RoadDepot {
+    pub tile: u32,
+    pub rt: u8,
+    pub dir: u8,
+    pub execute: bool,
+    pub build_on_slopes: bool,
+    pub foundation_price: i64,
+    /// `_price[Price::BuildDepotRoad]`.
+    pub depot_price: i64,
+}
+
+/// `CanBuildDepotByTileh` of a sloped tile.
+pub fn can_build_depot_by_tileh(dir: u8, tileh: u8) -> bool {
+    // `InclinedSlope`: NE, SE, SW, NW.
+    let entrance = [0x0C, 0x06, 0x03, 0x09][dir as usize];
+    // Steep slopes: both entrance corners raised; other slopes: at least one.
+    if tileh & SLOPE_STEEP != 0 { tileh & entrance == entrance } else { tileh & entrance != 0 }
+}
+
+/// `CmdBuildRoadDepot`.
+pub fn build_road_depot(p: &RoadDepot, h: &RoadDepotHost) -> CmdResult {
+    let ctx = h.ctx;
+    let tile = p.tile;
+    let mut cost: i64 = 0;
+    let m = map();
+
+    let tileh = m.tile_slope_z(tile).0;
+    if tileh != 0 {
+        if !p.build_on_slopes {
+            return CmdResult::error(ERR_FLAT_LAND_REQUIRED);
+        }
+        if !can_build_depot_by_tileh(p.dir, tileh) {
+            return CmdResult::error(ERR_LAND_SLOPED_IN_WRONG_DIRECTION);
+        }
+        cost = cost.saturating_add(p.foundation_price);
+    }
+
+    // The user may rotate the depot instead of destroying and building it again.
+    let mut rotate = false;
+    if m.is_tile_type(tile, TileType::Road) && m.road_tile_type(tile) == ROAD_TILE_DEPOT {
+        let tram_rt = m.road_type(tile, 1);
+        let same = if tram_rt != INVALID_ROADTYPE { p.rt == tram_rt } else { p.rt == m.road_type(tile, 0) };
+        if same {
+            if !cb!(h.check_tile_ownership(ctx, tile)) {
+                return CmdResult::context_error();
+            }
+            if p.dir == m.road_depot_direction(tile) {
+                return CmdResult::ok(0);
+            }
+            if !cb!(h.no_vehicle(ctx, tile)) {
+                return CmdResult::context_error();
+            }
+            rotate = true;
+        }
+    }
+
+    if !rotate {
+        let mut c = 0;
+        if !cb!(h.landscape_clear(ctx, tile, cost, &mut c)) {
+            return CmdResult::context_error();
+        }
+        cost = c;
+        match cb!(h.check_bridge_and_pool(ctx, tile)) {
+            0 => {}
+            1 => return CmdResult::context_error(),
+            _ => return CmdResult::cmd_error(),
+        }
+    }
+
+    if p.execute {
+        if rotate {
+            // `SetRoadDepotExitDirection`.
+            let b = map().base_mut(tile);
+            b.m5 = (b.m5 & !3) | p.dir;
+        } else {
+            cb!(h.make_depot(tile, p.rt, p.dir));
+        }
+        cb!(h.mark_dirty(tile));
+    }
+
+    CmdResult::ok(cost.saturating_add(p.depot_price))
+}
+
 /// The C ABI of building roads.
 #[allow(clippy::missing_safety_doc)]
 pub mod ffi {
@@ -618,5 +1187,25 @@ pub mod ffi {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_cmd_build_road(p: *const BuildRoad, h: *const BuildRoadHost) -> CmdResult {
         unsafe { build_road(&*p, &*h) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_cmd_remove_road(p: *const RemoveRoad, h: *const RemoveRoadHost) -> CmdResult {
+        unsafe { remove_road(&*p, &*h) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_cmd_build_long_road(p: *const LongRoad, h: *const LongRoadHost) -> CmdResult {
+        unsafe { build_long_road(&*p, &*h) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_cmd_remove_long_road(p: *const LongRoad, h: *const LongRoadHost) -> RemoveLongResult {
+        unsafe { remove_long_road(&*p, &*h) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_cmd_build_road_depot(p: *const RoadDepot, h: *const RoadDepotHost) -> CmdResult {
+        unsafe { build_road_depot(&*p, &*h) }
     }
 }

@@ -308,6 +308,110 @@ CommandCost CheckAllowRemoveRoad(TileIndex tile, RoadBits remove, Owner owner, R
 }
 
 
+/** The context of a road command in Rust: its flags, and the error of a failed check or sub-command. */
+struct RoadCommandContext {
+	DoCommandFlags flags; ///< The flags of the command.
+	CommandCost error; ///< The error of a failed check or sub-command.
+};
+
+/**
+ * Keep the outcome of a check or sub-command for Rust.
+ * @param ctx The command context.
+ * @param ret The outcome.
+ * @return Whether it succeeded.
+ */
+static bool RoadCheck(void *ctx, CommandCost &&ret)
+{
+	if (ret.Succeeded()) return true;
+	static_cast<RoadCommandContext *>(ctx)->error = std::move(ret);
+	return false;
+}
+
+/** The error messages of the road commands, by error code of rust/openrttd/src/command/road.rs. */
+static const StringID _road_errors[] = {
+	INVALID_STRING_ID, STR_ERROR_ROAD_WORKS_IN_PROGRESS, STR_ERROR_ONEWAY_ROADS_CAN_T_HAVE_JUNCTION, STR_ERROR_ALREADY_BUILT,
+	STR_ERROR_CROSSING_DISALLOWED_ROAD, STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION, STR_ERROR_CROSSING_DISALLOWED_RAIL,
+	STR_ERROR_THERE_IS_NO_ROAD, STR_ERROR_THERE_IS_NO_TRAMWAY, STR_ERROR_FLAT_LAND_REQUIRED,
+};
+
+/**
+ * The command cost of the outcome of a road command in Rust.
+ * @param res The outcome.
+ * @param ctx The command context.
+ * @return The command cost.
+ */
+static CommandCost RoadCommandResult(const RttdCmdResult &res, RoadCommandContext &ctx)
+{
+	switch (res.status) {
+		case 0: return CommandCost(ExpensesType::Construction, res.cost);
+		case 1: return std::move(ctx.error);
+		case 2: return CommandCost(_road_errors[res.error]);
+		default: return CMD_ERROR;
+	}
+}
+
+
+static const RttdRemoveRoadHost _remove_road_host{
+	nullptr,
+	[](void *ctx, uint32_t t) { return RoadCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+	[](void *ctx, uint32_t t, uint32_t end) { return RoadCheck(ctx, TunnelBridgeIsFree(TileIndex{t}, TileIndex{end})); },
+	[](void *ctx, uint32_t t, uint8_t pieces, uint8_t owner, bool tram, bool town_check) {
+		return RoadCheck(ctx, CheckAllowRemoveRoad(TileIndex{t}, RoadBits{pieces}, Owner{owner}, tram ? RoadTramType::Tram : RoadTramType::Road, static_cast<RoadCommandContext *>(ctx)->flags, town_check));
+	},
+	[](void *ctx, uint32_t t, int64_t *cost) {
+		CommandCost ret = Command<Commands::LandscapeClear>::Do(static_cast<RoadCommandContext *>(ctx)->flags, TileIndex{t});
+		*cost = ret.GetCost().base();
+		return RoadCheck(ctx, std::move(ret));
+	},
+	[](uint32_t t) -> uint8_t { return IsDriveThroughStopTile(TileIndex{t}) ? to_underlying(GetDriveThroughStopAxis(TileIndex{t})) : 0xFF; },
+	[](uint8_t rt) { return RoadClearCost(static_cast<RoadType>(rt)).base(); },
+	[](uint8_t rt, uint8_t owner, int32_t count) { UpdateCompanyRoadInfrastructure(static_cast<RoadType>(rt), Owner{owner}, count); },
+	[](uint32_t t) {
+		/* flooding tile with road works, don't forget to remove the effect vehicle too */
+		assert(_current_company == OWNER_WATER);
+		TileIndex tile{t};
+		for (EffectVehicle *v : EffectVehicle::Iterate()) {
+			if (TileVirtXY(v->x_pos, v->y_pos) == tile) {
+				delete v;
+			}
+		}
+	},
+	[](uint32_t t) -> uint16_t {
+		const Town *town = CalcClosestTownFromTile(TileIndex{t});
+		return (town == nullptr ? TownID::Invalid() : town->index).base();
+	},
+	[](uint32_t t) { DoClearSquare(TileIndex{t}); },
+	[](uint32_t t, uint8_t rt, uint8_t owner, bool tram) {
+		TileIndex tile{t};
+		RoadTramType rtt = tram ? RoadTramType::Tram : RoadTramType::Road;
+		UpdateAdjacentLevelCrossingTilesOnLevelCrossingRemoval(tile, GetCrossingRoadAxis(tile));
+
+		/* A full diagonal road tile has two road bits. */
+		UpdateCompanyRoadInfrastructure(static_cast<RoadType>(rt), Owner{owner}, -2);
+
+		Track track = GetCrossingRailTrack(tile);
+		if (GetRoadType(tile, OtherRoadTramType(rtt)) == INVALID_ROADTYPE) {
+			bool reserved = HasCrossingReservation(tile);
+			MakeRailNormal(tile, GetTileOwner(tile), track, GetRailType(tile));
+			if (reserved) SetTrackReservation(tile, track);
+
+			/* Update rail count for level crossings. The plain track should still be accounted
+			 * for, so only subtract the difference to the level crossing cost. */
+			Company *c = Company::GetIfValid(GetTileOwner(tile));
+			if (c != nullptr) {
+				c->infrastructure.rail[GetRailType(tile)] -= LEVELCROSSING_TRACKBIT_FACTOR - 1;
+				DirtyCompanyInfrastructureWindows(c->index);
+			}
+		} else {
+			SetRoadType(tile, rtt, INVALID_ROADTYPE);
+		}
+		MarkTileDirtyByTile(tile);
+		YapfNotifyTrackLayoutChange(tile, track);
+	},
+	[](uint32_t t) { MarkTileDirtyByTile(TileIndex{t}); },
+	[](uint32_t t) { MarkBridgeDirty(TileIndex{t}); },
+};
+
 /**
  * Delete a piece of road.
  * @param tile tile where to remove road from
@@ -321,207 +425,13 @@ static CommandCost RemoveRoad(TileIndex tile, DoCommandFlags flags, RoadBits pie
 {
 	assert(pieces.Any());
 
-	RoadType existing_rt = MayHaveRoad(tile) ? GetRoadType(tile, rtt) : INVALID_ROADTYPE;
-	/* The tile doesn't have the given road type */
-	if (existing_rt == INVALID_ROADTYPE) return CommandCost((rtt == RoadTramType::Tram) ? STR_ERROR_THERE_IS_NO_TRAMWAY : STR_ERROR_THERE_IS_NO_ROAD);
-
-	switch (GetTileType(tile)) {
-		case TileType::Road: {
-			CommandCost ret = EnsureNoVehicleOnGround(tile);
-			if (ret.Failed()) return ret;
-			break;
-		}
-
-		case TileType::Station: {
-			if (!IsDriveThroughStopTile(tile)) return CMD_ERROR;
-
-			CommandCost ret = EnsureNoVehicleOnGround(tile);
-			if (ret.Failed()) return ret;
-			break;
-		}
-
-		case TileType::TunnelBridge: {
-			if (GetTunnelBridgeTransportType(tile) != TransportType::Road) return CMD_ERROR;
-			CommandCost ret = TunnelBridgeIsFree(tile, GetOtherTunnelBridgeEnd(tile));
-			if (ret.Failed()) return ret;
-			break;
-		}
-
-		default:
-			return CMD_ERROR;
-	}
-
-	CommandCost ret = CheckAllowRemoveRoad(tile, pieces, GetRoadOwner(tile, rtt), rtt, flags, town_check);
-	if (ret.Failed()) return ret;
-
-	if (!IsTileType(tile, TileType::Road)) {
-		/* If it's the last roadtype, just clear the whole tile */
-		if (GetRoadType(tile, OtherRoadTramType(rtt)) == INVALID_ROADTYPE) return Command<Commands::LandscapeClear>::Do(flags, tile);
-
-		CommandCost cost(ExpensesType::Construction);
-		if (IsTileType(tile, TileType::TunnelBridge)) {
-			/* Removing any roadbit in the bridge axis removes the roadtype (that's the behaviour remove-long-roads needs) */
-			if (!AxisToRoadBits(DiagDirToAxis(GetTunnelBridgeDirection(tile))).Any(pieces)) return CommandCost((rtt == RoadTramType::Tram) ? STR_ERROR_THERE_IS_NO_TRAMWAY : STR_ERROR_THERE_IS_NO_ROAD);
-
-			TileIndex other_end = GetOtherTunnelBridgeEnd(tile);
-			/* Pay for *every* tile of the bridge or tunnel */
-			uint len = GetTunnelBridgeLength(other_end, tile) + 2;
-			cost.AddCost(len * 2 * RoadClearCost(existing_rt));
-			if (flags.Test(DoCommandFlag::Execute)) {
-				/* A full diagonal road tile has two road bits. */
-				UpdateCompanyRoadInfrastructure(existing_rt, GetRoadOwner(tile, rtt), -(int)(len * 2 * TUNNELBRIDGE_TRACKBIT_FACTOR));
-
-				SetRoadType(other_end, rtt, INVALID_ROADTYPE);
-				SetRoadType(tile,      rtt, INVALID_ROADTYPE);
-
-				/* If the owner of the bridge sells all its road, also move the ownership
-				 * to the owner of the other roadtype, unless the bridge owner is a town. */
-				Owner other_owner = GetRoadOwner(tile, OtherRoadTramType(rtt));
-				if (!IsTileOwner(tile, other_owner) && !IsTileOwner(tile, OWNER_TOWN)) {
-					SetTileOwner(tile, other_owner);
-					SetTileOwner(other_end, other_owner);
-				}
-
-				/* Mark tiles dirty that have been repaved */
-				if (IsBridge(tile)) {
-					MarkBridgeDirty(tile);
-				} else {
-					MarkTileDirtyByTile(tile);
-					MarkTileDirtyByTile(other_end);
-				}
-			}
-		} else {
-			assert(IsDriveThroughStopTile(tile));
-			cost.AddCost(RoadClearCost(existing_rt) * 2);
-			if (flags.Test(DoCommandFlag::Execute)) {
-				/* A full diagonal road tile has two road bits. */
-				UpdateCompanyRoadInfrastructure(existing_rt, GetRoadOwner(tile, rtt), -2);
-				SetRoadType(tile, rtt, INVALID_ROADTYPE);
-				MarkTileDirtyByTile(tile);
-			}
-		}
-		return cost;
-	}
-
-	switch (GetRoadTileType(tile)) {
-		case RoadTileType::Normal: {
-			Slope tileh = GetTileSlope(tile);
-
-			/* Steep slopes behave the same as slopes with one corner raised. */
-			if (IsSteepSlope(tileh)) {
-				tileh = SlopeWithOneCornerRaised(GetHighestSlopeCorner(tileh));
-			}
-
-			RoadBits present = GetRoadBits(tile, rtt);
-			const RoadBits other = GetRoadBits(tile, OtherRoadTramType(rtt));
-			const Foundation f = GetRoadFoundation(tileh, present);
-
-			if (HasRoadWorks(tile) && _current_company != OWNER_WATER) return CommandCost(STR_ERROR_ROAD_WORKS_IN_PROGRESS);
-
-			/* Autocomplete to a straight road
-			 * @li if the bits of the other roadtypes result in another foundation
-			 * @li if build on slopes is disabled */
-			if ((IsStraightRoad(other) && other.Any(_invalid_tileh_slopes_road[0][tileh & SLOPE_ELEVATED])) ||
-					(tileh != SLOPE_FLAT && !_settings_game.construction.build_on_slopes)) {
-				pieces.Set(MirrorRoadBits(pieces));
-			}
-
-			/* limit the bits to delete to the existing bits. */
-			pieces &= present;
-			if (pieces.None()) return CommandCost((rtt == RoadTramType::Tram) ? STR_ERROR_THERE_IS_NO_TRAMWAY : STR_ERROR_THERE_IS_NO_ROAD);
-
-			/* Now set present what it will be after the remove */
-			present.Flip(pieces);
-
-			/* Check for invalid RoadBit combinations on slopes */
-			if (tileh != SLOPE_FLAT && present.Any() &&
-					_invalid_tileh_slopes_road[0][tileh & SLOPE_ELEVATED].All(present)) {
-				return CMD_ERROR;
-			}
-
-			if (flags.Test(DoCommandFlag::Execute)) {
-				if (HasRoadWorks(tile)) {
-					/* flooding tile with road works, don't forget to remove the effect vehicle too */
-					assert(_current_company == OWNER_WATER);
-					for (EffectVehicle *v : EffectVehicle::Iterate()) {
-						if (TileVirtXY(v->x_pos, v->y_pos) == tile) {
-							delete v;
-						}
-					}
-				}
-
-				UpdateCompanyRoadInfrastructure(existing_rt, GetRoadOwner(tile, rtt), -static_cast<int>(pieces.Count()));
-
-				if (present.None()) {
-					/* No other road type, just clear tile. */
-					if (GetRoadType(tile, OtherRoadTramType(rtt)) == INVALID_ROADTYPE) {
-						/* Includes MarkTileDirtyByTile() */
-						DoClearSquare(tile);
-					} else {
-						if (rtt == RoadTramType::Road && IsRoadOwner(tile, rtt, OWNER_TOWN)) {
-							/* Update nearest-town index */
-							const Town *town = CalcClosestTownFromTile(tile);
-							SetTownIndex(tile, town == nullptr ? TownID::Invalid() : town->index);
-						}
-						if (rtt == RoadTramType::Road) SetDisallowedRoadDirections(tile, {});
-						SetRoadBits(tile, {}, rtt);
-						SetRoadType(tile, rtt, INVALID_ROADTYPE);
-						MarkTileDirtyByTile(tile);
-					}
-				} else {
-					/* When bits are removed, you *always* end up with something that
-					 * is not a complete straight road tile. However, trams do not have
-					 * onewayness, so they cannot remove it either. */
-					if (rtt == RoadTramType::Road) SetDisallowedRoadDirections(tile, {});
-					SetRoadBits(tile, present, rtt);
-					MarkTileDirtyByTile(tile);
-				}
-			}
-
-			CommandCost cost(ExpensesType::Construction, pieces.Count() * RoadClearCost(existing_rt));
-			/* If we build a foundation we have to pay for it. */
-			if (f == Foundation::None && GetRoadFoundation(tileh, present) != Foundation::None) cost.AddCost(_price[Price::BuildFoundation]);
-
-			return cost;
-		}
-
-		case RoadTileType::Crossing: {
-			if (pieces.Any(ComplementRoadBits(GetCrossingRoadBits(tile)))) {
-				return CMD_ERROR;
-			}
-
-			if (flags.Test(DoCommandFlag::Execute)) {
-				UpdateAdjacentLevelCrossingTilesOnLevelCrossingRemoval(tile, GetCrossingRoadAxis(tile));
-
-				/* A full diagonal road tile has two road bits. */
-				UpdateCompanyRoadInfrastructure(existing_rt, GetRoadOwner(tile, rtt), -2);
-
-				Track track = GetCrossingRailTrack(tile);
-				if (GetRoadType(tile, OtherRoadTramType(rtt)) == INVALID_ROADTYPE) {
-					bool reserved = HasCrossingReservation(tile);
-					MakeRailNormal(tile, GetTileOwner(tile), track, GetRailType(tile));
-					if (reserved) SetTrackReservation(tile, track);
-
-					/* Update rail count for level crossings. The plain track should still be accounted
-					 * for, so only subtract the difference to the level crossing cost. */
-					Company *c = Company::GetIfValid(GetTileOwner(tile));
-					if (c != nullptr) {
-						c->infrastructure.rail[GetRailType(tile)] -= LEVELCROSSING_TRACKBIT_FACTOR - 1;
-						DirtyCompanyInfrastructureWindows(c->index);
-					}
-				} else {
-					SetRoadType(tile, rtt, INVALID_ROADTYPE);
-				}
-				MarkTileDirtyByTile(tile);
-				YapfNotifyTrackLayoutChange(tile, track);
-			}
-			return CommandCost(ExpensesType::Construction, RoadClearCost(existing_rt) * 2);
-		}
-
-		default:
-		case RoadTileType::Depot:
-			return CMD_ERROR;
-	}
+	/* The checks, the cost and the map changes are in Rust: rust/openrttd/src/command/road.rs. */
+	RoadCommandContext ctx{flags, CommandCost()};
+	RttdRemoveRoad params{tile.base(), static_cast<uint8_t>(pieces.base()), rtt == RoadTramType::Tram, flags.Test(DoCommandFlag::Execute), town_check,
+			_current_company == OWNER_WATER, _settings_game.construction.build_on_slopes, _price[Price::BuildFoundation].base()};
+	RttdRemoveRoadHost host = _remove_road_host;
+	host.ctx = &ctx;
+	return RoadCommandResult(rttd_cmd_remove_road(&params, &host), ctx);
 }
 
 
@@ -591,48 +501,6 @@ static CommandCost CheckRoadSlope(Slope tileh, RoadBits *pieces, RoadBits existi
 	return CMD_ERROR;
 }
 
-/** The context of a road command in Rust: its flags, and the error of a failed check or sub-command. */
-struct RoadCommandContext {
-	DoCommandFlags flags; ///< The flags of the command.
-	CommandCost error; ///< The error of a failed check or sub-command.
-};
-
-/**
- * Keep the outcome of a check or sub-command for Rust.
- * @param ctx The command context.
- * @param ret The outcome.
- * @return Whether it succeeded.
- */
-static bool RoadCheck(void *ctx, CommandCost &&ret)
-{
-	if (ret.Succeeded()) return true;
-	static_cast<RoadCommandContext *>(ctx)->error = std::move(ret);
-	return false;
-}
-
-/**
- * The command cost of the outcome of a road command in Rust.
- * @param res The outcome.
- * @param ctx The command context.
- * @param errors The error messages of the command, by error code.
- * @return The command cost.
- */
-static CommandCost RoadCommandResult(const RttdCmdResult &res, RoadCommandContext &ctx, std::span<const StringID> errors)
-{
-	switch (res.status) {
-		case 0: return CommandCost(ExpensesType::Construction, res.cost);
-		case 1: return std::move(ctx.error);
-		case 2: return CommandCost(errors[res.error]);
-		default: return CMD_ERROR;
-	}
-}
-
-/** The error messages of building roads, by error code of rust/openrttd/src/command/road.rs. */
-static const StringID _build_road_errors[] = {
-	INVALID_STRING_ID, STR_ERROR_ROAD_WORKS_IN_PROGRESS, STR_ERROR_ONEWAY_ROADS_CAN_T_HAVE_JUNCTION, STR_ERROR_ALREADY_BUILT,
-	STR_ERROR_CROSSING_DISALLOWED_ROAD, STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION, STR_ERROR_CROSSING_DISALLOWED_RAIL,
-};
-
 static const RttdBuildRoadHost _build_road_host{
 	nullptr,
 	[](void *ctx, uint8_t owner, uint32_t t) {
@@ -687,7 +555,7 @@ static const RttdBuildRoadHost _build_road_host{
 		MarkDirtyAdjacentLevelCrossingTiles(tile, GetCrossingRoadAxis(tile));
 		MarkTileDirtyByTile(tile);
 	},
-	[](uint8_t rt, uint8_t owner, uint32_t count) { UpdateCompanyRoadInfrastructure(static_cast<RoadType>(rt), Owner{owner}, count); },
+	[](uint8_t rt, uint8_t owner, int32_t count) { UpdateCompanyRoadInfrastructure(static_cast<RoadType>(rt), Owner{owner}, count); },
 	[](uint32_t t) { MarkTileDirtyByTile(TileIndex{t}); },
 	[](uint32_t t) { MarkBridgeDirty(TileIndex{t}); },
 };
@@ -738,7 +606,7 @@ CommandCost CmdBuildRoad(DoCommandFlags flags, TileIndex tile, RoadBits pieces, 
 			_settings_game.construction.crossing_with_competitor, company == OWNER_TOWN || company == OWNER_DEITY, _price[Price::BuildFoundation].base()};
 	RttdBuildRoadHost host = _build_road_host;
 	host.ctx = &ctx;
-	return RoadCommandResult(rttd_cmd_build_road(&params, &host), ctx, _build_road_errors);
+	return RoadCommandResult(rttd_cmd_build_road(&params, &host), ctx);
 }
 
 /**
@@ -761,6 +629,42 @@ static bool CanConnectToRoad(TileIndex tile, RoadType rt, DiagDirection dir)
 	RoadBits bits = GetAnyRoadBits(tile, rtt, false);
 	return bits.Any(DiagDirToRoadBits(ReverseDiagDir(dir)));
 }
+
+/** The context of building or removing long roads. */
+struct LongRoadContext : RoadCommandContext {
+	RoadType rt; ///< The road type.
+};
+
+static const RttdLongRoadHost _long_road_host{
+	nullptr,
+	[](uint32_t t, uint8_t rt, uint8_t dir) { return CanConnectToRoad(TileIndex{t}, static_cast<RoadType>(rt), static_cast<DiagDirection>(dir)); },
+	[](void *ctx, uint32_t t, uint8_t bits, uint8_t drd, int64_t *cost) -> uint8_t {
+		LongRoadContext *lctx = static_cast<LongRoadContext *>(static_cast<RoadCommandContext *>(ctx));
+		CommandCost ret = Command<Commands::BuildRoad>::Do(lctx->flags, TileIndex{t}, RoadBits{bits}, lctx->rt, DisallowedRoadDirections{drd}, TownID::Invalid());
+		*cost = ret.GetCost().base();
+		if (ret.Succeeded()) return 0;
+		bool already_built = ret.GetErrorMessage() == STR_ERROR_ALREADY_BUILT;
+		lctx->error = std::move(ret);
+		return already_built ? 1 : 2;
+	},
+	[](void *ctx, uint32_t t, uint8_t bits, bool execute, bool town_check, int64_t *cost) {
+		LongRoadContext *lctx = static_cast<LongRoadContext *>(static_cast<RoadCommandContext *>(ctx));
+		DoCommandFlags flags = lctx->flags;
+		if (!execute) flags.Reset(DoCommandFlag::Execute);
+		CommandCost ret = RemoveRoad(TileIndex{t}, flags, RoadBits{bits}, GetRoadTramType(lctx->rt), town_check);
+		*cost = ret.GetCost().base();
+		if (ret.Succeeded()) return true;
+		/* Some errors are more equal than others. */
+		switch (lctx->error.GetErrorMessage().base()) {
+			case STR_ERROR_OWNED_BY.base():
+			case STR_ERROR_LOCAL_AUTHORITY_REFUSES_TO_ALLOW_THIS.base():
+				break;
+			default:
+				lctx->error = std::move(ret);
+		}
+		return false;
+	},
+};
 
 /**
  * Build a long piece of road.
@@ -787,80 +691,13 @@ CommandCost CmdBuildLongRoad(DoCommandFlags flags, TileIndex end_tile, TileIndex
 	if (axis == Axis::X && TileY(start_tile) != TileY(end_tile)) return CMD_ERROR; // x-axis
 	if (axis == Axis::Y && TileX(start_tile) != TileX(end_tile)) return CMD_ERROR; // y-axis
 
-	DiagDirection dir = AxisToDiagDir(axis);
-
-	/* Swap direction, also the half-tile drag vars. */
-	if (start_tile > end_tile || (start_tile == end_tile && start_half)) {
-		dir = ReverseDiagDir(dir);
-		start_half = !start_half;
-		end_half = !end_half;
-		if (drd == DisallowedRoadDirection::Northbound || drd == DisallowedRoadDirection::Southbound) drd.Flip({DisallowedRoadDirection::Northbound, DisallowedRoadDirection::Southbound});
-	}
-
-	/* On the X-axis, we have to swap the initial bits, so they
-	 * will be interpreted correctly in the GTTS. Furthermore
-	 * when you just 'click' on one tile to build them. */
-	if ((drd == DisallowedRoadDirection::Northbound || drd == DisallowedRoadDirection::Southbound) && (axis == Axis::Y) == (start_tile == end_tile && start_half == end_half)) drd.Flip({DisallowedRoadDirection::Northbound, DisallowedRoadDirection::Southbound});
-
-	CommandCost cost(ExpensesType::Construction);
-	CommandCost last_error = CMD_ERROR;
-	TileIndex tile = start_tile;
-	bool had_bridge = false;
-	bool had_tunnel = false;
-	bool had_success = false;
-
-	/* Start tile is the first tile clicked by the user. */
-	for (;;) {
-		RoadBits bits = AxisToRoadBits(axis);
-
-		/* Determine which road parts should be built. */
-		if (!is_ai && start_tile != end_tile) {
-			/* Only build the first and last roadbit if they can connect to something. */
-			if (tile == end_tile && !CanConnectToRoad(tile, rt, dir)) {
-				bits = DiagDirToRoadBits(ReverseDiagDir(dir));
-			} else if (tile == start_tile && !CanConnectToRoad(tile, rt, ReverseDiagDir(dir))) {
-				bits = DiagDirToRoadBits(dir);
-			}
-		} else {
-			/* Road parts only have to be built at the start tile or at the end tile. */
-			if (tile == end_tile && !end_half) bits &= DiagDirToRoadBits(ReverseDiagDir(dir));
-			if (tile == start_tile && start_half) bits &= DiagDirToRoadBits(dir);
-		}
-
-		CommandCost ret = Command<Commands::BuildRoad>::Do(flags, tile, bits, rt, drd, TownID::Invalid());
-		if (!is_ai && ret.GetErrorMessage() == STR_ERROR_ALREADY_BUILT) had_success = true;
-		if (ret.Failed()) {
-			last_error = std::move(ret);
-			if (last_error.GetErrorMessage() != STR_ERROR_ALREADY_BUILT) {
-				if (is_ai) return last_error;
-				if (had_success) break; // Keep going if we haven't constructed any road yet, skipping the start of the drag
-			}
-		} else {
-			had_success = true;
-			/* Only pay for the upgrade on one side of the bridges and tunnels */
-			if (IsTileType(tile, TileType::TunnelBridge)) {
-				if (IsBridge(tile)) {
-					if (!had_bridge || GetTunnelBridgeDirection(tile) == dir) {
-						cost.AddCost(ret.GetCost());
-					}
-					had_bridge = true;
-				} else { // IsTunnel(tile)
-					if (!had_tunnel || GetTunnelBridgeDirection(tile) == dir) {
-						cost.AddCost(ret.GetCost());
-					}
-					had_tunnel = true;
-				}
-			} else {
-				cost.AddCost(ret.GetCost());
-			}
-		}
-
-		if (tile == end_tile) break;
-
-		tile += TileOffsByDiagDir(dir);
-	}
-
-	return had_success ? cost : last_error;
+	/* The drag and the road bits of every tile are in Rust: rust/openrttd/src/command/road.rs. */
+	LongRoadContext ctx{{flags, CMD_ERROR}, rt};
+	RttdLongRoad params{start_tile.base(), end_tile.base(), rt, to_underlying(axis), static_cast<uint8_t>(drd.base()), start_half, end_half, is_ai,
+			flags.Test(DoCommandFlag::Execute), Map::SizeX(), 0};
+	RttdLongRoadHost host = _long_road_host;
+	host.ctx = static_cast<RoadCommandContext *>(&ctx);
+	return RoadCommandResult(rttd_cmd_build_long_road(&params, &host), ctx);
 }
 
 /**
@@ -876,8 +713,6 @@ CommandCost CmdBuildLongRoad(DoCommandFlags flags, TileIndex end_tile, TileIndex
  */
 std::tuple<CommandCost, Money> CmdRemoveLongRoad(DoCommandFlags flags, TileIndex end_tile, TileIndex start_tile, RoadType rt, Axis axis, bool start_half, bool end_half)
 {
-	CommandCost cost(ExpensesType::Construction);
-
 	if (start_tile >= Map::Size()) return { CMD_ERROR, 0 };
 	if (!ValParamRoadType(rt) || !IsValidAxis(axis)) return { CMD_ERROR, 0 };
 
@@ -885,57 +720,53 @@ std::tuple<CommandCost, Money> CmdRemoveLongRoad(DoCommandFlags flags, TileIndex
 	if (axis == Axis::X && TileY(start_tile) != TileY(end_tile)) return { CMD_ERROR, 0 }; // x-axis
 	if (axis == Axis::Y && TileX(start_tile) != TileX(end_tile)) return { CMD_ERROR, 0 }; // y-axis
 
-	/* Swap start and ending tile, also the half-tile drag vars. */
-	if (start_tile > end_tile || (start_tile == end_tile && start_half)) {
-		std::swap(start_tile, end_tile);
-		std::swap(start_half, end_half);
+	/* The drag and the money check are in Rust: rust/openrttd/src/command/road.rs. */
+	LongRoadContext ctx{{flags, CMD_ERROR}, rt};
+	RttdLongRoad params{start_tile.base(), end_tile.base(), rt, to_underlying(axis), 0, start_half, end_half, false,
+			flags.Test(DoCommandFlag::Execute), Map::SizeX(), GetAvailableMoneyForCommand().base()};
+	RttdLongRoadHost host = _long_road_host;
+	host.ctx = static_cast<RoadCommandContext *>(&ctx);
+	RttdRemoveLongResult res = rttd_cmd_remove_long_road(&params, &host);
+	CommandCost ret = RoadCommandResult(res.result, ctx);
+	if (res.out_of_money) {
+		return { ret, ExtractCommandCost(Command<Commands::RemoveRoadLong>::Do(DoCommandFlags{flags}.Reset(DoCommandFlag::Execute), TileIndex{res.end}, TileIndex{res.start}, rt, axis, res.start_half, res.end_half)).GetCost() };
 	}
+	return { ret, 0 };
+}
 
-	Money money_available = GetAvailableMoneyForCommand();
-	Money money_spent = 0;
-	TileIndex tile = start_tile;
-	CommandCost last_error = CMD_ERROR;
-	bool had_success = false;
-	/* Start tile is the small number. */
-	for (;;) {
-		RoadBits bits = AxisToRoadBits(axis);
-
-		if (tile == end_tile && !end_half) bits &= RoadBits{RoadBit::NW, RoadBit::NE};
-		if (tile == start_tile && start_half) bits &= RoadBits{RoadBit::SE, RoadBit::SW};
-
-		/* try to remove the halves. */
-		if (bits.Any()) {
-			RoadTramType rtt = GetRoadTramType(rt);
-			CommandCost ret = RemoveRoad(tile, DoCommandFlags{flags}.Reset(DoCommandFlag::Execute), bits, rtt, true);
-			if (ret.Succeeded()) {
-				if (flags.Test(DoCommandFlag::Execute)) {
-					money_spent += ret.GetCost();
-					if (money_spent > 0 && money_spent > money_available) {
-						return { cost, ExtractCommandCost(Command<Commands::RemoveRoadLong>::Do(DoCommandFlags{flags}.Reset(DoCommandFlag::Execute), end_tile, start_tile, rt, axis, start_half, end_half)).GetCost() };
-					}
-					RemoveRoad(tile, flags, bits, rtt, false);
-				}
-				cost.AddCost(ret.GetCost());
-				had_success = true;
-			} else {
-				/* Some errors are more equal than others. */
-				switch (last_error.GetErrorMessage().base()) {
-					case STR_ERROR_OWNED_BY.base():
-					case STR_ERROR_LOCAL_AUTHORITY_REFUSES_TO_ALLOW_THIS.base():
-						break;
-					default:
-						last_error = std::move(ret);
-				}
+static const RttdRoadDepotHost _road_depot_host{
+	nullptr,
+	[](void *ctx, uint32_t t) { return RoadCheck(ctx, CheckTileOwnership(TileIndex{t})); },
+	[](void *ctx, uint32_t t) { return RoadCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+	[](void *ctx, uint32_t t, int64_t base, int64_t *total) {
+		CommandCost cost(ExpensesType::Construction, base);
+		cost.AddCost(Command<Commands::LandscapeClear>::Do(static_cast<RoadCommandContext *>(ctx)->flags, TileIndex{t}));
+		*total = cost.GetCost().base();
+		return RoadCheck(ctx, std::move(cost));
+	},
+	[](void *ctx, uint32_t t) -> uint8_t {
+		TileIndex tile{t};
+		if (IsBridgeAbove(tile)) {
+			int height_diff = GetTileMaxZ(tile) + MINIMAL_DEPOT_BRIDGE_HEIGHT - GetBridgeHeight(GetSouthernBridgeEnd(tile));
+			if (height_diff > 0) {
+				static_cast<RoadCommandContext *>(ctx)->error = CommandCostWithParam(STR_ERROR_BRIDGE_TOO_LOW_FOR_ROADVEH_DEPOT, height_diff * TILE_HEIGHT_STEP);
+				return 1;
 			}
 		}
+		return Depot::CanAllocateItem() ? 0 : 2;
+	},
+	[](uint32_t t, uint8_t r, uint8_t dir) {
+		TileIndex tile{t};
+		RoadType rt = static_cast<RoadType>(r);
+		Depot *dep = Depot::Create(tile);
+		MakeRoadDepot(tile, _current_company, dep->index, static_cast<DiagDirection>(dir), rt);
+		MakeDefaultName(dep);
 
-		if (tile == end_tile) break;
-
-		tile += TileOffsByAxis(axis);
-	}
-
-	return { had_success ? cost : last_error, 0 };
-}
+		/* A road depot has two road bits. */
+		UpdateCompanyRoadInfrastructure(rt, _current_company, ROAD_DEPOT_TRACKBIT_FACTOR);
+	},
+	[](uint32_t t) { MarkTileDirtyByTile(TileIndex{t}); },
+};
 
 /**
  * Build a road depot.
@@ -949,59 +780,13 @@ CommandCost CmdBuildRoadDepot(DoCommandFlags flags, TileIndex tile, RoadType rt,
 {
 	if (!ValParamRoadType(rt) || !IsValidDiagDirection(dir)) return CMD_ERROR;
 
-	CommandCost cost(ExpensesType::Construction);
-
-	Slope tileh = GetTileSlope(tile);
-	if (tileh != SLOPE_FLAT) {
-		if (!_settings_game.construction.build_on_slopes) return CommandCost(STR_ERROR_FLAT_LAND_REQUIRED);
-		if (!CanBuildDepotByTileh(dir, tileh)) return CommandCost(STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
-		cost.AddCost(_price[Price::BuildFoundation]);
-	}
-
-	/* Allow the user to rotate the depot instead of having to destroy it and build it again */
-	bool rotate_existing_depot = false;
-	if (IsRoadDepotTile(tile) && (HasRoadTypeTram(tile) ? rt == GetRoadTypeTram(tile) : rt == GetRoadTypeRoad(tile)))
-	{
-		CommandCost ret = CheckTileOwnership(tile);
-		if (ret.Failed()) return ret;
-
-		if (dir == GetRoadDepotDirection(tile)) return CommandCost();
-
-		ret = EnsureNoVehicleOnGround(tile);
-		if (ret.Failed()) return ret;
-
-		rotate_existing_depot = true;
-	}
-
-	if (!rotate_existing_depot) {
-		cost.AddCost(Command<Commands::LandscapeClear>::Do(flags, tile));
-		if (cost.Failed()) return cost;
-
-		if (IsBridgeAbove(tile)) {
-			int height_diff = GetTileMaxZ(tile) + MINIMAL_DEPOT_BRIDGE_HEIGHT - GetBridgeHeight(GetSouthernBridgeEnd(tile));
-			if (height_diff > 0) return CommandCostWithParam(STR_ERROR_BRIDGE_TOO_LOW_FOR_ROADVEH_DEPOT, height_diff * TILE_HEIGHT_STEP);
-		}
-
-		if (!Depot::CanAllocateItem()) return CMD_ERROR;
-	}
-
-	if (flags.Test(DoCommandFlag::Execute)) {
-		if (rotate_existing_depot) {
-			SetRoadDepotExitDirection(tile, dir);
-		} else {
-			Depot *dep = Depot::Create(tile);
-			MakeRoadDepot(tile, _current_company, dep->index, dir, rt);
-			MakeDefaultName(dep);
-
-			/* A road depot has two road bits. */
-			UpdateCompanyRoadInfrastructure(rt, _current_company, ROAD_DEPOT_TRACKBIT_FACTOR);
-		}
-
-		MarkTileDirtyByTile(tile);
-	}
-
-	cost.AddCost(_price[Price::BuildDepotRoad]);
-	return cost;
+	/* The checks, the cost and rotating depots are in Rust: rust/openrttd/src/command/road.rs. */
+	RoadCommandContext ctx{flags, CommandCost()};
+	RttdRoadDepot params{tile.base(), rt, to_underlying(dir), flags.Test(DoCommandFlag::Execute), _settings_game.construction.build_on_slopes,
+			_price[Price::BuildFoundation].base(), _price[Price::BuildDepotRoad].base()};
+	RttdRoadDepotHost host = _road_depot_host;
+	host.ctx = &ctx;
+	return RoadCommandResult(rttd_cmd_build_road_depot(&params, &host), ctx);
 }
 
 static CommandCost RemoveRoadDepot(TileIndex tile, DoCommandFlags flags)
