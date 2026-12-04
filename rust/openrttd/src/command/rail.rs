@@ -74,6 +74,8 @@ pub const ERR_CROSSING_DISALLOWED_RAIL: u8 = 8;
 pub const ERR_CROSSING_DISALLOWED_ROAD: u8 = 9;
 pub const ERR_THERE_IS_NO_RAILROAD_TRACK: u8 = 10;
 pub const ERR_FLAT_LAND_REQUIRED: u8 = 11;
+pub const ERR_NO_SUITABLE_RAILROAD_TRACK: u8 = 12;
+pub const ERR_THERE_ARE_NO_SIGNALS: u8 = 13;
 
 /// `_valid_tracks_without_foundation`, by non-steep slope.
 const VALID_WITHOUT_FOUNDATION: [u8; 15] = [
@@ -831,6 +833,543 @@ pub fn build_train_depot(p: &TrainDepot, h: &TrainDepotHost) -> CmdResult {
     CmdResult::ok(cost.saturating_add(p.depot_price).saturating_add(cb!(h.rail_build_cost(p.railtype))))
 }
 
+/// `_signal_on_track`, `_signal_along_trackdir` and `_signal_against_trackdir`.
+const SIGNAL_ON_TRACK: [u8; 6] = [0xC, 0xC, 0xC, 0x3, 0xC, 0x3];
+const SIGNAL_ALONG_TRACKDIR: [u8; 14] = [0x8, 0x8, 0x8, 0x2, 0x4, 0x1, 0, 0, 0x4, 0x4, 0x4, 0x1, 0x8, 0x2];
+const SIGNAL_AGAINST_TRACKDIR: [u8; 14] = [0x4, 0x4, 0x4, 0x1, 0x8, 0x2, 0, 0, 0x8, 0x8, 0x8, 0x2, 0x4, 0x1];
+/// `SignalType`.
+const SIGTYPE_BLOCK: u8 = 0;
+const SIGTYPE_ENTRY: u8 = 1;
+const SIGTYPE_EXIT: u8 = 2;
+const SIGTYPE_PATH: u8 = 4;
+const SIGTYPE_PATH_ONEWAY: u8 = 5;
+/// `SignalVariant`.
+const SIG_ELECTRIC: u8 = 0;
+const SIG_SEMAPHORE: u8 = 1;
+/// `TILE_AXIAL_DISTANCE` and `TILE_CORNER_DISTANCE`.
+const TILE_AXIAL_DISTANCE: i32 = 192;
+const TILE_CORNER_DISTANCE: i32 = 128;
+
+/// `IsPbsSignal`.
+fn is_pbs_signal(s: u8) -> bool {
+    s == SIGTYPE_PATH || s == SIGTYPE_PATH_ONEWAY
+}
+
+/// The signal accessors of plain rail tiles (`src/rail_map.h`).
+impl MapState {
+    /// The bit positions of the signal type and variant of a track in `m2`.
+    fn signal_pos(track: u8) -> (u32, u32) {
+        if track == 3 || track == 5 { (4, 7) } else { (0, 3) }
+    }
+
+    fn present_signals(&self, t: TileIndex) -> u8 {
+        self.base(t).m3 >> 4
+    }
+
+    fn set_present_signals(&mut self, t: TileIndex, signals: u8) {
+        let b = self.base_mut(t);
+        b.m3 = (b.m3 & 0x0F) | (signals << 4);
+    }
+
+    fn signal_states(&self, t: TileIndex) -> u8 {
+        self.base(t).m4 >> 4
+    }
+
+    fn set_signal_states(&mut self, t: TileIndex, states: u8) {
+        let b = self.base_mut(t);
+        b.m4 = (b.m4 & 0x0F) | ((states & 0xF) << 4);
+    }
+
+    fn rail_signal_type(&self, t: TileIndex, track: u8) -> u8 {
+        ((self.base(t).m2 >> Self::signal_pos(track).0) & 7) as u8
+    }
+
+    fn set_rail_signal_type(&mut self, t: TileIndex, track: u8, s: u8) {
+        let pos = Self::signal_pos(track).0;
+        let b = self.base_mut(t);
+        b.m2 = (b.m2 & !(7 << pos)) | (s as u16) << pos;
+    }
+
+    fn signal_variant(&self, t: TileIndex, track: u8) -> u8 {
+        ((self.base(t).m2 >> Self::signal_pos(track).1) & 1) as u8
+    }
+
+    fn set_signal_variant(&mut self, t: TileIndex, track: u8, v: u8) {
+        let pos = Self::signal_pos(track).1;
+        let b = self.base_mut(t);
+        b.m2 = (b.m2 & !(1 << pos)) | (v as u16) << pos;
+    }
+
+    /// `SetHasSignals`.
+    fn set_has_signals(&mut self, t: TileIndex, signals: bool) {
+        let b = self.base_mut(t);
+        b.m5 = (b.m5 & 0x3F) | (signals as u8) << 6;
+    }
+
+    /// `CycleSignalSide`: both directions, then one, then the other.
+    fn cycle_signal_side(&mut self, t: TileIndex, track: u8) {
+        let pos = if track == 3 || track == 5 { 4 } else { 6 };
+        let mut sig = (self.base(t).m3 >> pos) & 3;
+        sig = sig.wrapping_sub(1);
+        if sig == 0 {
+            sig = if is_pbs_signal(self.rail_signal_type(t, track)) { 2 } else { 3 };
+        }
+        let b = self.base_mut(t);
+        b.m3 = (b.m3 & !(3 << pos)) | (sig & 3) << pos;
+    }
+}
+
+/// The C++ parts of building and removing signals; the context remembers the train whose reservation was freed.
+#[repr(C)]
+pub struct SignalHost {
+    pub ctx: *mut c_void,
+    /// `CheckTileOwnership(tile)`.
+    pub check_tile_ownership: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> bool,
+    /// Building: free the reservation of the train holding a reserved track (remembered by the context).
+    /// Removing: find the train whose reservation ends at the signal (`GetTrainForReservation`).
+    pub find_train: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, track: u8),
+    /// Add to the signal infrastructure of a company and redraw its window.
+    pub add_signal_infrastructure: unsafe extern "C" fn(owner: u8, delta: i32),
+    /// `EnsureNoVehicleOnGround(tile).Succeeded()`.
+    pub no_vehicle: unsafe extern "C" fn(tile: u32) -> bool,
+    /// Redraw, update the signals and the pathfinder, and reserve a path again for the remembered train.
+    pub signal_changed: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, track: u8),
+}
+
+/// The parameters of `CmdBuildSingleSignal`, after validation of the signal types.
+#[repr(C)]
+pub struct BuildSignal {
+    pub tile: u32,
+    pub track: u8,
+    pub sigtype: u8,
+    pub sigvar: u8,
+    pub convert_signal: bool,
+    pub skip_existing_signals: bool,
+    pub ctrl_pressed: bool,
+    pub cycle_start: u8,
+    pub cycle_stop: u8,
+    pub num_dir_cycle: u8,
+    pub signals_copy: u8,
+    pub execute: bool,
+    /// `_price[Price::BuildSignals]` and `_price[Price::ClearSignals]`.
+    pub build_price: i64,
+    pub clear_price: i64,
+}
+
+/// `CmdBuildSingleSignal`: `Some(cost)` with the expense type of construction, `None` for a free change without
+/// expense type, and the errors.
+pub fn build_signal(p: &BuildSignal, h: &SignalHost) -> Result<Option<i64>, CmdResult> {
+    let ctx = h.ctx;
+    let tile = p.tile;
+    let track = p.track;
+    let mut sigtype = p.sigtype;
+    let mut sigvar = p.sigvar;
+    if p.ctrl_pressed {
+        sigvar = if sigvar == SIG_ELECTRIC { SIG_SEMAPHORE } else { SIG_ELECTRIC };
+    }
+    let m = map();
+
+    // Signals can only be built on plain rail tiles, on an existing track.
+    if !(m.is_tile_type(tile, TileType::Railway) && m.rail_tile_type(tile) <= RAIL_TILE_SIGNALS) || m.track_bits(tile) & (1 << track) == 0 {
+        return Err(CmdResult::error(ERR_THERE_IS_NO_RAILROAD_TRACK));
+    }
+    // Protect against invalid signal copying.
+    let on_track = SIGNAL_ON_TRACK[track as usize];
+    if p.signals_copy != 0 && p.signals_copy & on_track == 0 {
+        return Err(CmdResult::cmd_error());
+    }
+    if !cb!(h.check_tile_ownership(ctx, tile)) {
+        return Err(CmdResult::context_error());
+    }
+    let m = map();
+    // A valid track combination for signals (no overlap).
+    if tracks_overlap(m.track_bits(tile)) {
+        return Err(CmdResult::error(ERR_NO_SUITABLE_RAILROAD_TRACK));
+    }
+    let has_signal = has_signal_on_track(m, tile, track);
+    // Not changing an existing signal is no error.
+    if p.skip_existing_signals && has_signal {
+        return Ok(None);
+    }
+    // A signal can only be converted if there is one.
+    if p.convert_signal && !has_signal {
+        return Err(CmdResult::error(ERR_THERE_ARE_NO_SIGNALS));
+    }
+
+    let convert_cost = p.build_price.saturating_add(p.clear_price);
+    let cost = if !has_signal {
+        // Building new signals.
+        Some(p.build_price)
+    } else if p.signals_copy != 0 && sigvar != m.signal_variant(tile, track) {
+        // Converting signals <-> semaphores.
+        Some(convert_cost)
+    } else if p.convert_signal {
+        // Changing the variant (light or semaphore) costs money, changing the type is free.
+        if p.ctrl_pressed || m.signal_variant(tile, track) != sigvar { Some(convert_cost) } else { None }
+    } else {
+        // Changing the orientation or number of signals is free.
+        None
+    };
+
+    if p.execute {
+        // The new or changed signal could block a path: the reservation is freed and redone later.
+        cb!(h.find_train(ctx, tile, track));
+        let m = map();
+        if m.rail_tile_type(tile) != RAIL_TILE_SIGNALS {
+            // No signals at all on this tile yet: all signals are on, none built.
+            m.set_has_signals(tile, true);
+            m.set_signal_states(tile, 0xF);
+            m.set_present_signals(tile, 0);
+            m.set_rail_signal_type(tile, track, sigtype);
+            m.set_signal_variant(tile, track, sigvar);
+        }
+
+        let owner = m.tile_owner(tile);
+        let old_count = m.present_signals(tile).count_ones() as i32;
+
+        if p.signals_copy == 0 {
+            if !has_signal_on_track(m, tile, track) {
+                // Build new signals.
+                let add = if is_pbs_signal(sigtype) { on_track & on_track.wrapping_sub(1) } else { on_track };
+                let present = m.present_signals(tile) | add;
+                m.set_present_signals(tile, present);
+                m.set_rail_signal_type(tile, track, sigtype);
+                m.set_signal_variant(tile, track, sigvar);
+                for _ in 0..p.num_dir_cycle {
+                    m.cycle_signal_side(tile, track);
+                }
+            } else if p.convert_signal {
+                if p.ctrl_pressed {
+                    // Toggle the present signal variant; the type is queried for the PBS check below.
+                    let v = if m.signal_variant(tile, track) == SIG_ELECTRIC { SIG_SEMAPHORE } else { SIG_ELECTRIC };
+                    m.set_signal_variant(tile, track, v);
+                    sigtype = m.rail_signal_type(tile, track);
+                } else {
+                    // Convert the present signal to the chosen type and variant.
+                    m.set_rail_signal_type(tile, track, sigtype);
+                    m.set_signal_variant(tile, track, sigvar);
+                    if is_pbs_signal(sigtype) && m.present_signals(tile) & on_track == on_track {
+                        let present = (m.present_signals(tile) & !on_track) | (on_track & on_track.wrapping_sub(1));
+                        m.set_present_signals(tile, present);
+                    }
+                }
+            } else if p.ctrl_pressed {
+                // Cycle between the cycle start and stop types.
+                sigtype = m.rail_signal_type(tile, track) + 1;
+                if sigtype < p.cycle_start || sigtype > p.cycle_stop {
+                    sigtype = p.cycle_start;
+                }
+                m.set_rail_signal_type(tile, track, sigtype);
+                if is_pbs_signal(sigtype) && m.present_signals(tile) & on_track == on_track {
+                    let present = (m.present_signals(tile) & !on_track) | (on_track & on_track.wrapping_sub(1));
+                    m.set_present_signals(tile, present);
+                }
+            } else {
+                // Cycle the signal side: both -> left -> right -> both -> ...
+                m.cycle_signal_side(tile, track);
+                sigtype = m.rail_signal_type(tile, track);
+            }
+        } else {
+            // Copying signals: copy the direction of the first signal of the drag.
+            let present = (m.present_signals(tile) & !on_track) | (p.signals_copy & on_track);
+            m.set_present_signals(tile, present);
+            m.set_signal_variant(tile, track, sigvar);
+            m.set_rail_signal_type(tile, track, sigtype);
+        }
+
+        cb!(h.add_signal_infrastructure(owner, map().present_signals(tile).count_ones() as i32 - old_count));
+
+        if is_pbs_signal(sigtype) {
+            // PBS signals show red unless they are on reserved tiles without a train.
+            let m = map();
+            let mask = m.present_signals(tile) & on_track;
+            let green = m.reserved_trackbits(tile) & (1 << track) != 0 && cb!(h.no_vehicle(tile));
+            let states = (m.signal_states(tile) & !mask) | (if green { 0xF } else { 0 } & mask);
+            map().set_signal_states(tile, states);
+        }
+        cb!(h.signal_changed(ctx, tile, track));
+    }
+    Ok(cost)
+}
+
+/// The parameters of `CmdRemoveSingleSignal`.
+#[repr(C)]
+pub struct RemoveSignal {
+    pub tile: u32,
+    pub track: u8,
+    pub execute: bool,
+    /// `_current_company == OWNER_WATER`.
+    pub water: bool,
+    /// `_price[Price::ClearSignals]`.
+    pub clear_price: i64,
+}
+
+/// `CmdRemoveSingleSignal`.
+pub fn remove_signal(p: &RemoveSignal, h: &SignalHost) -> CmdResult {
+    let ctx = h.ctx;
+    let tile = p.tile;
+    let track = p.track;
+    let m = map();
+    if !(m.is_tile_type(tile, TileType::Railway) && m.rail_tile_type(tile) <= RAIL_TILE_SIGNALS) || m.track_bits(tile) & (1 << track) == 0 {
+        return CmdResult::error(ERR_THERE_IS_NO_RAILROAD_TRACK);
+    }
+    if !has_signal_on_track(m, tile, track) {
+        return CmdResult::error(ERR_THERE_ARE_NO_SIGNALS);
+    }
+    // Only water can remove signals from anyone.
+    if !p.water && !cb!(h.check_tile_ownership(ctx, tile)) {
+        return CmdResult::context_error();
+    }
+
+    if p.execute {
+        cb!(h.find_train(ctx, tile, track));
+        let m = map();
+        let old_count = m.present_signals(tile).count_ones() as i32;
+        let present = m.present_signals(tile) & !SIGNAL_ON_TRACK[track as usize];
+        m.set_present_signals(tile, present);
+        cb!(h.add_signal_infrastructure(m.tile_owner(tile), present.count_ones() as i32 - old_count));
+
+        // The last signal removed from the tile: also remove any semaphores (`SetSignalVariant(Track::Invalid)`).
+        if present == 0 {
+            let m = map();
+            m.set_signal_states(tile, 0);
+            m.set_has_signals(tile, false);
+            m.base_mut(tile).m2 &= !(1 << 3 | 1 << 7);
+        }
+        cb!(h.signal_changed(ctx, tile, track));
+    }
+    CmdResult::ok(p.clear_price)
+}
+
+/// `TrackdirReachesTrackdirs`.
+fn trackdir_reaches_trackdirs(td: u8) -> u16 {
+    use crate::pathfinder::track::{EXITDIR_REACHES_TRACKDIRS, TRACKDIR_TO_EXITDIR};
+    EXITDIR_REACHES_TRACKDIRS[TRACKDIR_TO_EXITDIR[td as usize] as usize]
+}
+
+/// `AdvanceSignalAutoFill`: follow the track to the next tile, if it has a single continuation.
+fn advance_signal_autofill(m: &MapState, tile: &mut TileIndex, trackdir: &mut u8, remove: bool) -> bool {
+    use crate::pathfinder::track::{TRACKDIR_TO_EXITDIR, trackdir_bits_to_track_bits};
+    // Only the starting tiles of tunnels and bridges are processed: jump to the other end first.
+    if m.is_tile_type(*tile, TileType::TunnelBridge) {
+        *tile = if m.is_tunnel(*tile) { m.other_tunnel_end(*tile) } else { m.other_bridge_end(*tile) };
+    }
+    // `AddTileIndexDiffCWrap`.
+    let (dx, dy) = TRACKDELTA[*trackdir as usize];
+    let x = (m.tile_x(*tile) as i32 + dx) as u32;
+    let y = (m.tile_y(*tile) as i32 + dy) as u32;
+    if x >= m.size_x || y >= m.size_y {
+        return false;
+    }
+    *tile = y * m.size_x + x;
+
+    // The track bits on the new tile.
+    let mut trackdirbits = m.rail_trackdirs(*tile);
+    if tracks_overlap(trackdir_bits_to_track_bits(trackdirbits)) {
+        return false;
+    }
+    trackdirbits &= trackdir_reaches_trackdirs(*trackdir);
+    // No track bits: stop.
+    if trackdirbits == 0 {
+        return false;
+    }
+    *trackdir = trackdirbits.trailing_zeros() as u8;
+    // Any left? A junction: stop.
+    if trackdirbits & (trackdirbits - 1) != 0 {
+        return false;
+    }
+
+    match TileType::from_bits(m.tile_type(*tile)) {
+        Some(TileType::Railway) => !(m.rail_tile_type(*tile) == RAIL_TILE_DEPOT || (!remove && has_signal_on_track(m, *tile, *trackdir & 7))),
+        Some(TileType::Road) => m.road_tile_type(*tile) == ROAD_TILE_CROSSING,
+        Some(TileType::TunnelBridge) => {
+            m.tunnel_bridge_transport_type(*tile) == 0 && m.tunnel_bridge_direction(*tile) == TRACKDIR_TO_EXITDIR[*trackdir as usize]
+        }
+        _ => false,
+    }
+}
+
+/// The C++ parts of building and removing signals along a drag.
+#[repr(C)]
+pub struct SignalTrackHost {
+    pub ctx: *mut c_void,
+    /// Build (with the signal type, variant and mode of the context, skipping existing signals on the first tile)
+    /// or remove a signal; its cost in `cost`. A failure becomes the last error of the context unless it is "no
+    /// railway" and there is already an error message.
+    pub build: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, track: u8, signals: u8, skip_existing: bool, test_only: bool, cost: *mut i64) -> bool,
+}
+
+/// The parameters of `CmdSignalTrackHelper`, after validation.
+#[repr(C)]
+pub struct SignalTrack {
+    pub start: u32,
+    pub end: u32,
+    pub track: u8,
+    pub sigtype: u8,
+    pub sigvar: u8,
+    pub remove: bool,
+    pub autofill: bool,
+    pub minimise_gaps: bool,
+    pub signal_density: u8,
+}
+
+/// `CmdSignalTrackHelper`; `set_style` gives C++ the signal type and variant copied from the first signal.
+pub fn signal_track(p: &SignalTrack, h: &SignalTrackHost, set_style: &mut dyn FnMut(u8, u8)) -> CmdResult {
+    let ctx = h.ctx;
+    let m = map();
+    let mut tile = p.start;
+    if !(m.is_tile_type(tile, TileType::Railway) && m.rail_tile_type(tile) <= RAIL_TILE_SIGNALS) {
+        return CmdResult::error(ERR_THERE_IS_NO_RAILROAD_TRACK);
+    }
+    let start_tile = tile;
+    // The signal density is the logical length of that many tiles in X/Y direction.
+    let signal_density = p.signal_density as i32 * TILE_AXIAL_DISTANCE;
+
+    let mut trackdir = p.track;
+    if !validate_auto_drag(&mut trackdir, m, tile, p.end) {
+        return CmdResult::cmd_error();
+    }
+    let track = trackdir & 7;
+    let start_trackdir = trackdir;
+
+    // Starting on a valid track avoids loops.
+    if m.track_bits(tile) & (1 << track) == 0 {
+        return CmdResult::cmd_error();
+    }
+
+    let signals = if has_signal_on_track(m, tile, track) {
+        // Copy the signal style of the first piece of rail: variant, and type except entry or exit signals.
+        let mut sigtype = m.rail_signal_type(tile, track);
+        if sigtype == SIGTYPE_ENTRY || sigtype == SIGTYPE_EXIT {
+            sigtype = SIGTYPE_BLOCK;
+        }
+        set_style(sigtype, m.signal_variant(tile, track));
+        m.present_signals(tile) & SIGNAL_ON_TRACK[track as usize]
+    } else if is_pbs_signal(p.sigtype) {
+        // No signals: drag a two-way signal stretch (one-way for path signals).
+        SIGNAL_ALONG_TRACKDIR[trackdir as usize]
+    } else {
+        SIGNAL_ON_TRACK[track as usize]
+    };
+
+    let along = signals & SIGNAL_ALONG_TRACKDIR[trackdir as usize] != 0;
+    let against = signals & SIGNAL_AGAINST_TRACKDIR[trackdir as usize] != 0;
+
+    let mut signal_ctr: i32 = 0;
+    // The signal is forced on the first tile.
+    let mut last_used_ctr = -signal_density;
+    let mut last_suitable_ctr = 0;
+    let mut last_suitable: Option<(TileIndex, u8)> = None;
+    let mut had_success = false;
+    let mut total: i64 = 0;
+
+    let build = |tile: TileIndex, trackdir: u8, test_only: bool, signal_ctr: i32, had_success: &mut bool, total: &mut i64| -> bool {
+        // The orientation for the track direction.
+        let mut signals = 0;
+        if along {
+            signals |= SIGNAL_ALONG_TRACKDIR[trackdir as usize];
+        }
+        if against {
+            signals |= SIGNAL_AGAINST_TRACKDIR[trackdir as usize];
+        }
+        let mut c = 0;
+        let ok = cb!(h.build(ctx, tile, trackdir & 7, signals, signal_ctr == 0, test_only, &mut c));
+        if !test_only && ok {
+            *had_success = true;
+            *total = total.saturating_add(c);
+        }
+        ok
+    };
+
+    loop {
+        if p.remove {
+            // Removing: every tile is cleared.
+            build(tile, trackdir, false, signal_ctr, &mut had_success, &mut total);
+        } else if p.minimise_gaps {
+            // Keep the last suitable position, used when the current gap exceeds the signal density.
+            if signal_ctr > last_used_ctr + signal_density {
+                if let Some((t, td)) = last_suitable {
+                    // Overshot: build a signal at the last good location.
+                    if build(t, td, false, signal_ctr, &mut had_success, &mut total) {
+                        last_suitable = None;
+                        last_used_ctr = last_suitable_ctr;
+                    }
+                }
+            }
+            if signal_ctr == last_used_ctr + signal_density {
+                // The gap matches the density: build a signal.
+                if build(tile, trackdir, false, signal_ctr, &mut had_success, &mut total) {
+                    last_used_ctr = signal_ctr;
+                    last_suitable = None;
+                }
+            } else if build(tile, trackdir, true, signal_ctr, &mut had_success, &mut total) {
+                // A potential signal spot.
+                last_suitable = Some((tile, trackdir));
+                last_suitable_ctr = signal_ctr;
+            }
+        } else if signal_ctr >= last_used_ctr + signal_density {
+            // A regular interval between signals, whether building succeeds or not.
+            build(tile, trackdir, false, signal_ctr, &mut had_success, &mut total);
+            last_used_ctr = signal_ctr;
+        }
+
+        let m = map();
+        if p.autofill {
+            match TileType::from_bits(m.tile_type(tile)) {
+                Some(TileType::Railway) => signal_ctr += if is_diagonal_trackdir(trackdir) { TILE_AXIAL_DISTANCE } else { TILE_CORNER_DISTANCE },
+                Some(TileType::Road) => signal_ctr += TILE_AXIAL_DISTANCE,
+                Some(TileType::TunnelBridge) => {
+                    let other = if m.is_tunnel(tile) { m.other_tunnel_end(tile) } else { m.other_bridge_end(tile) };
+                    let len = (m.tunnel_bridge_length(tile, other) as i32 + 2) * TILE_AXIAL_DISTANCE;
+                    if p.remove || p.minimise_gaps {
+                        signal_ctr += len;
+                    } else {
+                        // Keeping a regular interval emulates placing signals on the bridge; one bridge tile is
+                        // processed by the main loop.
+                        signal_ctr += TILE_AXIAL_DISTANCE;
+                        let mut i = TILE_AXIAL_DISTANCE;
+                        while i < len {
+                            if signal_ctr >= last_used_ctr + signal_density {
+                                last_used_ctr = signal_ctr;
+                            }
+                            signal_ctr += TILE_AXIAL_DISTANCE;
+                            i += TILE_AXIAL_DISTANCE;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !advance_signal_autofill(m, &mut tile, &mut trackdir, p.remove) {
+                break;
+            }
+            // Prevent possible loops.
+            if tile == start_tile && trackdir == start_trackdir {
+                break;
+            }
+        } else {
+            if tile == p.end {
+                break;
+            }
+            signal_ctr += if is_diagonal_trackdir(trackdir) { TILE_AXIAL_DISTANCE } else { TILE_CORNER_DISTANCE };
+            let (tx, ty) = TRACKDELTA[trackdir as usize];
+            tile = tile.wrapping_add((ty * m.size_x as i32 + tx) as u32);
+            // Toggle the track for the non-diagonal tracks.
+            if !is_diagonal_trackdir(trackdir) {
+                trackdir ^= 1;
+            }
+        }
+    }
+
+    // The current gap may exceed the signal density at the end.
+    if !p.remove && p.minimise_gaps && signal_ctr > last_used_ctr + signal_density {
+        if let Some((t, td)) = last_suitable {
+            build(t, td, false, signal_ctr, &mut had_success, &mut total);
+        }
+    }
+
+    if had_success { CmdResult::ok(total) } else { CmdResult::context_error() }
+}
+
 /// The C ABI of the rail commands.
 #[allow(clippy::missing_safety_doc)]
 pub mod ffi {
@@ -854,6 +1393,33 @@ pub mod ffi {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_cmd_rail_track(p: *const RailTrack, h: *const RailTrackHost) -> CmdResult {
         unsafe { rail_track(&*p, &*h) }
+    }
+
+    /// `CmdBuildSingleSignal`: status 0 with `cost`, or status 4 for a free change without expense type.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_cmd_build_signal(p: *const BuildSignal, h: *const SignalHost) -> CmdResult {
+        match unsafe { build_signal(&*p, &*h) } {
+            Ok(Some(cost)) => CmdResult::ok(cost),
+            Ok(None) => CmdResult { status: 4, error: 0, cost: 0 },
+            Err(e) => e,
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_cmd_remove_signal(p: *const RemoveSignal, h: *const SignalHost) -> CmdResult {
+        unsafe { remove_signal(&*p, &*h) }
+    }
+
+    /// `CmdSignalTrackHelper`; `set_style(ctx, sigtype, sigvar)` receives the style copied from the first signal.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_cmd_signal_track(
+        p: *const SignalTrack,
+        h: *const SignalTrackHost,
+        set_style: unsafe extern "C" fn(ctx: *mut c_void, sigtype: u8, sigvar: u8),
+    ) -> CmdResult {
+        let h = unsafe { &*h };
+        let ctx = h.ctx;
+        unsafe { signal_track(&*p, h, &mut |t, v| set_style(ctx, t, v)) }
     }
 
     #[unsafe(no_mangle)]

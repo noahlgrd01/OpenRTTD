@@ -625,6 +625,12 @@ function TestAI::RailExercises(town)
 		RoadLog("signal", AIRail.BuildSignal(s + 4 * dx, s + 5 * dx, AIRail.SIGNALTYPE_NORMAL));
 		RoadLog("track over signal", AIRail.BuildRailTrack(s + 4 * dx, AIRail.RAILTRACK_NW_SE));
 		RoadLog("parallel track by signal", AIRail.BuildRailTrack(s + 4 * dx, AIRail.RAILTRACK_NW_NE));
+		RoadLog("signal again path", AIRail.BuildSignal(s + 4 * dx, s + 5 * dx, AIRail.SIGNALTYPE_PBS));
+		RoadLog("signal again entry", AIRail.BuildSignal(s + 4 * dx, s + 5 * dx, AIRail.SIGNALTYPE_ENTRY));
+		RoadLog("signal again two-way", AIRail.BuildSignal(s + 4 * dx, s + 3 * dx, AIRail.SIGNALTYPE_NORMAL_TWOWAY));
+		RoadLog("remove signal", AIRail.RemoveSignal(s + 4 * dx, s + 5 * dx));
+		RoadLog("remove signal again", AIRail.RemoveSignal(s + 4 * dx, s + 5 * dx));
+		RoadLog("signal back", AIRail.BuildSignal(s + 4 * dx, s + 5 * dx, AIRail.SIGNALTYPE_NORMAL));
 		RoadLog("remove signalled track", AIRail.RemoveRailTrack(s + 4 * dx, AIRail.RAILTRACK_NE_SW));
 		RoadLog("remove crossing track", AIRail.RemoveRailTrack(s + 2 * dx, AIRail.RAILTRACK_NE_SW));
 		RoadLog("remove missing track", AIRail.RemoveRailTrack(s + 2 * dx, AIRail.RAILTRACK_NE_SW));

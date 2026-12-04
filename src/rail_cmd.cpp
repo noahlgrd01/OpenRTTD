@@ -324,6 +324,9 @@ struct RailCommandContext {
 	RailType railtype = INVALID_RAILTYPE; ///< The rail type of a drag.
 	bool remove = false; ///< Whether a drag removes track.
 	bool auto_remove_signals = false; ///< Whether a drag removes signals in the way.
+	SignalType sigtype = SignalType::Block; ///< The signal type of a signal drag.
+	SignalVariant sigvar = SignalVariant::Electric; ///< The signal variant of a signal drag.
+	bool mode = false; ///< The mode (ctrl pressed) of a signal drag.
 };
 
 /** The error messages of the rail commands, by error code of rust/openrttd/src/command/rail.rs. */
@@ -331,7 +334,7 @@ static const StringID _rail_errors[] = {
 	INVALID_STRING_ID, STR_ERROR_IMPOSSIBLE_TRACK_COMBINATION, STR_ERROR_ALREADY_BUILT, STR_ERROR_CAN_T_BUILD_ON_WATER,
 	STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION, STR_ERROR_MUST_REMOVE_SIGNALS_FIRST, STR_ERROR_ROAD_WORKS_IN_PROGRESS,
 	STR_ERROR_CROSSING_ON_ONEWAY_ROAD, STR_ERROR_CROSSING_DISALLOWED_RAIL, STR_ERROR_CROSSING_DISALLOWED_ROAD,
-	STR_ERROR_THERE_IS_NO_RAILROAD_TRACK, STR_ERROR_FLAT_LAND_REQUIRED,
+	STR_ERROR_THERE_IS_NO_RAILROAD_TRACK, STR_ERROR_FLAT_LAND_REQUIRED, STR_ERROR_NO_SUITABLE_RAILROAD_TRACK, STR_ERROR_THERE_ARE_NO_SIGNALS,
 };
 
 /**
@@ -359,6 +362,7 @@ static CommandCost RailCommandResult(const RttdCmdResult &res, RailCommandContex
 		case 0: return CommandCost(ExpensesType::Construction, res.cost);
 		case 1: return std::move(ctx.error);
 		case 2: return CommandCost(_rail_errors[res.error]);
+		case 4: return CommandCost();
 		default: return CMD_ERROR;
 	}
 }
@@ -617,74 +621,6 @@ bool FloodHalftile(TileIndex t)
 	return flooded;
 }
 
-/** Tile deltas for each trackdir. */
-static const TrackdirIndexArray<TileIndexDiffC> _trackdelta{{{
-	{ -1,  0 }, {  0,  1 }, { -1,  0 }, {  0,  1 }, {  1,  0 }, {  0,  1 },
-	{  0,  0 },
-	{  0,  0 },
-	{  1,  0 }, {  0, -1 }, {  0, -1 }, {  1,  0 }, {  0, -1 }, { -1,  0 },
-	{  0,  0 },
-	{  0,  0 }
-}}};
-
-/**
- * Get the other Trackdir for a non-diagonal Trackdir.
- * i.e. upper -> lower, left -> right, etc.
- * @param trackdir the trackdir.
- * @return The other trackdir.
- */
-static Trackdir GetOtherTrackdir(Trackdir trackdir)
-{
-	return static_cast<Trackdir>(to_underlying(trackdir) ^ 1);
-}
-
-static CommandCost ValidateAutoDrag(Trackdir *trackdir, TileIndex start, TileIndex end)
-{
-	int x = TileX(start);
-	int y = TileY(start);
-	int ex = TileX(end);
-	int ey = TileY(end);
-
-	if (!ValParamTrackOrientation(TrackdirToTrack(*trackdir))) return CMD_ERROR;
-
-	/* calculate delta x,y from start to end tile */
-	int dx = ex - x;
-	int dy = ey - y;
-
-	/* calculate delta x,y for the first direction */
-	int trdx = _trackdelta[*trackdir].x;
-	int trdy = _trackdelta[*trackdir].y;
-
-	if (!IsDiagonalTrackdir(*trackdir)) {
-		trdx += _trackdelta[GetOtherTrackdir(*trackdir)].x;
-		trdy += _trackdelta[GetOtherTrackdir(*trackdir)].y;
-	}
-
-	/* validate the direction */
-	while ((trdx <= 0 && dx > 0) ||
-			(trdx >= 0 && dx < 0) ||
-			(trdy <= 0 && dy > 0) ||
-			(trdy >= 0 && dy < 0)) {
-		if (!HasBit(to_underlying(*trackdir), 3)) { // first direction is invalid, try the other
-			*trackdir = ReverseTrackdir(*trackdir); // reverse the direction
-			trdx = -trdx;
-			trdy = -trdy;
-		} else { // other direction is invalid too, invalid drag
-			return CMD_ERROR;
-		}
-	}
-
-	/* (for diagonal tracks, this is already made sure of by above test), but:
-	 * for non-diagonal tracks, check if the start and end tile are on 1 line */
-	if (!IsDiagonalTrackdir(*trackdir)) {
-		trdx = _trackdelta[*trackdir].x;
-		trdy = _trackdelta[*trackdir].y;
-		if (abs(dx) != abs(dy) && abs(dx) + abs(trdy) != abs(dy) + abs(trdx)) return CMD_ERROR;
-	}
-
-	return CommandCost();
-}
-
 /**
  * Build or remove a stretch of railroad tracks.
  * @param flags operation to perform
@@ -824,6 +760,90 @@ CommandCost CmdBuildTrainDepot(DoCommandFlags flags, TileIndex tile, RailType ra
 }
 
 /**
+ * Add to the signal infrastructure count of a company.
+ * @param owner The company.
+ * @param delta The change.
+ */
+static void AddSignalInfrastructure(uint8_t owner, int32_t delta)
+{
+	Company::Get(Owner{owner})->infrastructure.signal += delta;
+	DirtyCompanyInfrastructureWindows(Owner{owner});
+}
+
+static const RttdSignalHost _build_signal_host{
+	nullptr,
+	[](void *ctx, uint32_t t) { return RailCheck(ctx, CheckTileOwnership(TileIndex{t})); },
+	[](void *ctx, uint32_t t, uint8_t tr) {
+		/* The new/changed signal could block our path. As this can lead to
+		 * stale reservations, we clear the path reservation here and try
+		 * to redo it later on. */
+		TileIndex tile{t};
+		Track track = static_cast<Track>(tr);
+		if (HasReservedTracks(tile, track)) {
+			Train *v = GetTrainForReservation(tile, track);
+			static_cast<RailCommandContext *>(ctx)->v = v;
+			if (v != nullptr) FreeTrainTrackReservation(v);
+		}
+	},
+	AddSignalInfrastructure,
+	[](uint32_t t) { return EnsureNoVehicleOnGround(TileIndex{t}).Succeeded(); },
+	[](void *ctx, uint32_t t, uint8_t tr) {
+		TileIndex tile{t};
+		Track track = static_cast<Track>(tr);
+		MarkTileDirtyByTile(tile);
+		AddTrackToSignalBuffer(tile, track, _current_company);
+		YapfNotifyTrackLayoutChange(tile, track);
+		Train *v = static_cast<RailCommandContext *>(ctx)->v;
+		if (v != nullptr && v->track != Track::Depot) {
+			Train *moving_front = v->GetMovingFront();
+			/* Extend the train's path if it's not stopped or loading, or not at a safe position. */
+			if (!((v->vehstatus.Test(VehState::Stopped) && v->cur_speed == 0) || v->current_order.IsType(OT_LOADING)) ||
+					!IsSafeWaitingPosition(v, moving_front->tile, moving_front->GetVehicleTrackdir(), true, _settings_game.pf.forbid_90_deg)) {
+				TryPathReserve(v, true);
+			}
+		}
+	},
+};
+
+static const RttdSignalHost _remove_signal_host{
+	nullptr,
+	[](void *ctx, uint32_t t) { return RailCheck(ctx, CheckTileOwnership(TileIndex{t})); },
+	[](void *ctx, uint32_t t, uint8_t tr) {
+		TileIndex tile{t};
+		Track track = static_cast<Track>(tr);
+		Train *v = nullptr;
+		if (HasReservedTracks(tile, track)) {
+			v = GetTrainForReservation(tile, track);
+		} else if (IsPbsSignal(GetSignalType(tile, track))) {
+			/* PBS signal, might be the end of a path reservation. */
+			Trackdir td = TrackToTrackdir(track);
+			for (int i = 0; v == nullptr && i < 2; i++, td = ReverseTrackdir(td)) {
+				/* Only test the active signal side. */
+				if (!HasSignalOnTrackdir(tile, ReverseTrackdir(td))) continue;
+				TileIndex next = TileAddByDiagDir(tile, TrackdirToExitdir(td));
+				TrackBits tracks = TrackdirBitsToTrackBits(TrackdirReachesTrackdirs(td));
+				if (HasReservedTracks(next, tracks)) {
+					v = GetTrainForReservation(next, TrackBitsToTrack(GetReservedTrackbits(next) & tracks));
+				}
+			}
+		}
+		static_cast<RailCommandContext *>(ctx)->v = v;
+	},
+	AddSignalInfrastructure,
+	[](uint32_t t) { return EnsureNoVehicleOnGround(TileIndex{t}).Succeeded(); },
+	[](void *ctx, uint32_t t, uint8_t tr) {
+		TileIndex tile{t};
+		Track track = static_cast<Track>(tr);
+		AddTrackToSignalBuffer(tile, track, GetTileOwner(tile));
+		YapfNotifyTrackLayoutChange(tile, track);
+		Train *v = static_cast<RailCommandContext *>(ctx)->v;
+		if (v != nullptr) TryPathReserve(v, false);
+
+		MarkTileDirtyByTile(tile);
+	},
+};
+
+/**
  * Build signals, alternate between double/single, signal/semaphore,
  * pre/exit/combo-signals, and what-else not. If the rail piece does not
  * have any signals, signal cycling is ignored
@@ -845,192 +865,16 @@ CommandCost CmdBuildSingleSignal(DoCommandFlags flags, TileIndex tile, Track tra
 {
 	if (sigtype >= SignalType::End || sigvar >= SignalVariant::End) return CMD_ERROR;
 	if (cycle_start > cycle_stop || cycle_stop >= SignalType::End) return CMD_ERROR;
+	if (!ValParamTrackOrientation(track)) return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
 
-	if (ctrl_pressed) sigvar = (sigvar == SignalVariant::Electric ? SignalVariant::Semaphore : SignalVariant::Electric);
-
-	/* You can only build signals on plain rail tiles, and the selected track must exist */
-	if (!ValParamTrackOrientation(track) || !IsPlainRailTile(tile) ||
-			!HasTrack(tile, track)) {
-		return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
-	}
-	/* Protect against invalid signal copying */
-	if (signals_copy != 0 && (signals_copy & SignalOnTrack(track)) == 0) return CMD_ERROR;
-
-	CommandCost ret = CheckTileOwnership(tile);
-	if (ret.Failed()) return ret;
-
-	/* See if this is a valid track combination for signals (no overlap) */
-	if (TracksOverlap(GetTrackBits(tile))) return CommandCost(STR_ERROR_NO_SUITABLE_RAILROAD_TRACK);
-
-	/* In case we don't want to change an existing signal, return without error. */
-	if (skip_existing_signals && HasSignalOnTrack(tile, track)) return CommandCost();
-
-	/* you can not convert a signal if no signal is on track */
-	if (convert_signal && !HasSignalOnTrack(tile, track)) return CommandCost(STR_ERROR_THERE_ARE_NO_SIGNALS);
-
-	CommandCost cost;
-	if (!HasSignalOnTrack(tile, track)) {
-		/* build new signals */
-		cost = CommandCost(ExpensesType::Construction, _price[Price::BuildSignals]);
-	} else {
-		if (signals_copy != 0 && sigvar != GetSignalVariant(tile, track)) {
-			/* convert signals <-> semaphores */
-			cost = CommandCost(ExpensesType::Construction, _price[Price::BuildSignals] + _price[Price::ClearSignals]);
-
-		} else if (convert_signal) {
-			/* convert button pressed */
-			if (ctrl_pressed || GetSignalVariant(tile, track) != sigvar) {
-				/* it costs money to change signal variant (light or semaphore) */
-				cost = CommandCost(ExpensesType::Construction, _price[Price::BuildSignals] + _price[Price::ClearSignals]);
-			} else {
-				/* it is free to change signal type (block, exit, entry, combo, path, etc) */
-				cost = CommandCost();
-			}
-
-		} else {
-			/* it is free to change orientation or number of signals on the tile (for block/presignals which allow signals in both directions) */
-			cost = CommandCost();
-		}
-	}
-
-	if (flags.Test(DoCommandFlag::Execute)) {
-		Train *v = nullptr;
-		/* The new/changed signal could block our path. As this can lead to
-		 * stale reservations, we clear the path reservation here and try
-		 * to redo it later on. */
-		if (HasReservedTracks(tile, track)) {
-			v = GetTrainForReservation(tile, track);
-			if (v != nullptr) FreeTrainTrackReservation(v);
-		}
-
-		if (!HasSignals(tile)) {
-			/* there are no signals at all on this tile yet */
-			SetHasSignals(tile, true);
-			SetSignalStates(tile, 0xF); // all signals are on
-			SetPresentSignals(tile, 0); // no signals built by default
-			SetSignalType(tile, track, sigtype);
-			SetSignalVariant(tile, track, sigvar);
-		}
-
-		/* Subtract old signal infrastructure count. */
-		Company::Get(GetTileOwner(tile))->infrastructure.signal -= CountBits(GetPresentSignals(tile));
-
-		if (signals_copy == 0) {
-			if (!HasSignalOnTrack(tile, track)) {
-				/* build new signals */
-				SetPresentSignals(tile, GetPresentSignals(tile) | (IsPbsSignal(sigtype) ? KillFirstBit(SignalOnTrack(track)) : SignalOnTrack(track)));
-				SetSignalType(tile, track, sigtype);
-				SetSignalVariant(tile, track, sigvar);
-				while (num_dir_cycle-- > 0) CycleSignalSide(tile, track);
-			} else {
-				if (convert_signal) {
-					/* convert signal button pressed */
-					if (ctrl_pressed) {
-						/* toggle the present signal variant: SignalVariant::Electric <-> SignalVariant::Semaphore */
-						SetSignalVariant(tile, track, (GetSignalVariant(tile, track) == SignalVariant::Electric) ? SignalVariant::Semaphore : SignalVariant::Electric);
-						/* Query current signal type so the check for PBS signals below works. */
-						sigtype = GetSignalType(tile, track);
-					} else {
-						/* convert the present signal to the chosen type and variant */
-						SetSignalType(tile, track, sigtype);
-						SetSignalVariant(tile, track, sigvar);
-						if (IsPbsSignal(sigtype) && (GetPresentSignals(tile) & SignalOnTrack(track)) == SignalOnTrack(track)) {
-							SetPresentSignals(tile, (GetPresentSignals(tile) & ~SignalOnTrack(track)) | KillFirstBit(SignalOnTrack(track)));
-						}
-					}
-
-				} else if (ctrl_pressed) {
-					/* cycle between cycle_start and cycle_end */
-					sigtype = static_cast<SignalType>(to_underlying(GetSignalType(tile, track)) + 1);
-
-					if (sigtype < cycle_start || sigtype > cycle_stop) sigtype = cycle_start;
-
-					SetSignalType(tile, track, sigtype);
-					if (IsPbsSignal(sigtype) && (GetPresentSignals(tile) & SignalOnTrack(track)) == SignalOnTrack(track)) {
-						SetPresentSignals(tile, (GetPresentSignals(tile) & ~SignalOnTrack(track)) | KillFirstBit(SignalOnTrack(track)));
-					}
-				} else {
-					/* cycle the signal side: both -> left -> right -> both -> ... */
-					CycleSignalSide(tile, track);
-					/* Query current signal type so the check for PBS signals below works. */
-					sigtype = GetSignalType(tile, track);
-				}
-			}
-		} else {
-			/* If CmdBuildManySignals is called with copying signals, just copy the
-			 * direction of the first signal given as parameter by CmdBuildManySignals */
-			SetPresentSignals(tile, (GetPresentSignals(tile) & ~SignalOnTrack(track)) | (signals_copy & SignalOnTrack(track)));
-			SetSignalVariant(tile, track, sigvar);
-			SetSignalType(tile, track, sigtype);
-		}
-
-		/* Add new signal infrastructure count. */
-		Company::Get(GetTileOwner(tile))->infrastructure.signal += CountBits(GetPresentSignals(tile));
-		DirtyCompanyInfrastructureWindows(GetTileOwner(tile));
-
-		if (IsPbsSignal(sigtype)) {
-			/* PBS signals should show red unless they are on reserved tiles without a train. */
-			uint mask = GetPresentSignals(tile) & SignalOnTrack(track);
-			SetSignalStates(tile, (GetSignalStates(tile) & ~mask) | ((GetRailReservationTrackBits(tile).Test(track) && EnsureNoVehicleOnGround(tile).Succeeded() ? UINT_MAX : 0) & mask));
-		}
-		MarkTileDirtyByTile(tile);
-		AddTrackToSignalBuffer(tile, track, _current_company);
-		YapfNotifyTrackLayoutChange(tile, track);
-		if (v != nullptr && v->track != Track::Depot) {
-			Train *moving_front = v->GetMovingFront();
-			/* Extend the train's path if it's not stopped or loading, or not at a safe position. */
-			if (!((v->vehstatus.Test(VehState::Stopped) && v->cur_speed == 0) || v->current_order.IsType(OT_LOADING)) ||
-					!IsSafeWaitingPosition(v, moving_front->tile, moving_front->GetVehicleTrackdir(), true, _settings_game.pf.forbid_90_deg)) {
-				TryPathReserve(v, true);
-			}
-		}
-	}
-
-	return cost;
-}
-
-static bool AdvanceSignalAutoFill(TileIndex &tile, Trackdir &trackdir, bool remove)
-{
-	/* We only process starting tiles of tunnels or bridges so jump to the other end before moving further. */
-	if (IsTileType(tile, TileType::TunnelBridge)) tile = GetOtherTunnelBridgeEnd(tile);
-
-	tile = AddTileIndexDiffCWrap(tile, _trackdelta[trackdir]);
-	if (tile == INVALID_TILE) return false;
-
-	/* Check for track bits on the new tile */
-	TrackdirBits trackdirbits = GetTileTrackStatus(tile, TransportType::Rail, RoadTramType::Invalid).trackdirs;
-
-	if (TracksOverlap(TrackdirBitsToTrackBits(trackdirbits))) return false;
-	trackdirbits &= TrackdirReachesTrackdirs(trackdir);
-
-	/* No track bits, must stop */
-	if (trackdirbits.None()) return false;
-
-	/* Get the first track dir */
-	trackdir = RemoveFirstTrackdir(trackdirbits);
-
-	/* Any left? It's a junction so we stop */
-	if (trackdirbits.Any()) return false;
-
-	switch (GetTileType(tile)) {
-		case TileType::Railway:
-			if (IsRailDepot(tile)) return false;
-			if (!remove && HasSignalOnTrack(tile, TrackdirToTrack(trackdir))) return false;
-			break;
-
-		case TileType::Road:
-			if (!IsLevelCrossing(tile)) return false;
-			break;
-
-		case TileType::TunnelBridge: {
-			if (GetTunnelBridgeTransportType(tile) != TransportType::Rail) return false;
-			if (GetTunnelBridgeDirection(tile) != TrackdirToExitdir(trackdir)) return false;
-			break;
-		}
-
-		default: return false;
-	}
-	return true;
+	/* The checks, the cost and the signal changes are in Rust: rust/openrttd/src/command/rail.rs. */
+	RailCommandContext ctx{flags, CommandCost()};
+	RttdBuildSignal params{tile.base(), to_underlying(track), to_underlying(sigtype), to_underlying(sigvar), convert_signal, skip_existing_signals, ctrl_pressed,
+			to_underlying(cycle_start), to_underlying(cycle_stop), num_dir_cycle, signals_copy, flags.Test(DoCommandFlag::Execute),
+			_price[Price::BuildSignals].base(), _price[Price::ClearSignals].base()};
+	RttdSignalHost host = _build_signal_host;
+	host.ctx = &ctx;
+	return RailCommandResult(rttd_cmd_build_signal(&params, &host), ctx);
 }
 
 /**
@@ -1050,177 +894,36 @@ static bool AdvanceSignalAutoFill(TileIndex &tile, Trackdir &trackdir, bool remo
  */
 static CommandCost CmdSignalTrackHelper(DoCommandFlags flags, TileIndex tile, TileIndex end_tile, Track track, SignalType sigtype, SignalVariant sigvar, bool mode, bool remove, bool autofill, bool minimise_gaps, int signal_density)
 {
-	CommandCost total_cost(ExpensesType::Construction);
-
 	if (end_tile >= Map::Size() || !ValParamTrackOrientation(track)) return CMD_ERROR;
 	if (signal_density == 0 || signal_density > 20) return CMD_ERROR;
 	if (!remove && (sigtype >= SignalType::End || sigvar >= SignalVariant::End)) return CMD_ERROR;
 
-	if (!IsPlainRailTile(tile)) return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
-	TileIndex start_tile = tile;
-
-	/* Interpret signal_density as the logical length of said amount of tiles in X/Y direction. */
-	signal_density *= TILE_AXIAL_DISTANCE;
-
-	Trackdir trackdir = TrackToTrackdir(track);
-	CommandCost ret = ValidateAutoDrag(&trackdir, tile, end_tile);
-	if (ret.Failed()) return ret;
-
-	track = TrackdirToTrack(trackdir); // trackdir might have changed, keep track in sync
-	Trackdir start_trackdir = trackdir;
-
-	/* Must start on a valid track to be able to avoid loops */
-	if (!HasTrack(tile, track)) return CMD_ERROR;
-
-	uint8_t signals;
-	/* copy the signal-style of the first rail-piece if existing */
-	if (HasSignalOnTrack(tile, track)) {
-		signals = GetPresentSignals(tile) & SignalOnTrack(track);
-		assert(signals != 0);
-
-		/* copy signal/semaphores style (independent of CTRL) */
-		sigvar = GetSignalVariant(tile, track);
-
-		sigtype = GetSignalType(tile, track);
-		/* Don't but copy entry or exit-signal type */
-		if (sigtype == SignalType::Entry || sigtype == SignalType::Exit) sigtype = SignalType::Block;
-	} else { // no signals exist, drag a two-way signal stretch
-		signals = IsPbsSignal(sigtype) ? SignalAlongTrackdir(trackdir) : SignalOnTrack(track);
-	}
-
-	uint8_t signal_dir = 0;
-	if (signals & SignalAlongTrackdir(trackdir))   SetBit(signal_dir, 0);
-	if (signals & SignalAgainstTrackdir(trackdir)) SetBit(signal_dir, 1);
-
-	/* signal_ctr         - amount of tiles already processed
-	 * last_used_ctr      - amount of tiles before previously placed signal
-	 * signals_density    - setting to put signal on every Nth tile (double space on |, -- tracks)
-	 * last_suitable_ctr  - amount of tiles before last possible signal place
-	 * last_suitable_tile - last tile where it is possible to place a signal
-	 * last_suitable_trackdir - trackdir of the last tile
-	 **********
-	 * trackdir   - trackdir to build with autorail
-	 * semaphores - semaphores or signals
-	 * signals    - is there a signal/semaphore on the first tile, copy its style (two-way/single-way)
-	 *              and convert all others to semaphore/signal
-	 * remove     - 1 remove signals, 0 build signals */
-	int signal_ctr = 0;
-	int last_used_ctr = -signal_density; // to force signal at first tile
-	int last_suitable_ctr = 0;
-	TileIndex last_suitable_tile = INVALID_TILE;
-	Trackdir last_suitable_trackdir = Trackdir::Invalid;
-	CommandCost last_error = CMD_ERROR;
-	bool had_success = false;
-	auto build_signal = [&](TileIndex tile, Trackdir trackdir, bool test_only) {
-		/* Pick the correct orientation for the track direction */
-		uint8_t signals = 0;
-		if (HasBit(signal_dir, 0)) signals |= SignalAlongTrackdir(trackdir);
-		if (HasBit(signal_dir, 1)) signals |= SignalAgainstTrackdir(trackdir);
-
-		DoCommandFlags do_flags = test_only ? DoCommandFlags{flags}.Reset(DoCommandFlag::Execute) : flags;
-		CommandCost ret = remove ? Command<Commands::RemoveSignal>::Do(do_flags, tile, TrackdirToTrack(trackdir)) : Command<Commands::BuildSignal>::Do(do_flags, tile, TrackdirToTrack(trackdir), sigtype, sigvar, false, signal_ctr == 0, mode, SignalType::Block, SignalType::Block, 0, signals);
-
-		if (test_only) return ret.Succeeded();
-
-		if (ret.Succeeded()) {
-			had_success = true;
-			total_cost.AddCost(ret.GetCost());
-		} else {
-			/* The "No railway" error is the least important one. */
-			if (ret.GetErrorMessage() != STR_ERROR_THERE_IS_NO_RAILROAD_TRACK ||
-					last_error.GetErrorMessage() == INVALID_STRING_ID) {
-				last_error = ret;
-			}
+	/* The drag is in Rust: rust/openrttd/src/command/rail.rs. */
+	RailCommandContext ctx{flags, CMD_ERROR};
+	ctx.remove = remove;
+	ctx.sigtype = sigtype;
+	ctx.sigvar = sigvar;
+	ctx.mode = mode;
+	RttdSignalTrack params{tile.base(), end_tile.base(), to_underlying(track), to_underlying(sigtype), to_underlying(sigvar), remove, autofill, minimise_gaps,
+			static_cast<uint8_t>(signal_density)};
+	RttdSignalTrackHost host{&ctx, [](void *ctx, uint32_t t, uint8_t track, uint8_t signals, bool skip_existing, bool test_only, int64_t *cost) {
+		RailCommandContext *c = static_cast<RailCommandContext *>(ctx);
+		DoCommandFlags do_flags = test_only ? DoCommandFlags{c->flags}.Reset(DoCommandFlag::Execute) : c->flags;
+		CommandCost ret = c->remove ? Command<Commands::RemoveSignal>::Do(do_flags, TileIndex{t}, static_cast<Track>(track)) :
+				Command<Commands::BuildSignal>::Do(do_flags, TileIndex{t}, static_cast<Track>(track), c->sigtype, c->sigvar, false, skip_existing, c->mode, SignalType::Block, SignalType::Block, 0, signals);
+		*cost = ret.GetCost().base();
+		if (test_only || ret.Succeeded()) return ret.Succeeded();
+		/* The "No railway" error is the least important one. */
+		if (ret.GetErrorMessage() != STR_ERROR_THERE_IS_NO_RAILROAD_TRACK || c->error.GetErrorMessage() == INVALID_STRING_ID) {
+			c->error = ret;
 		}
-		return ret.Succeeded();
-	};
-
-	for (;;) {
-		if (remove) {
-			/* In remove mode last_* stuff doesn't matter, we simply try to clear every tile. */
-			build_signal(tile, trackdir, false);
-		} else if (minimise_gaps) {
-			/* We're trying to minimize gaps wherever possible, so keep track of last suitable
-			 * position and use it if current gap exceeds required signal density. */
-
-			if (signal_ctr > last_used_ctr + signal_density && last_suitable_tile != INVALID_TILE) {
-				/* We overshot so build a signal in last good location. */
-				if (build_signal(last_suitable_tile, last_suitable_trackdir, false)) {
-					last_suitable_tile = INVALID_TILE;
-					last_used_ctr = last_suitable_ctr;
-				}
-			}
-
-			if (signal_ctr == last_used_ctr + signal_density) {
-				/* Current gap matches the required density, build a signal.  */
-				if (build_signal(tile, trackdir, false)) {
-					last_used_ctr = signal_ctr;
-					last_suitable_tile = INVALID_TILE;
-				}
-			} else {
-				/* Test tile for a potential signal spot. */
-				if (build_signal(tile, trackdir, true)) {
-					last_suitable_tile = tile;
-					last_suitable_ctr = signal_ctr;
-					last_suitable_trackdir = trackdir;
-				}
-			}
-		} else if (signal_ctr >= last_used_ctr + signal_density) {
-			/* We're always keeping regular interval between signals so doesn't matter whether we succeed or not. */
-			build_signal(tile, trackdir, false);
-			last_used_ctr = signal_ctr;
-		}
-
-		if (autofill) {
-			switch (GetTileType(tile)) {
-				case TileType::Railway:
-					signal_ctr += (IsDiagonalTrackdir(trackdir) ? TILE_AXIAL_DISTANCE : TILE_CORNER_DISTANCE);
-					break;
-
-				case TileType::Road:
-					signal_ctr += TILE_AXIAL_DISTANCE;
-					break;
-
-				case TileType::TunnelBridge: {
-					uint len = (GetTunnelBridgeLength(tile, GetOtherTunnelBridgeEnd(tile)) + 2) * TILE_AXIAL_DISTANCE;
-					if (remove || minimise_gaps) {
-						signal_ctr += len;
-					} else {
-						/* To keep regular interval we need to emulate placing signals on a bridge.
-						 * We start with TILE_AXIAL_DISTANCE as one bridge tile gets processed in the main loop. */
-						signal_ctr += TILE_AXIAL_DISTANCE;
-						for (uint i = TILE_AXIAL_DISTANCE; i < len; i += TILE_AXIAL_DISTANCE) {
-							if (signal_ctr >= last_used_ctr + signal_density) last_used_ctr = signal_ctr;
-							signal_ctr += TILE_AXIAL_DISTANCE;
-						}
-					}
-					break;
-				}
-
-				default: break;
-			}
-
-			if (!AdvanceSignalAutoFill(tile, trackdir, remove)) break;
-
-			/* Prevent possible loops */
-			if (tile == start_tile && trackdir == start_trackdir) break;
-		} else {
-			if (tile == end_tile) break;
-
-			signal_ctr += (IsDiagonalTrackdir(trackdir) ? TILE_AXIAL_DISTANCE : TILE_CORNER_DISTANCE);
-			/* toggle railbit for the non-diagonal tracks (|, -- tracks) */
-
-			tile += ToTileIndexDiff(_trackdelta[trackdir]);
-			if (!IsDiagonalTrackdir(trackdir)) trackdir = GetOtherTrackdir(trackdir);
-		}
-	}
-
-	/* We may end up with the current gap exceeding the signal density so fix that if needed. */
-	if (!remove && minimise_gaps && signal_ctr > last_used_ctr + signal_density && last_suitable_tile != INVALID_TILE) {
-		build_signal(last_suitable_tile, last_suitable_trackdir, false);
-	}
-
-	return had_success ? total_cost : last_error;
+		return false;
+	}};
+	return RailCommandResult(rttd_cmd_signal_track(&params, &host, [](void *ctx, uint8_t t, uint8_t v) {
+		RailCommandContext *c = static_cast<RailCommandContext *>(ctx);
+		c->sigtype = static_cast<SignalType>(t);
+		c->sigvar = static_cast<SignalVariant>(v);
+	}), ctx);
 }
 
 /**
@@ -1253,57 +956,14 @@ CommandCost CmdBuildSignalTrack(DoCommandFlags flags, TileIndex tile, TileIndex 
  */
 CommandCost CmdRemoveSingleSignal(DoCommandFlags flags, TileIndex tile, Track track)
 {
-	if (!ValParamTrackOrientation(track) || !IsPlainRailTile(tile) || !HasTrack(tile, track)) {
-		return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
-	}
-	if (!HasSignalOnTrack(tile, track)) {
-		return CommandCost(STR_ERROR_THERE_ARE_NO_SIGNALS);
-	}
+	if (!ValParamTrackOrientation(track)) return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
 
-	/* Only water can remove signals from anyone */
-	if (_current_company != OWNER_WATER) {
-		CommandCost ret = CheckTileOwnership(tile);
-		if (ret.Failed()) return ret;
-	}
-
-	/* Do it? */
-	if (flags.Test(DoCommandFlag::Execute)) {
-		Train *v = nullptr;
-		if (HasReservedTracks(tile, track)) {
-			v = GetTrainForReservation(tile, track);
-		} else if (IsPbsSignal(GetSignalType(tile, track))) {
-			/* PBS signal, might be the end of a path reservation. */
-			Trackdir td = TrackToTrackdir(track);
-			for (int i = 0; v == nullptr && i < 2; i++, td = ReverseTrackdir(td)) {
-				/* Only test the active signal side. */
-				if (!HasSignalOnTrackdir(tile, ReverseTrackdir(td))) continue;
-				TileIndex next = TileAddByDiagDir(tile, TrackdirToExitdir(td));
-				TrackBits tracks = TrackdirBitsToTrackBits(TrackdirReachesTrackdirs(td));
-				if (HasReservedTracks(next, tracks)) {
-					v = GetTrainForReservation(next, TrackBitsToTrack(GetReservedTrackbits(next) & tracks));
-				}
-			}
-		}
-		Company::Get(GetTileOwner(tile))->infrastructure.signal -= CountBits(GetPresentSignals(tile));
-		SetPresentSignals(tile, GetPresentSignals(tile) & ~SignalOnTrack(track));
-		Company::Get(GetTileOwner(tile))->infrastructure.signal += CountBits(GetPresentSignals(tile));
-		DirtyCompanyInfrastructureWindows(GetTileOwner(tile));
-
-		/* removed last signal from tile? */
-		if (GetPresentSignals(tile) == 0) {
-			SetSignalStates(tile, 0);
-			SetHasSignals(tile, false);
-			SetSignalVariant(tile, Track::Invalid, SignalVariant::Electric); // remove any possible semaphores
-		}
-
-		AddTrackToSignalBuffer(tile, track, GetTileOwner(tile));
-		YapfNotifyTrackLayoutChange(tile, track);
-		if (v != nullptr) TryPathReserve(v, false);
-
-		MarkTileDirtyByTile(tile);
-	}
-
-	return CommandCost(ExpensesType::Construction, _price[Price::ClearSignals]);
+	/* The checks and the signal changes are in Rust: rust/openrttd/src/command/rail.rs. */
+	RailCommandContext ctx{flags, CommandCost()};
+	RttdRemoveSignal params{tile.base(), to_underlying(track), flags.Test(DoCommandFlag::Execute), _current_company == OWNER_WATER, _price[Price::ClearSignals].base()};
+	RttdSignalHost host = _remove_signal_host;
+	host.ctx = &ctx;
+	return RailCommandResult(rttd_cmd_remove_signal(&params, &host), ctx);
 }
 
 /**

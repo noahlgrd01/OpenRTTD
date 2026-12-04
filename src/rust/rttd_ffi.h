@@ -1562,4 +1562,61 @@ extern "C" {
 	RttdCmdResult rttd_cmd_build_train_depot(const RttdTrainDepot *p, const RttdTrainDepotHost *h);
 }
 
+/** The C++ parts of building and removing signals (command::rail::SignalHost). */
+struct RttdSignalHost {
+	void *ctx;
+	bool (*check_tile_ownership)(void *ctx, uint32_t tile);
+	void (*find_train)(void *ctx, uint32_t tile, uint8_t track);
+	void (*add_signal_infrastructure)(uint8_t owner, int32_t delta);
+	bool (*no_vehicle)(uint32_t tile);
+	void (*signal_changed)(void *ctx, uint32_t tile, uint8_t track);
+};
+/** The parameters of building signals (command::rail::BuildSignal). */
+struct RttdBuildSignal {
+	uint32_t tile;
+	uint8_t track;
+	uint8_t sigtype;
+	uint8_t sigvar;
+	bool convert_signal;
+	bool skip_existing_signals;
+	bool ctrl_pressed;
+	uint8_t cycle_start;
+	uint8_t cycle_stop;
+	uint8_t num_dir_cycle;
+	uint8_t signals_copy;
+	bool execute;
+	int64_t build_price;
+	int64_t clear_price;
+};
+/** The parameters of removing signals (command::rail::RemoveSignal). */
+struct RttdRemoveSignal {
+	uint32_t tile;
+	uint8_t track;
+	bool execute;
+	bool water;
+	int64_t clear_price;
+};
+/** The C++ parts of a signal drag (command::rail::SignalTrackHost). */
+struct RttdSignalTrackHost {
+	void *ctx;
+	bool (*build)(void *ctx, uint32_t tile, uint8_t track, uint8_t signals, bool skip_existing, bool test_only, int64_t *cost);
+};
+/** The parameters of a signal drag (command::rail::SignalTrack). */
+struct RttdSignalTrack {
+	uint32_t start;
+	uint32_t end;
+	uint8_t track;
+	uint8_t sigtype;
+	uint8_t sigvar;
+	bool remove;
+	bool autofill;
+	bool minimise_gaps;
+	uint8_t signal_density;
+};
+extern "C" {
+	RttdCmdResult rttd_cmd_build_signal(const RttdBuildSignal *p, const RttdSignalHost *h);
+	RttdCmdResult rttd_cmd_remove_signal(const RttdRemoveSignal *p, const RttdSignalHost *h);
+	RttdCmdResult rttd_cmd_signal_track(const RttdSignalTrack *p, const RttdSignalTrackHost *h, void (*set_style)(void *ctx, uint8_t sigtype, uint8_t sigvar));
+}
+
 #endif /* RTTD_FFI_H */
