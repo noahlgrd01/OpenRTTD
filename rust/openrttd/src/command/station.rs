@@ -8,7 +8,8 @@
  */
 
 //! Port of building and removing stations (`src/station_cmd.cpp`): `CheckBuildableTile`, `CheckFlatLandRoadStop`,
-//! `CalculateRoadStopCost`, the tiles of `CmdBuildRoadStop` and `RemoveGenericRoadStop`. The station, road stop
+//! `CalculateRoadStopCost`, the tiles of `CmdBuildRoadStop`, `RemoveGenericRoadStop`, `CheckFlatLandRailStation`,
+//! `CalculateRailStationCost` and `RemoveFromRailBaseStation`. The station, road stop
 //! and NewGRF objects, ownership and vehicle checks, sub-commands, road type properties, company infrastructure
 //! and redraws are C++ callbacks.
 
@@ -31,6 +32,7 @@ pub const ERR_DRIVE_THROUGH_ON_TOWN_ROAD: u8 = 7;
 pub const ERR_NO_SUITABLE_ROAD: u8 = 8;
 pub const ERR_THERE_IS_NO_ROAD: u8 = 9;
 pub const ERR_THERE_IS_NO_STATION: u8 = 10;
+pub const ERR_MUST_REMOVE_SIGNALS_FIRST: u8 = 11;
 
 /// `StationType`.
 const STATION_TRUCK: u8 = 2;
@@ -456,6 +458,230 @@ pub fn remove_road_stops(p: &RemoveRoadStop, h: &RemoveRoadStopHost) -> CmdResul
     }
 }
 
+/// The C++ parts of checking rail stations.
+#[repr(C)]
+pub struct RailStationHost {
+    pub ctx: *mut c_void,
+    pub no_vehicle: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> bool,
+    /// `PerformStationTileSlopeCheck(north_tile, tile, statspec, axis, plat_len, numtracks)`.
+    pub slope_check: unsafe extern "C" fn(ctx: *mut c_void, north_tile: u32, tile: u32) -> bool,
+    /// The error of clearing the station tile automatically (`ClearTile_Station(tile, DoCommandFlag::Auto)`).
+    pub station_in_the_way: unsafe extern "C" fn(ctx: *mut c_void, tile: u32),
+    /// `HasPowerOnRail(enginetype, tiletype)`.
+    pub has_power_on_rail: unsafe extern "C" fn(enginetype: u8, tiletype: u8) -> bool,
+    /// Remember the train holding a reservation of the track, to restore it after building the station.
+    pub note_reservation: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, track: u8),
+    /// `Command<Commands::RemoveRail>::Do(flags, tile, track)`, its cost in `cost`.
+    pub remove_rail: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, track: u8, cost: *mut i64) -> bool,
+    /// `Command<Commands::LandscapeClear>::Do(flags, tile)`, its cost in `cost`.
+    pub landscape_clear: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, cost: *mut i64) -> bool,
+}
+
+/// The parameters of `CalculateRailStationCost`.
+#[repr(C)]
+pub struct RailStationCost {
+    /// The tiles of the area, in the order of its iterator; the first is the north tile.
+    pub tiles: *const u32,
+    pub count: u32,
+    pub axis: u8,
+    /// The station built over, or `INVALID_STATION` for any station.
+    pub station: u16,
+    pub rt: u8,
+    pub numtracks: u8,
+    /// Whether the station spec checks the slopes.
+    pub slope_check: bool,
+    pub build_on_slopes: bool,
+    /// `_price[Price::BuildFoundation]`, `_price[Price::BuildStationRail]`, `_price[Price::BuildStationRailLength]`
+    /// and `RailBuildCost(rt)`.
+    pub foundation_price: i64,
+    pub station_price: i64,
+    pub length_price: i64,
+    pub rail_price: i64,
+}
+
+/// `INVALID_RAILTYPE`.
+const INVALID_RAILTYPE: u8 = 0xFF;
+/// `RailTileType::Signals`.
+const RAIL_TILE_SIGNALS: u8 = 1;
+
+/// `CheckFlatLandRailStation`: the cost of a tile, or the error.
+fn check_flat_land_rail_station(
+    p: &mut RailStationCost,
+    h: &RailStationHost,
+    north: TileIndex,
+    tile: TileIndex,
+    allowed_z: &mut i32,
+) -> Result<i64, CmdResult> {
+    let ctx = h.ctx;
+    let invalid_dirs = if p.axis == 0 { 0x05 } else { 0x0A };
+    let mut cost = check_buildable_tile(
+        tile,
+        invalid_dirs,
+        allowed_z,
+        false,
+        false,
+        p.build_on_slopes,
+        p.foundation_price,
+        &BuildableHost { ctx, no_vehicle: h.no_vehicle },
+    )?;
+    if p.slope_check && !cb!(h.slope_check(ctx, north, tile)) {
+        return Err(CmdResult::context_error());
+    }
+
+    let m = map();
+    // Building over the existing rail stations of one station.
+    if m.is_tile_type(tile, TileType::Station) {
+        if !m.is_rail_station_tile(tile) {
+            cb!(h.station_in_the_way(ctx, tile));
+            return Err(CmdResult::context_error());
+        }
+        let st = m.station_index(tile);
+        if p.station == INVALID_STATION {
+            p.station = st;
+        } else if p.station != st {
+            return Err(CmdResult::error(ERR_ADJOINS_MORE_THAN_ONE_EXISTING));
+        }
+        return Ok(cost);
+    }
+
+    // Plain track along the station may be built over.
+    if p.rt != INVALID_RAILTYPE && m.is_plain_rail_tile(tile) {
+        if m.rail_tile_type(tile) == RAIL_TILE_SIGNALS {
+            return Err(CmdResult::error(ERR_MUST_REMOVE_SIGNALS_FIRST));
+        }
+        // The present rail type must have power on the new one, and the track must be along the station.
+        let track = p.axis;
+        if cb!(h.has_power_on_rail(m.rail_type(tile), p.rt)) && map().track_bits(tile) == 1 << track {
+            if map().reserved_trackbits(tile) & (1 << track) != 0 {
+                cb!(h.note_reservation(ctx, tile, track));
+            }
+            let mut c = 0;
+            if !cb!(h.remove_rail(ctx, tile, track, &mut c)) {
+                return Err(CmdResult::context_error());
+            }
+            // Clearing the land without executing would fail on the track.
+            return Ok(cost.saturating_add(c));
+        }
+    }
+    let mut c = 0;
+    if !cb!(h.landscape_clear(ctx, tile, &mut c)) {
+        return Err(CmdResult::context_error());
+    }
+    cost = cost.saturating_add(c);
+    Ok(cost)
+}
+
+/// `CalculateRailStationCost`: the cost of the new and rotated rail station tiles of an area; the station built
+/// over is kept in `station`.
+pub fn rail_station_cost(p: &mut RailStationCost, h: &RailStationHost) -> CmdResult {
+    let tiles = unsafe { std::slice::from_raw_parts(p.tiles, p.count as usize) };
+    let north = tiles.first().copied().unwrap_or(0);
+    let mut cost: i64 = 0;
+    // The price of the platform length once for each platform.
+    let mut length_price_ready = true;
+    let mut tracknum: u8 = 0;
+    let mut allowed_z = -1;
+    for &tile in tiles {
+        let c = match check_flat_land_rail_station(p, h, north, tile, &mut allowed_z) {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        if tracknum == p.numtracks {
+            length_price_ready = true;
+            tracknum = 0;
+        } else {
+            tracknum = tracknum.wrapping_add(1);
+        }
+        // New or rotated station tiles.
+        let m = map();
+        if !m.is_rail_station_tile(tile) || m.rail_station_track(tile) != p.axis {
+            cost = cost.saturating_add(c);
+            cost = cost.saturating_add(p.station_price);
+            cost = cost.saturating_add(p.rail_price);
+            if length_price_ready {
+                cost = cost.saturating_add(p.length_price);
+                length_price_ready = false;
+            }
+        }
+    }
+    CmdResult::ok(cost)
+}
+
+/// The C++ parts of removing rail station and rail waypoint tiles.
+#[repr(C)]
+pub struct RemoveRailStationHost {
+    pub ctx: *mut c_void,
+    pub no_vehicle: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> bool,
+    /// The owner of the station or waypoint of the tile, or `INVALID_OWNER` without one.
+    pub station_owner: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> u8,
+    /// `CheckOwnership(owner)`.
+    pub check_ownership: unsafe extern "C" fn(ctx: *mut c_void, owner: u8) -> bool,
+    /// Remove a station tile: the reservation, the infrastructure, the tile, the track kept, the signals, the
+    /// pathfinder and the spec.
+    pub remove_tile: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, build_rail: bool),
+    /// Make the affected stations smaller, or delete them.
+    pub finish: unsafe extern "C" fn(ctx: *mut c_void),
+}
+
+/// The parameters of `RemoveFromRailBaseStation`.
+#[repr(C)]
+pub struct RemoveRailStation {
+    pub tiles: *const u32,
+    pub count: u32,
+    pub keep_rail: bool,
+    pub execute: bool,
+    /// `_current_company == OWNER_WATER`.
+    pub water: bool,
+    /// `_price[Price::ClearRail]` and the cost of removing a tile.
+    pub clear_rail_price: i64,
+    pub removal_cost: i64,
+}
+
+/// `INVALID_OWNER`.
+pub const INVALID_OWNER: u8 = 0xFF;
+
+/// `RemoveFromRailBaseStation`: remove the rail station or waypoint tiles of an area. After the first error, no
+/// tile is removed anymore.
+pub fn remove_rail_station_tiles(p: &RemoveRailStation, h: &RemoveRailStationHost) -> CmdResult {
+    let ctx = h.ctx;
+    let tiles = unsafe { std::slice::from_raw_parts(p.tiles, p.count as usize) };
+    let mut quantity: i64 = 0;
+    let mut cost: i64 = 0;
+    let mut failed = false;
+    for &tile in tiles {
+        if !map().has_station_tile_rail(tile) || failed {
+            continue;
+        }
+        // No vehicle on the tile.
+        if !cb!(h.no_vehicle(ctx, tile)) {
+            failed = true;
+            continue;
+        }
+        let owner = cb!(h.station_owner(ctx, tile));
+        if owner == INVALID_OWNER {
+            continue;
+        }
+        if !p.water && !cb!(h.check_ownership(ctx, owner)) {
+            failed = true;
+            continue;
+        }
+        quantity += 1;
+        let blocked = map().is_station_tile_blocked(tile);
+        // No refund of the track kept, or of a tile without track.
+        if p.keep_rail || blocked {
+            cost = cost.saturating_add(p.clear_rail_price.saturating_neg());
+        }
+        if p.execute {
+            cb!(h.remove_tile(ctx, tile, p.keep_rail && !blocked));
+        }
+    }
+    if quantity == 0 {
+        return if failed { CmdResult::context_error() } else { CmdResult::error(ERR_THERE_IS_NO_STATION) };
+    }
+    cb!(h.finish(ctx));
+    CmdResult::ok(cost.saturating_add(quantity.saturating_mul(p.removal_cost)))
+}
+
 /// The C ABI of the station commands.
 #[allow(clippy::missing_safety_doc)]
 pub mod ffi {
@@ -489,6 +715,16 @@ pub mod ffi {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_build_road_stop_tiles(p: *const RoadStop, h: *const RoadStopHost) {
         unsafe { build_road_stop_tiles(&*p, &*h) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_rail_station_cost(p: *mut RailStationCost, h: *const RailStationHost) -> CmdResult {
+        unsafe { rail_station_cost(&mut *p, &*h) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_remove_rail_station_tiles(p: *const RemoveRailStation, h: *const RemoveRailStationHost) -> CmdResult {
+        unsafe { remove_rail_station_tiles(&*p, &*h) }
     }
 
     #[unsafe(no_mangle)]

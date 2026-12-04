@@ -1844,4 +1844,54 @@ extern "C" {
 	RttdCmdResult rttd_remove_road_stops(const RttdRemoveRoadStop *p, const RttdRemoveRoadStopHost *h);
 }
 
+/** The C++ parts of checking rail stations (command::station::RailStationHost). */
+struct RttdRailStationHost {
+	void *ctx;
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	bool (*slope_check)(void *ctx, uint32_t north_tile, uint32_t tile);
+	void (*station_in_the_way)(void *ctx, uint32_t tile);
+	bool (*has_power_on_rail)(uint8_t enginetype, uint8_t tiletype);
+	void (*note_reservation)(void *ctx, uint32_t tile, uint8_t track);
+	bool (*remove_rail)(void *ctx, uint32_t tile, uint8_t track, int64_t *cost);
+	bool (*landscape_clear)(void *ctx, uint32_t tile, int64_t *cost);
+};
+/** The parameters of the cost of rail stations (command::station::RailStationCost). */
+struct RttdRailStationCost {
+	const uint32_t *tiles;
+	uint32_t count;
+	uint8_t axis;
+	uint16_t station;
+	uint8_t rt;
+	uint8_t numtracks;
+	bool slope_check;
+	bool build_on_slopes;
+	int64_t foundation_price;
+	int64_t station_price;
+	int64_t length_price;
+	int64_t rail_price;
+};
+/** The C++ parts of removing rail station tiles (command::station::RemoveRailStationHost). */
+struct RttdRemoveRailStationHost {
+	void *ctx;
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	uint8_t (*station_owner)(void *ctx, uint32_t tile);
+	bool (*check_ownership)(void *ctx, uint8_t owner);
+	void (*remove_tile)(void *ctx, uint32_t tile, bool build_rail);
+	void (*finish)(void *ctx);
+};
+/** The parameters of removing rail station tiles (command::station::RemoveRailStation). */
+struct RttdRemoveRailStation {
+	const uint32_t *tiles;
+	uint32_t count;
+	bool keep_rail;
+	bool execute;
+	bool water;
+	int64_t clear_rail_price;
+	int64_t removal_cost;
+};
+extern "C" {
+	RttdCmdResult rttd_rail_station_cost(RttdRailStationCost *p, const RttdRailStationHost *h);
+	RttdCmdResult rttd_remove_rail_station_tiles(const RttdRemoveRailStation *p, const RttdRemoveRailStationHost *h);
+}
+
 #endif /* RTTD_FFI_H */

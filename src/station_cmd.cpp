@@ -776,6 +776,7 @@ static const StringID _station_errors[] = {
 	INVALID_STRING_ID, STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST, STR_ERROR_FLAT_LAND_REQUIRED, STR_ERROR_DRIVE_THROUGH_DIRECTION,
 	STR_ERROR_DRIVE_THROUGH_CORNER, STR_ERROR_DRIVE_THROUGH_JUNCTION, STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING,
 	STR_ERROR_DRIVE_THROUGH_ON_TOWN_ROAD, STR_ERROR_NO_SUITABLE_ROAD, STR_ERROR_THERE_IS_NO_ROAD, STR_ERROR_THERE_IS_NO_STATION,
+	STR_ERROR_MUST_REMOVE_SIGNALS_FIRST,
 };
 
 /**
@@ -977,88 +978,6 @@ CommandCost IsBuoyBridgeAboveOk(TileIndex tile)
 	return IsStationBridgeAboveOk(tile, bridgeable_info, StationType::Buoy, 0, GetBridgeHeight(rampsouth), STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
 }
 
-/**
- * Checks if a rail station can be built at the given tile.
- * @param tile_cur Tile to check.
- * @param north_tile North tile of the area being checked.
- * @param allowed_z Height allowed for the tile. If allowed_z is negative, it will be set to the height of this tile.
- * @param flags Operation to perform.
- * @param axis Rail station axis.
- * @param station StationID to be queried and returned if available.
- * @param rt The rail type to check for (overbuilding rail stations over rail).
- * @param affected_vehicles List of trains with PBS reservations on the tiles
- * @param spec_class Station class.
- * @param spec_index Index into the station class.
- * @param plat_len Platform length.
- * @param numtracks Number of platforms.
- * @return The cost in case of success, or an error code if it failed.
- */
-static CommandCost CheckFlatLandRailStation(TileIndex tile_cur, TileIndex north_tile, int &allowed_z, DoCommandFlags flags, Axis axis, StationID *station, RailType rt, std::vector<Train *> &affected_vehicles, StationClassID spec_class, uint16_t spec_index, uint8_t plat_len, uint8_t numtracks)
-{
-	CommandCost cost(ExpensesType::Construction);
-	DiagDirections invalid_dirs = AxisToDiagDirs(axis);
-
-	const StationSpec *statspec = StationClass::Get(spec_class)->GetSpec(spec_index);
-	bool slope_cb = statspec != nullptr && statspec->callback_mask.Test(StationCallbackMask::SlopeCheck);
-
-	CommandCost ret = CheckBuildableTile(tile_cur, invalid_dirs, allowed_z, false, false);
-	if (ret.Failed()) return ret;
-	cost.AddCost(ret.GetCost());
-
-	if (slope_cb) {
-		/* Do slope check if requested. */
-		ret = PerformStationTileSlopeCheck(north_tile, tile_cur, statspec, axis, plat_len, numtracks);
-		if (ret.Failed()) return ret;
-	}
-
-	/* if station is set, then we have special handling to allow building on top of already existing stations.
-	 * so station points to StationID::Invalid() if we can build on any station.
-	 * Or it points to a station if we're only allowed to build on exactly that station. */
-	if (station != nullptr && IsTileType(tile_cur, TileType::Station)) {
-		if (!IsRailStation(tile_cur)) {
-			return ClearTile_Station(tile_cur, DoCommandFlag::Auto); // get error message
-		} else {
-			StationID st = GetStationIndex(tile_cur);
-			if (*station == StationID::Invalid()) {
-				*station = st;
-			} else if (*station != st) {
-				return CommandCost(STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING);
-			}
-		}
-	} else {
-		/* If we are building a station with a valid railtype, we may be able to overbuild an existing rail tile. */
-		if (rt != INVALID_RAILTYPE && IsPlainRailTile(tile_cur)) {
-			/* Don't overbuild signals. */
-			if (HasSignals(tile_cur)) return CommandCost(STR_ERROR_MUST_REMOVE_SIGNALS_FIRST);
-
-			/* The current rail type must have power on the to-be-built type (e.g. convert normal rail to electrified rail). */
-			if (HasPowerOnRail(GetRailType(tile_cur), rt)) {
-				/* The existing track must align with the desired station axis. */
-				Track track = AxisToTrack(axis);
-				if (GetTrackBits(tile_cur) == track) {
-					/* Check for trains having a reservation for this tile. */
-					if (GetRailReservationTrackBits(tile_cur).Test(track)) {
-						Train *v = GetTrainForReservation(tile_cur, track);
-						if (v != nullptr) {
-							affected_vehicles.push_back(v);
-						}
-					}
-					ret = Command<Commands::RemoveRail>::Do(flags, tile_cur, track);
-					if (ret.Failed()) return ret;
-					cost.AddCost(ret.GetCost());
-					/* With DoCommandFlags{flags}.Reset(DoCommandFlag::Execute) CmdLandscapeClear would fail since the rail still exists */
-					return cost;
-				}
-			}
-		}
-		ret = Command<Commands::LandscapeClear>::Do(flags, tile_cur);
-		if (ret.Failed()) return ret;
-		cost.AddCost(ret.GetCost());
-	}
-
-	return cost;
-}
-
 /** @copydoc RailStationTileLayout::Iterator::operator* */
 template <>
 StationGfx RailStationTileLayout<StationType::Rail>::Iterator::operator*() const
@@ -1191,6 +1110,41 @@ static void RestoreTrainReservation(Train *v)
 	if (IsRailStationTile(v->tile)) SetRailStationPlatformReservation(v->tile, TrackdirToExitdir(ReverseTrackdir(v->GetVehicleTrackdir())), true);
 }
 
+/** The context of checking rail stations in Rust. */
+struct RailStationContext : StationCommandContext {
+	const StationSpec *statspec = nullptr; ///< The spec of the station.
+	Axis axis = Axis::X; ///< The axis of the station.
+	uint8_t plat_len = 0; ///< The length of the platforms.
+	uint8_t numtracks = 0; ///< The number of platforms.
+	std::vector<Train *> *affected_vehicles = nullptr; ///< The trains whose reservation is restored.
+};
+
+static const RttdRailStationHost _rail_station_host{
+	nullptr,
+	[](void *ctx, uint32_t t) { return StationCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+	[](void *ctx, uint32_t north, uint32_t t) {
+		RailStationContext *c = static_cast<RailStationContext *>(static_cast<StationCommandContext *>(ctx));
+		return StationCheck(ctx, PerformStationTileSlopeCheck(TileIndex{north}, TileIndex{t}, c->statspec, c->axis, c->plat_len, c->numtracks));
+	},
+	[](void *ctx, uint32_t t) { static_cast<StationCommandContext *>(ctx)->error = ClearTile_Station(TileIndex{t}, DoCommandFlag::Auto); },
+	[](uint8_t a, uint8_t b) { return HasPowerOnRail(static_cast<RailType>(a), static_cast<RailType>(b)); },
+	[](void *ctx, uint32_t t, uint8_t track) {
+		/* Check for trains having a reservation for this tile. */
+		Train *v = GetTrainForReservation(TileIndex{t}, static_cast<Track>(track));
+		if (v != nullptr) static_cast<RailStationContext *>(static_cast<StationCommandContext *>(ctx))->affected_vehicles->push_back(v);
+	},
+	[](void *ctx, uint32_t t, uint8_t track, int64_t *cost) {
+		CommandCost ret = Command<Commands::RemoveRail>::Do(static_cast<StationCommandContext *>(ctx)->flags, TileIndex{t}, static_cast<Track>(track));
+		*cost = ret.GetCost().base();
+		return StationCheck(ctx, std::move(ret));
+	},
+	[](void *ctx, uint32_t t, int64_t *cost) {
+		CommandCost ret = Command<Commands::LandscapeClear>::Do(static_cast<StationCommandContext *>(ctx)->flags, TileIndex{t});
+		*cost = ret.GetCost().base();
+		return StationCheck(ctx, std::move(ret));
+	},
+};
+
 /**
  * Calculates cost of new rail stations within the area.
  * @param tile_area Area to check.
@@ -1207,36 +1161,24 @@ static void RestoreTrainReservation(Train *v)
  */
 static CommandCost CalculateRailStationCost(TileArea tile_area, DoCommandFlags flags, Axis axis, StationID *station, RailType rt, std::vector<Train *> &affected_vehicles, StationClassID spec_class, uint16_t spec_index, uint8_t plat_len, uint8_t numtracks)
 {
-	CommandCost cost(ExpensesType::Construction);
-	bool length_price_ready = true;
-	uint8_t tracknum = 0;
-	int allowed_z = -1;
-	for (TileIndex cur_tile : tile_area) {
-		/* Clear the land below the station. */
-		CommandCost ret = CheckFlatLandRailStation(cur_tile, tile_area.tile, allowed_z, flags, axis, station, rt, affected_vehicles, spec_class, spec_index, plat_len, numtracks);
-		if (ret.Failed()) return ret;
-
-		/* Only add _price[Price::BuildStationRailLength] once for each valid plat_len. */
-		if (tracknum == numtracks) {
-			length_price_ready = true;
-			tracknum = 0;
-		} else {
-			tracknum++;
-		}
-
-		/* AddCost for new or rotated rail stations. */
-		if (!IsRailStationTile(cur_tile) || (IsRailStationTile(cur_tile) && GetRailStationAxis(cur_tile) != axis)) {
-			cost.AddCost(ret.GetCost());
-			cost.AddCost(_price[Price::BuildStationRail]);
-			cost.AddCost(RailBuildCost(rt));
-
-			if (length_price_ready) {
-				cost.AddCost(_price[Price::BuildStationRailLength]);
-				length_price_ready = false;
-			}
-		}
-	}
-
+	/* The checks and the costs are in Rust: rust/openrttd/src/command/station.rs. */
+	RailStationContext ctx;
+	ctx.flags = flags;
+	ctx.statspec = StationClass::Get(spec_class)->GetSpec(spec_index);
+	ctx.axis = axis;
+	ctx.plat_len = plat_len;
+	ctx.numtracks = numtracks;
+	ctx.affected_vehicles = &affected_vehicles;
+	std::vector<uint32_t> tiles;
+	for (TileIndex cur_tile : tile_area) tiles.push_back(cur_tile.base());
+	bool slope_cb = ctx.statspec != nullptr && ctx.statspec->callback_mask.Test(StationCallbackMask::SlopeCheck);
+	RttdRailStationCost params{tiles.data(), static_cast<uint32_t>(tiles.size()), to_underlying(axis), station->base(), rt, numtracks, slope_cb,
+			_settings_game.construction.build_on_slopes, _price[Price::BuildFoundation].base(), _price[Price::BuildStationRail].base(),
+			_price[Price::BuildStationRailLength].base(), RailBuildCost(rt).base()};
+	RttdRailStationHost host = _rail_station_host;
+	host.ctx = static_cast<StationCommandContext *>(&ctx);
+	CommandCost cost = StationCommandResult(rttd_rail_station_cost(&params, &host), ctx);
+	*station = StationID{params.station};
 	return cost;
 }
 
@@ -1585,6 +1527,27 @@ void MakeRoadWaypointStationAreaSmaller(BaseStation *st, TileArea &road_waypoint
 	road_waypoint_area = MakeStationAreaSmaller(st, road_waypoint_area, TileBelongsToRoadWaypointStation);
 }
 
+/** The context of removing rail station or waypoint tiles in Rust. */
+template <class T>
+struct RemoveRailStationContext : StationCommandContext {
+	std::vector<T *> *affected_stations = nullptr; ///< The stations or waypoints with removed tiles.
+};
+
+/**
+ * Keep the first error of the checks of removing rail station tiles, as CommandCost::AddCost does.
+ * @param ctx The StationCommandContext.
+ * @param ret The result of the check.
+ * @return Whether the check succeeded.
+ */
+static bool StationFirstErrorCheck(void *ctx, CommandCost &&ret)
+{
+	if (ret.Succeeded()) return true;
+	CommandCost error;
+	error.AddCost(std::move(ret));
+	static_cast<StationCommandContext *>(ctx)->error = std::move(error);
+	return false;
+}
+
 /**
  * Remove a number of tiles from any rail station within the area.
  * @param ta the area to clear station tile from.
@@ -1598,44 +1561,26 @@ void MakeRoadWaypointStationAreaSmaller(BaseStation *st, TileArea &road_waypoint
 template <class T>
 CommandCost RemoveFromRailBaseStation(TileArea ta, std::vector<T *> &affected_stations, DoCommandFlags flags, Money removal_cost, bool keep_rail)
 {
-	/* Count of the number of tiles removed */
-	int quantity = 0;
-	CommandCost total_cost(ExpensesType::Construction);
-	/* Accumulator for the errors seen during clearing. If no errors happen,
-	 * and the quantity is 0 there is no station. Otherwise it will be one
-	 * of the other error that got accumulated. */
-	CommandCost error;
-
-	/* Do the action for every tile into the area */
-	for (TileIndex tile : ta) {
-		/* Make sure the specified tile is a rail station */
-		if (!HasStationTileRail(tile)) continue;
-
-		/* If there is a vehicle on ground, do not allow to remove (flood) the tile */
-		CommandCost ret = EnsureNoVehicleOnGround(tile);
-		error.AddCost(std::move(ret));
-		if (error.Failed()) continue;
-
-		/* Check ownership of station */
-		T *st = T::GetByTile(tile);
-		if (st == nullptr) continue;
-
-		if (_current_company != OWNER_WATER) {
-			ret = CheckOwnership(st->owner);
-			error.AddCost(std::move(ret));
-			if (error.Failed()) continue;
-		}
-
-		/* If we reached here, the tile is valid so increase the quantity of tiles we will remove */
-		quantity++;
-
-		if (keep_rail || IsStationTileBlocked(tile)) {
-			/* Don't refund the 'steel' of the track when we keep the
-			 *  rail, or when the tile didn't have any rail at all. */
-			total_cost.AddCost(-_price[Price::ClearRail]);
-		}
-
-		if (flags.Test(DoCommandFlag::Execute)) {
+	/* The loop and the costs are in Rust: rust/openrttd/src/command/station.rs. */
+	RemoveRailStationContext<T> ctx;
+	ctx.flags = flags;
+	ctx.affected_stations = &affected_stations;
+	std::vector<uint32_t> tiles;
+	for (TileIndex tile : ta) tiles.push_back(tile.base());
+	RttdRemoveRailStation params{tiles.data(), static_cast<uint32_t>(tiles.size()), keep_rail, flags.Test(DoCommandFlag::Execute),
+			_current_company == OWNER_WATER, _price[Price::ClearRail].base(), removal_cost.base()};
+	RttdRemoveRailStationHost host{
+		static_cast<StationCommandContext *>(&ctx),
+		[](void *ctx, uint32_t t) { return StationFirstErrorCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+		[](void *, uint32_t t) -> uint8_t {
+			T *st = T::GetByTile(TileIndex{t});
+			return st == nullptr ? INVALID_OWNER.base() : st->owner.base();
+		},
+		[](void *ctx, uint8_t owner) { return StationFirstErrorCheck(ctx, CheckOwnership(Owner{owner})); },
+		[](void *ctx, uint32_t t, bool build_rail) {
+			RemoveRailStationContext<T> *c = static_cast<RemoveRailStationContext<T> *>(static_cast<StationCommandContext *>(ctx));
+			TileIndex tile{t};
+			T *st = T::GetByTile(tile);
 			/* read variables before the station tile is removed */
 			uint specindex = GetCustomStationSpecIndex(tile);
 			Track track = GetRailStationTrack(tile);
@@ -1648,7 +1593,6 @@ CommandCost RemoveFromRailBaseStation(TileArea ta, std::vector<T *> &affected_st
 				if (v != nullptr) FreeTrainReservation(v);
 			}
 
-			bool build_rail = keep_rail && !IsStationTileBlocked(tile);
 			if (!build_rail && !IsStationTileBlocked(tile)) Company::Get(owner)->infrastructure.rail[rt]--;
 
 			DoClearSquare(tile);
@@ -1663,36 +1607,33 @@ CommandCost RemoveFromRailBaseStation(TileArea ta, std::vector<T *> &affected_st
 
 			DeallocateSpecFromStation(st, specindex);
 
-			include(affected_stations, st);
+			include(*c->affected_stations, st);
 
 			if (v != nullptr) RestoreTrainReservation(v);
-		}
-	}
+		},
+		[](void *ctx) {
+			RemoveRailStationContext<T> *c = static_cast<RemoveRailStationContext<T> *>(static_cast<StationCommandContext *>(ctx));
+			for (T *st : *c->affected_stations) {
+				/* now we need to make the "spanned" area of the railway station smaller
+				 * if we deleted something at the edges.
+				 * we also need to adjust train_tile. */
+				MakeRailStationAreaSmaller(st);
+				MakeStationSpreadAreaSmaller(st);
+				UpdateStationSignCoord(st);
 
-	if (quantity == 0) return error.Failed() ? error : CommandCost(STR_ERROR_THERE_IS_NO_STATION);
-
-	for (T *st : affected_stations) {
-
-		/* now we need to make the "spanned" area of the railway station smaller
-		 * if we deleted something at the edges.
-		 * we also need to adjust train_tile. */
-		MakeRailStationAreaSmaller(st);
-		MakeStationSpreadAreaSmaller(st);
-		UpdateStationSignCoord(st);
-
-		/* if we deleted the whole station, delete the train facility. */
-		if (st->train_station.IsEmpty()) {
-			st->facilities.Reset(StationFacility::Train);
-			SetWindowClassesDirty(WindowClass::VehicleOrders);
-			SetWindowWidgetDirty(WindowClass::StationView, st->index, WID_SV_TRAINS);
-			MarkCatchmentTilesDirty();
-			st->UpdateVirtCoord();
-			DeleteStationIfEmpty(st);
-		}
-	}
-
-	total_cost.AddCost(quantity * removal_cost);
-	return total_cost;
+				/* if we deleted the whole station, delete the train facility. */
+				if (st->train_station.IsEmpty()) {
+					st->facilities.Reset(StationFacility::Train);
+					SetWindowClassesDirty(WindowClass::VehicleOrders);
+					SetWindowWidgetDirty(WindowClass::StationView, st->index, WID_SV_TRAINS);
+					MarkCatchmentTilesDirty();
+					st->UpdateVirtCoord();
+					DeleteStationIfEmpty(st);
+				}
+			}
+		},
+	};
+	return StationCommandResult(rttd_remove_rail_station_tiles(&params, &host), ctx);
 }
 
 /**

@@ -595,6 +595,30 @@ function TestAI::StationExercises(town)
 	if (town == null) return;
 	local dx = AIMap.GetTileIndex(1, 0), dy = AIMap.GetTileIndex(0, 1);
 	local loc = AITown.GetLocation(town);
+	/* Rail stations over track (and signals), extended, rotated, adjoining two stations, partly removed with and
+	 * without their track, demolished. */
+	foreach (o in [[-14, 6], [6, -14], [14, 8], [-8, 14], [18, -4], [-4, 18], [-18, -18], [20, 20]]) {
+		local a = loc + AIMap.GetTileIndex(o[0], o[1]);
+		local free = true;
+		for (local y = 0; y <= 3 && free; y++) for (local x = -1; x <= 5 && free; x++) free = AIMap.IsValidTile(a + x * dx + y * dy) && AITile.IsBuildable(a + x * dx + y * dy);
+		if (!free) continue;
+		if (!AIRail.BuildRail(a - dx, a, a + 5 * dx)) { RoadLog("track for station " + a, false); continue; }
+		RoadLog("signal for station", AIRail.BuildSignal(a + 3 * dx, a + 2 * dx, AIRail.SIGNALTYPE_NORMAL));
+		RoadLog("station over track", AIRail.BuildRailStation(a, AIRail.RAILTRACK_NE_SW, 1, 3, AIStation.STATION_NEW));
+		local st = AIStation.GetStationID(a);
+		RoadLog("station over signals", AIRail.BuildRailStation(a, AIRail.RAILTRACK_NE_SW, 1, 4, st));
+		RoadLog("station extended", AIRail.BuildRailStation(a + dy, AIRail.RAILTRACK_NE_SW, 1, 3, st));
+		RoadLog("station rotated", AIRail.BuildRailStation(a, AIRail.RAILTRACK_NW_SE, 2, 2, st));
+		RoadLog("other station", AIRail.BuildRailStation(a + 3 * dy, AIRail.RAILTRACK_NE_SW, 1, 3, AIStation.STATION_NEW));
+		RoadLog("station over two stations", AIRail.BuildRailStation(a + dy, AIRail.RAILTRACK_NE_SW, 3, 3, AIStation.STATION_JOIN_ADJACENT));
+		RoadLog("remove keeping rail", AIRail.RemoveRailStationTileRectangle(a, a + dx, true));
+		RoadLog("remove with rail", AIRail.RemoveRailStationTileRectangle(a + dy, a + dy + 2 * dx, false));
+		RoadLog("remove nothing", AIRail.RemoveRailStationTileRectangle(a + 5 * dx, a + 5 * dx, false));
+		RoadLog("demolish station", AITile.DemolishTile(a + 3 * dy));
+		RoadLog("rail waypoint", AIRail.BuildRailWaypoint(a + 4 * dx));
+		RoadLog("remove rail waypoint", AIRail.RemoveRailWaypointTileRectangle(a + 4 * dx, a + 5 * dx, true));
+		break;
+	}
 	local stops = 0, junctions = 0, others = 0;
 	for (local y = -10; y <= 10; y++) {
 		for (local x = -10; x <= 10; x++) {
