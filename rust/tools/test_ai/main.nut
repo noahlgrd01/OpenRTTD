@@ -641,6 +641,8 @@ function TestAI::RailExercises(town)
 		RoadLog("remove rail drag", AIRail.RemoveRail(s - dx, s, s + 3 * dx));
 		RoadLog("remove rail drag again", AIRail.RemoveRail(s - dx, s, s + 3 * dx));
 		RoadLog("rail drag over obstacles", AIRail.BuildRailTrack(s + 5 * dx, AIRail.RAILTRACK_NE_SW));
+		RoadLog("demolish track", AITile.DemolishTile(s + 5 * dx));
+		RoadLog("demolish train depot", AITile.DemolishTile(s + dy));
 		/* Diagonal drags of non-diagonal track, then removed. */
 		foreach (d in [[-dx, 3 * dx + 3 * dy], [-dy, 3 * dx + 3 * dy], [dx, -3 * dx + 3 * dy]]) {
 			local t = s + 3 * dy;
@@ -666,6 +668,18 @@ function TestAI::RailExercises(town)
 			RoadLog("rail over crossing again", AIRail.BuildRailTrack(t, track));
 			RoadLog("remove rail of crossing", AIRail.RemoveRailTrack(t, track));
 		}
+	}
+	/* The rail type of the whole first line converted (stations, depot, crossings), and back. */
+	local types = AIRailTypeList();
+	if (rail_path != null && types.Count() > 1) {
+		local current = AIRail.GetCurrentRailType();
+		types.RemoveItem(current);
+		local a = rail_path[0], b = rail_path[rail_path.len() - 1];
+		local x0 = Min(AIMap.GetTileX(a), AIMap.GetTileX(b)) - 4, y0 = Min(AIMap.GetTileY(a), AIMap.GetTileY(b)) - 4;
+		local x1 = Max(AIMap.GetTileX(a), AIMap.GetTileX(b)) + 4, y1 = Max(AIMap.GetTileY(a), AIMap.GetTileY(b)) + 4;
+		local from = AIMap.GetTileIndex(Max(x0, 1), Max(y0, 1)), to = AIMap.GetTileIndex(Min(x1, AIMap.GetMapSizeX() - 2), Min(y1, AIMap.GetMapSizeY() - 2));
+		RoadLog("convert line to " + types.Begin(), AIRail.ConvertRailType(from, to, types.Begin()));
+		RoadLog("convert line back to " + current, AIRail.ConvertRailType(from, to, current));
 	}
 	/* Track on coast tiles, then removed. */
 	local coast = AITileList();

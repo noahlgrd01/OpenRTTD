@@ -307,7 +307,6 @@ CommandCost CheckAllowRemoveRoad(TileIndex tile, RoadBits remove, Owner owner, R
 	return CommandCost();
 }
 
-
 /** The context of a road command in Rust: its flags, and the error of a failed check or sub-command. */
 struct RoadCommandContext {
 	DoCommandFlags flags; ///< The flags of the command.
@@ -349,7 +348,6 @@ static CommandCost RoadCommandResult(const RttdCmdResult &res, RoadCommandContex
 		default: return CMD_ERROR;
 	}
 }
-
 
 static const RttdRemoveRoadHost _remove_road_host{
 	nullptr,

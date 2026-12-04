@@ -1619,4 +1619,59 @@ extern "C" {
 	RttdCmdResult rttd_cmd_signal_track(const RttdSignalTrack *p, const RttdSignalTrackHost *h, void (*set_style)(void *ctx, uint8_t sigtype, uint8_t sigvar));
 }
 
+/** The C++ parts of converting rail types (command::rail::ConvertRailHost). */
+struct RttdConvertRailHost {
+	void *ctx;
+	bool (*area_contains)(void *ctx, uint32_t tile);
+	void (*crossing_disallowed)(void *ctx);
+	bool (*check_tile_ownership)(void *ctx, uint32_t tile);
+	bool (*no_train_on_trackbits)(void *ctx, uint32_t tile, uint8_t tracks);
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	bool (*tunnel_bridge_free)(void *ctx, uint32_t tile, uint32_t end);
+	bool (*rail_no_level_crossings)(uint8_t railtype);
+	bool (*is_compatible_rail)(uint8_t tiletype, uint8_t enginetype);
+	int64_t (*convert_cost)(uint8_t from, uint8_t to);
+	void (*reroute)(void *ctx, uint32_t tile, uint8_t track, uint8_t totype);
+	void (*move_infrastructure)(uint8_t owner, uint8_t from, uint8_t to, uint32_t pieces);
+	void (*collect_trains)(void *ctx, uint32_t tile);
+	void (*notify_track)(uint32_t tile, uint8_t track);
+	void (*depot_windows)(uint32_t tile);
+	void (*mark_dirty)(uint32_t tile);
+	void (*mark_bridge_dirty)(uint32_t tile);
+	void (*reserve_rerouted)(void *ctx);
+};
+/** The parameters of converting rail types (command::rail::ConvertRail). */
+struct RttdConvertRail {
+	const uint32_t *tiles;
+	uint32_t count;
+	uint8_t totype;
+	bool execute;
+	bool disable_elrails;
+};
+/** The C++ parts of clearing rail tiles (command::rail::ClearRailHost). */
+struct RttdClearRailHost {
+	void *ctx;
+	bool (*remove_rail)(void *ctx, uint32_t tile, uint8_t track, int64_t *cost);
+	bool (*check_tile_ownership)(void *ctx, uint32_t tile);
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	void (*clear_square)(uint32_t tile);
+	void (*remove_depot)(uint32_t tile);
+};
+/** The parameters of clearing rail tiles (command::rail::ClearRail). */
+struct RttdClearRail {
+	uint32_t tile;
+	bool execute;
+	bool auto_;
+	bool bankrupt;
+	uint8_t company;
+	bool valid_company;
+	bool water;
+	int64_t clear_water_price;
+	int64_t clear_depot_price;
+};
+extern "C" {
+	RttdCmdResult rttd_cmd_convert_rail(const RttdConvertRail *p, const RttdConvertRailHost *h);
+	RttdCmdResult rttd_clear_rail(const RttdClearRail *p, const RttdClearRailHost *h);
+}
+
 #endif /* RTTD_FFI_H */

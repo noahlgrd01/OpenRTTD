@@ -76,6 +76,9 @@ pub const ERR_THERE_IS_NO_RAILROAD_TRACK: u8 = 10;
 pub const ERR_FLAT_LAND_REQUIRED: u8 = 11;
 pub const ERR_NO_SUITABLE_RAILROAD_TRACK: u8 = 12;
 pub const ERR_THERE_ARE_NO_SIGNALS: u8 = 13;
+pub const ERR_AREA_IS_OWNED_BY_ANOTHER: u8 = 14;
+pub const ERR_MUST_REMOVE_RAILROAD_TRACK: u8 = 15;
+pub const ERR_BUILDING_MUST_BE_DEMOLISHED: u8 = 16;
 
 /// `_valid_tracks_without_foundation`, by non-steep slope.
 const VALID_WITHOUT_FOUNDATION: [u8; 15] = [
@@ -1370,6 +1373,316 @@ pub fn signal_track(p: &SignalTrack, h: &SignalTrackHost, set_style: &mut dyn Fn
     if had_success { CmdResult::ok(total) } else { CmdResult::context_error() }
 }
 
+/// The C++ parts of converting rail types; the context keeps the last error, the trains to reroute and the
+/// trains whose power changes.
+#[repr(C)]
+pub struct ConvertRailHost {
+    pub ctx: *mut c_void,
+    /// Whether the area contains a tile.
+    pub area_contains: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> bool,
+    /// Make the last error "level crossings not allowed on this rail type" (`CommandCost::MakeError`).
+    pub crossing_disallowed: unsafe extern "C" fn(ctx: *mut c_void),
+    /// `CheckTileOwnership`, `EnsureNoTrainOnTrackBits`, `EnsureNoVehicleOnGround`, `TunnelBridgeIsFree`: a failure
+    /// becomes the last error.
+    pub check_tile_ownership: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> bool,
+    pub no_train_on_trackbits: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, tracks: u8) -> bool,
+    pub no_vehicle: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> bool,
+    pub tunnel_bridge_free: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, end: u32) -> bool,
+    /// `RailNoLevelCrossings(railtype)`, `IsCompatibleRail(tiletype, enginetype)`, `RailConvertCost(from, to)`.
+    pub rail_no_level_crossings: unsafe extern "C" fn(railtype: u8) -> bool,
+    pub is_compatible_rail: unsafe extern "C" fn(tiletype: u8, enginetype: u8) -> bool,
+    pub convert_cost: unsafe extern "C" fn(from: u8, to: u8) -> i64,
+    /// Free the reservation of the train holding a reserved track when it has no power on the new rail type, to
+    /// reroute it after the tile.
+    pub reroute: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, track: u8, totype: u8),
+    /// Move rail infrastructure of the tile owner from one rail type to another.
+    pub move_infrastructure: unsafe extern "C" fn(owner: u8, from: u8, to: u8, pieces: u32),
+    /// Remember the trains on a tile, to update their power.
+    pub collect_trains: unsafe extern "C" fn(ctx: *mut c_void, tile: u32),
+    /// `YapfNotifyTrackLayoutChange`, the depot windows, `MarkTileDirtyByTile` and `MarkBridgeDirty`.
+    pub notify_track: unsafe extern "C" fn(tile: u32, track: u8),
+    pub depot_windows: unsafe extern "C" fn(tile: u32),
+    pub mark_dirty: unsafe extern "C" fn(tile: u32),
+    pub mark_bridge_dirty: unsafe extern "C" fn(tile: u32),
+    /// Reserve a path again for the rerouted trains of the tile.
+    pub reserve_rerouted: unsafe extern "C" fn(ctx: *mut c_void),
+}
+
+/// The parameters of `CmdConvertRail`.
+#[repr(C)]
+pub struct ConvertRail {
+    /// The tiles of the area, in the order of its iterator.
+    pub tiles: *const u32,
+    pub count: u32,
+    pub totype: u8,
+    pub execute: bool,
+    /// `_settings_game.vehicle.disable_elrails`.
+    pub disable_elrails: bool,
+}
+
+/// `RAILTYPE_RAIL` and `RAILTYPE_ELECTRIC`.
+const RAILTYPE_RAIL: u8 = 0;
+const RAILTYPE_ELECTRIC: u8 = 1;
+/// `TransportType::Rail`.
+const TRANSPORT_RAIL: u8 = 0;
+/// `StationType::Rail`.
+const STATION_RAIL: u8 = 0;
+/// `LEVELCROSSING_TRACKBIT_FACTOR` and `TUNNELBRIDGE_TRACKBIT_FACTOR`.
+const LEVELCROSSING_TRACKBIT_FACTOR: u32 = 2;
+const TUNNELBRIDGE_TRACKBIT_FACTOR: u32 = 4;
+
+/// `CmdConvertRail`: convert the rail type of the track in an area.
+pub fn convert_rail(p: &ConvertRail, h: &ConvertRailHost) -> CmdResult {
+    let ctx = h.ctx;
+    let totype = p.totype;
+    let tiles = unsafe { std::slice::from_raw_parts(p.tiles, p.count as usize) };
+    let mut cost: i64 = 0;
+    // Whether some track was actually converted.
+    let mut found = false;
+
+    for &tile in tiles {
+        let m = map();
+        let tt = TileType::from_bits(m.tile_type(tile));
+        // Is there any track on the tile?
+        match tt {
+            Some(TileType::Railway) => {}
+            Some(TileType::Station) => {
+                if !m.has_station_rail(tile) {
+                    continue;
+                }
+            }
+            Some(TileType::Road) => {
+                if m.road_tile_type(tile) != ROAD_TILE_CROSSING {
+                    continue;
+                }
+                if cb!(h.rail_no_level_crossings(totype)) {
+                    cb!(h.crossing_disallowed(ctx));
+                    continue;
+                }
+            }
+            Some(TileType::TunnelBridge) => {
+                if m.tunnel_bridge_transport_type(tile) != TRANSPORT_RAIL {
+                    continue;
+                }
+            }
+            _ => continue,
+        }
+
+        // The rail type converted from; converting to the same type or the hidden electric rail to rail is nothing.
+        let from = m.rail_type(tile);
+        if from == totype || (p.disable_elrails && totype == RAILTYPE_RAIL && from == RAILTYPE_ELECTRIC) {
+            continue;
+        }
+        // Other companies' rail.
+        if !cb!(h.check_tile_ownership(ctx, tile)) {
+            continue;
+        }
+
+        let plain = tt == Some(TileType::Railway) && m.rail_tile_type(tile) <= RAIL_TILE_SIGNALS;
+        if tt != Some(TileType::TunnelBridge) {
+            // No vehicle on the tile unless converting rail <-> electric rail; tunnels and bridges are checked later.
+            if !cb!(h.is_compatible_rail(from, totype)) {
+                let ok = if plain { cb!(h.no_train_on_trackbits(ctx, tile, m.track_bits(tile))) } else { cb!(h.no_vehicle(ctx, tile)) };
+                if !ok {
+                    continue;
+                }
+            }
+            if p.execute {
+                let reserved = map().reserved_trackbits(tile);
+                for t in 0..6u8 {
+                    if reserved & (1 << t) != 0 {
+                        cb!(h.reroute(ctx, tile, t, totype));
+                    }
+                }
+                // Update the company infrastructure counters (not for blocked rail station tiles).
+                let m = map();
+                let blocked_station = tt == Some(TileType::Station) && m.station_type(tile) == STATION_RAIL && m.is_station_tile_blocked(tile);
+                if !blocked_station {
+                    let pieces = if plain {
+                        track_pieces(m.track_bits(tile)) as u32
+                    } else if tt == Some(TileType::Road) {
+                        LEVELCROSSING_TRACKBIT_FACTOR
+                    } else {
+                        1
+                    };
+                    cb!(h.move_infrastructure(m.tile_owner(tile), from, totype, pieces));
+                }
+                // `SetRailType`.
+                let e = map().ext_mut(tile);
+                e.m8 = (e.m8 & !0x3F) | totype as u16;
+                cb!(h.mark_dirty(tile));
+                // Update the power of the trains on the tile.
+                cb!(h.collect_trains(ctx, tile));
+            }
+        }
+
+        let m = map();
+        let convert_cost = cb!(h.convert_cost(from, totype));
+        match tt {
+            Some(TileType::Railway) => {
+                if m.rail_tile_type(tile) == RAIL_TILE_DEPOT {
+                    if p.execute {
+                        cb!(h.notify_track(tile, m.rail_depot_direction(tile) & 1));
+                        cb!(h.depot_windows(tile));
+                    }
+                    cost = cost.saturating_add(convert_cost);
+                } else {
+                    let bits = m.track_bits(tile);
+                    if p.execute {
+                        for t in 0..6u8 {
+                            if bits & (1 << t) != 0 {
+                                cb!(h.notify_track(tile, t));
+                            }
+                        }
+                    }
+                    cost = cost.saturating_add(convert_cost.saturating_mul(bits.count_ones() as i64));
+                }
+                found = true;
+            }
+            Some(TileType::TunnelBridge) => {
+                let endtile = if m.is_tunnel(tile) { m.other_tunnel_end(tile) } else { m.other_bridge_end(tile) };
+                // With both ends in the area, the tunnel or bridge is converted once.
+                if endtile < tile && cb!(h.area_contains(ctx, endtile)) {
+                    continue;
+                }
+                // When not converting rail <-> electric rail, no vehicle may be in the tunnel or on the bridge.
+                if !cb!(h.is_compatible_rail(m.rail_type(tile), totype)) && !cb!(h.tunnel_bridge_free(ctx, tile, endtile)) {
+                    continue;
+                }
+                let len = m.tunnel_bridge_length(tile, endtile) + 2;
+                if p.execute {
+                    let track = m.tunnel_bridge_direction(tile) & 1;
+                    // `HasTunnelBridgeReservation`.
+                    if m.base(tile).m5 & 0x10 != 0 {
+                        cb!(h.reroute(ctx, tile, track, totype));
+                    }
+                    let m = map();
+                    cb!(h.move_infrastructure(m.tile_owner(tile), m.rail_type(tile), totype, len * TUNNELBRIDGE_TRACKBIT_FACTOR));
+                    for t in [tile, endtile] {
+                        let e = map().ext_mut(t);
+                        e.m8 = (e.m8 & !0x3F) | totype as u16;
+                    }
+                    cb!(h.collect_trains(ctx, tile));
+                    cb!(h.collect_trains(ctx, endtile));
+                    cb!(h.notify_track(tile, track));
+                    cb!(h.notify_track(endtile, track));
+                    if map().is_tunnel(tile) {
+                        cb!(h.mark_dirty(tile));
+                        cb!(h.mark_dirty(endtile));
+                    } else {
+                        cb!(h.mark_bridge_dirty(tile));
+                    }
+                }
+                found = true;
+                cost = cost.saturating_add((len as i64).saturating_mul(convert_cost));
+            }
+            _ => {
+                // Stations and level crossings.
+                if p.execute {
+                    let track = if tt == Some(TileType::Station) { m.rail_station_track(tile) } else { m.crossing_rail_track(tile) };
+                    cb!(h.notify_track(tile, track));
+                }
+                found = true;
+                cost = cost.saturating_add(convert_cost);
+            }
+        }
+        cb!(h.reserve_rerouted(ctx));
+    }
+
+    if found { CmdResult::ok(cost) } else { CmdResult::context_error() }
+}
+
+/// The C++ parts of clearing rail tiles.
+#[repr(C)]
+pub struct ClearRailHost {
+    pub ctx: *mut c_void,
+    /// `Command<Commands::RemoveRail>::Do(flags, tile, track)`, its cost in `cost`.
+    pub remove_rail: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, track: u8, cost: *mut i64) -> bool,
+    /// `CheckTileOwnership(tile)` and `EnsureNoVehicleOnGround(tile)`.
+    pub check_tile_ownership: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> bool,
+    pub no_vehicle: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> bool,
+    /// `DoClearSquare(tile)`.
+    pub clear_square: unsafe extern "C" fn(tile: u32),
+    /// Remove a train depot: the reservation, the infrastructure, the depot, the tile, signals and the pathfinder.
+    pub remove_depot: unsafe extern "C" fn(tile: u32),
+}
+
+/// The parameters of `ClearTile_Rail`.
+#[repr(C)]
+pub struct ClearRail {
+    pub tile: u32,
+    pub execute: bool,
+    /// `DoCommandFlag::Auto` and `DoCommandFlag::Bankrupt`.
+    pub auto: bool,
+    pub bankrupt: bool,
+    /// `_current_company`, whether it is a valid company, and whether it is `OWNER_WATER`.
+    pub company: u8,
+    pub valid_company: bool,
+    pub water: bool,
+    /// `_price[Price::ClearWater]` and `_price[Price::ClearDepotTrain]`.
+    pub clear_water_price: i64,
+    pub clear_depot_price: i64,
+}
+
+/// `ClearTile_Rail` with `RemoveTrainDepot`.
+pub fn clear_rail(p: &ClearRail, h: &ClearRailHost) -> CmdResult {
+    let ctx = h.ctx;
+    let tile = p.tile;
+    let m = map();
+    let plain = m.rail_tile_type(tile) <= RAIL_TILE_SIGNALS;
+
+    if p.auto {
+        if m.tile_owner(tile) != p.company {
+            return CmdResult::error(ERR_AREA_IS_OWNED_BY_ANOTHER);
+        }
+        return CmdResult::error(if plain { ERR_MUST_REMOVE_RAILROAD_TRACK } else { ERR_BUILDING_MUST_BE_DEMOLISHED });
+    }
+
+    if plain {
+        // Flat water on the lower halftile is cleared expensively.
+        let water_ground = m.base(tile).m4 & 0x0F == 13 && one_corner_raised(m.tile_slope_z(tile).0);
+        let mut cost: i64 = 0;
+        let bits = m.track_bits(tile);
+        for t in 0..6u8 {
+            if bits & (1 << t) != 0 {
+                let mut c = 0;
+                if !cb!(h.remove_rail(ctx, tile, t, &mut c)) {
+                    return CmdResult::context_error();
+                }
+                cost = cost.saturating_add(c);
+            }
+        }
+        // When bankrupting, or for non-companies such as disasters, the water is not made dirty: there could be a
+        // ship on the lower halftile.
+        if water_ground && !p.bankrupt && p.valid_company {
+            if !cb!(h.no_vehicle(ctx, tile)) {
+                return CmdResult::context_error();
+            }
+            // The track was removed and left a coast tile: also clear the water.
+            if p.execute {
+                cb!(h.clear_square(tile));
+            }
+            cost = cost.saturating_add(p.clear_water_price);
+        }
+        return CmdResult::ok(cost);
+    }
+
+    if m.rail_tile_type(tile) != RAIL_TILE_DEPOT {
+        return CmdResult::cmd_error();
+    }
+    // `RemoveTrainDepot`.
+    if !p.water && !cb!(h.check_tile_ownership(ctx, tile)) {
+        return CmdResult::context_error();
+    }
+    if !cb!(h.no_vehicle(ctx, tile)) {
+        return CmdResult::context_error();
+    }
+    if p.execute {
+        cb!(h.remove_depot(tile));
+    }
+    CmdResult::ok(p.clear_depot_price)
+}
+
 /// The C ABI of the rail commands.
 #[allow(clippy::missing_safety_doc)]
 pub mod ffi {
@@ -1420,6 +1733,16 @@ pub mod ffi {
         let h = unsafe { &*h };
         let ctx = h.ctx;
         unsafe { signal_track(&*p, h, &mut |t, v| set_style(ctx, t, v)) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_cmd_convert_rail(p: *const ConvertRail, h: *const ConvertRailHost) -> CmdResult {
+        unsafe { convert_rail(&*p, &*h) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_clear_rail(p: *const ClearRail, h: *const ClearRailHost) -> CmdResult {
+        unsafe { clear_rail(&*p, &*h) }
     }
 
     #[unsafe(no_mangle)]

@@ -335,6 +335,7 @@ static const StringID _rail_errors[] = {
 	STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION, STR_ERROR_MUST_REMOVE_SIGNALS_FIRST, STR_ERROR_ROAD_WORKS_IN_PROGRESS,
 	STR_ERROR_CROSSING_ON_ONEWAY_ROAD, STR_ERROR_CROSSING_DISALLOWED_RAIL, STR_ERROR_CROSSING_DISALLOWED_ROAD,
 	STR_ERROR_THERE_IS_NO_RAILROAD_TRACK, STR_ERROR_FLAT_LAND_REQUIRED, STR_ERROR_NO_SUITABLE_RAILROAD_TRACK, STR_ERROR_THERE_ARE_NO_SIGNALS,
+	STR_ERROR_AREA_IS_OWNED_BY_ANOTHER, STR_ERROR_MUST_REMOVE_RAILROAD_TRACK, STR_ERROR_BUILDING_MUST_BE_DEMOLISHED,
 };
 
 /**
@@ -982,6 +983,61 @@ CommandCost CmdRemoveSignalTrack(DoCommandFlags flags, TileIndex tile, TileIndex
 	return CmdSignalTrackHelper(flags, tile, end_tile, track, SignalType::Block, SignalVariant::Electric, false, true, autofill, false, 1); // bit 5 is remove bit
 }
 
+/** The context of converting rail types. */
+struct ConvertRailContext : RailCommandContext {
+	const OrthoDiagonalTileArea *area = nullptr; ///< The converted area.
+	std::vector<Train *> vehicles_affected; ///< The trains to reroute after the current tile.
+	TrainList affected_trains; ///< The trains whose power changes.
+};
+
+static const RttdConvertRailHost _convert_rail_host{
+	nullptr,
+	[](void *ctx, uint32_t t) { return static_cast<ConvertRailContext *>(static_cast<RailCommandContext *>(ctx))->area->Contains(TileIndex{t}); },
+	[](void *ctx) { static_cast<RailCommandContext *>(ctx)->error.MakeError(STR_ERROR_CROSSING_DISALLOWED_RAIL); },
+	[](void *ctx, uint32_t t) { return RailCheck(ctx, CheckTileOwnership(TileIndex{t})); },
+	[](void *ctx, uint32_t t, uint8_t tracks) { return RailCheck(ctx, EnsureNoTrainOnTrackBits(TileIndex{t}, TrackBits{tracks})); },
+	[](void *ctx, uint32_t t) { return RailCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+	[](void *ctx, uint32_t t, uint32_t end) { return RailCheck(ctx, TunnelBridgeIsFree(TileIndex{t}, TileIndex{end})); },
+	[](uint8_t rt) { return RailNoLevelCrossings(static_cast<RailType>(rt)); },
+	[](uint8_t a, uint8_t b) { return IsCompatibleRail(static_cast<RailType>(a), static_cast<RailType>(b)); },
+	[](uint8_t from, uint8_t to) { return RailConvertCost(static_cast<RailType>(from), static_cast<RailType>(to)).base(); },
+	[](void *ctx, uint32_t t, uint8_t track, uint8_t totype) {
+		Train *v = GetTrainForReservation(TileIndex{t}, static_cast<Track>(track));
+		if (v != nullptr && !HasPowerOnRail(v->railtypes, static_cast<RailType>(totype))) {
+			/* No power on new rail type, reroute. */
+			FreeTrainTrackReservation(v);
+			static_cast<ConvertRailContext *>(static_cast<RailCommandContext *>(ctx))->vehicles_affected.push_back(v);
+		}
+	},
+	[](uint8_t owner, uint8_t from, uint8_t to, uint32_t pieces) {
+		Company *c = Company::Get(Owner{owner});
+		c->infrastructure.rail[static_cast<RailType>(from)] -= pieces;
+		c->infrastructure.rail[static_cast<RailType>(to)] += pieces;
+		DirtyCompanyInfrastructureWindows(c->index);
+	},
+	[](void *ctx, uint32_t t) {
+		ConvertRailContext *c = static_cast<ConvertRailContext *>(static_cast<RailCommandContext *>(ctx));
+		for (Vehicle *v : VehiclesOnTile(TileIndex{t})) {
+			if (v->type == VehicleType::Train) include(c->affected_trains, Train::From(v)->First());
+		}
+	},
+	[](uint32_t t, uint8_t track) { YapfNotifyTrackLayoutChange(TileIndex{t}, static_cast<Track>(track)); },
+	[](uint32_t t) {
+		/* Update build vehicle window related to this depot */
+		InvalidateWindowData(WindowClass::VehicleDepot, TileIndex{t});
+		InvalidateWindowData(WindowClass::BuildVehicle, TileIndex{t});
+	},
+	[](uint32_t t) { MarkTileDirtyByTile(TileIndex{t}); },
+	[](uint32_t t) { MarkBridgeDirty(TileIndex{t}); },
+	[](void *ctx) {
+		ConvertRailContext *c = static_cast<ConvertRailContext *>(static_cast<RailCommandContext *>(ctx));
+		for (uint i = 0; i < c->vehicles_affected.size(); ++i) {
+			TryPathReserve(c->vehicles_affected[i], true);
+		}
+		c->vehicles_affected.clear();
+	},
+};
+
 /**
  * Convert one rail type to the other. You can convert normal rail to
  * monorail/maglev easily or vice-versa.
@@ -999,224 +1055,42 @@ CommandCost CmdConvertRail(DoCommandFlags flags, TileIndex tile, TileIndex area_
 	if (!ValParamRailType(totype)) return CMD_ERROR;
 	if (area_start >= Map::Size()) return CMD_ERROR;
 
-	TrainList affected_trains;
-
-	CommandCost cost(ExpensesType::Construction);
-	CommandCost error = CommandCost(STR_ERROR_NO_SUITABLE_RAILROAD_TRACK); // by default, there is no track to convert.
-	bool found_convertible_track = false; // whether we actually did convert some track (see bug #7633)
-
+	/* The checks, the cost and the conversion are in Rust: rust/openrttd/src/command/rail.rs. */
 	auto tilearea = CreateOrthoDiagonalArea(area_end, area_start, diagonal);
-	for (TileIndex cur_tile : tilearea) {
-		TileType tt = GetTileType(cur_tile);
+	std::vector<uint32_t> tiles;
+	for (TileIndex cur_tile : tilearea) tiles.push_back(cur_tile.base());
 
-		/* Check if there is any track on tile */
-		switch (tt) {
-			case TileType::Railway:
-				break;
-			case TileType::Station:
-				if (!HasStationRail(cur_tile)) continue;
-				break;
-			case TileType::Road:
-				if (!IsLevelCrossing(cur_tile)) continue;
-				if (RailNoLevelCrossings(totype)) {
-					error.MakeError(STR_ERROR_CROSSING_DISALLOWED_RAIL);
-					continue;
-				}
-				break;
-			case TileType::TunnelBridge:
-				if (GetTunnelBridgeTransportType(cur_tile) != TransportType::Rail) continue;
-				break;
-			default: continue;
-		}
-
-		/* Original railtype we are converting from */
-		RailType type = GetRailType(cur_tile);
-
-		/* Converting to the same type or converting 'hidden' elrail -> rail */
-		if (type == totype || (_settings_game.vehicle.disable_elrails && totype == RAILTYPE_RAIL && type == RAILTYPE_ELECTRIC)) continue;
-
-		/* Trying to convert other's rail */
-		CommandCost ret = CheckTileOwnership(cur_tile);
-		if (ret.Failed()) {
-			error = std::move(ret);
-			continue;
-		}
-
-		std::vector<Train *> vehicles_affected;
-
-		/* Vehicle on the tile when not converting Rail <-> ElRail
-		 * Tunnels and bridges have special check later */
-		if (tt != TileType::TunnelBridge) {
-			if (!IsCompatibleRail(type, totype)) {
-				ret = IsPlainRailTile(cur_tile) ? EnsureNoTrainOnTrackBits(cur_tile, GetTrackBits(cur_tile)) : EnsureNoVehicleOnGround(cur_tile);
-				if (ret.Failed()) {
-					error = std::move(ret);
-					continue;
-				}
-			}
-			if (flags.Test(DoCommandFlag::Execute)) { // we can safely convert, too
-				for (Track track : GetReservedTrackbits(cur_tile)) {
-					Train *v = GetTrainForReservation(cur_tile, track);
-					if (v != nullptr && !HasPowerOnRail(v->railtypes, totype)) {
-						/* No power on new rail type, reroute. */
-						FreeTrainTrackReservation(v);
-						vehicles_affected.push_back(v);
-					}
-				}
-
-				/* Update the company infrastructure counters. */
-				if (!IsRailStationTile(cur_tile) || !IsStationTileBlocked(cur_tile)) {
-					Company *c = Company::Get(GetTileOwner(cur_tile));
-					uint num_pieces = IsLevelCrossingTile(cur_tile) ? LEVELCROSSING_TRACKBIT_FACTOR : 1;
-					if (IsPlainRailTile(cur_tile)) {
-						TrackBits bits = GetTrackBits(cur_tile);
-						num_pieces = bits.Count();
-						if (TracksOverlap(bits)) num_pieces *= num_pieces;
-					}
-					c->infrastructure.rail[type] -= num_pieces;
-					c->infrastructure.rail[totype] += num_pieces;
-					DirtyCompanyInfrastructureWindows(c->index);
-				}
-
-				SetRailType(cur_tile, totype);
-				MarkTileDirtyByTile(cur_tile);
-				/* update power of train on this tile */
-				for (Vehicle *v : VehiclesOnTile(cur_tile)) {
-					if (v->type == VehicleType::Train) include(affected_trains, Train::From(v)->First());
-				}
-			}
-		}
-
-		switch (tt) {
-			default: NOT_REACHED();
-			case TileType::Railway:
-				switch (GetRailTileType(cur_tile)) {
-					case RailTileType::Depot:
-						if (flags.Test(DoCommandFlag::Execute)) {
-							/* notify YAPF about the track layout change */
-							YapfNotifyTrackLayoutChange(cur_tile, GetRailDepotTrack(cur_tile));
-
-							/* Update build vehicle window related to this depot */
-							InvalidateWindowData(WindowClass::VehicleDepot, cur_tile);
-							InvalidateWindowData(WindowClass::BuildVehicle, cur_tile);
-						}
-						found_convertible_track = true;
-						cost.AddCost(RailConvertCost(type, totype));
-						break;
-
-					default: // RailTileType::Normal, RailTileType::Signals
-						if (flags.Test(DoCommandFlag::Execute)) {
-							/* notify YAPF about the track layout change */
-							for (Track track : GetTrackBits(cur_tile)) {
-								YapfNotifyTrackLayoutChange(cur_tile, track);
-							}
-						}
-						found_convertible_track = true;
-						cost.AddCost(RailConvertCost(type, totype) * GetTrackBits(cur_tile).Count());
-						break;
-				}
-				break;
-
-			case TileType::TunnelBridge: {
-				TileIndex endtile = GetOtherTunnelBridgeEnd(cur_tile);
-
-				/* If both ends of tunnel/bridge are in the range, do not try to convert twice -
-				 * it would cause assert because of different test and exec runs */
-				if (endtile < cur_tile) {
-					if (tilearea.Contains(endtile)) continue;
-				}
-
-				/* When not converting rail <-> el. rail, any vehicle cannot be in tunnel/bridge */
-				if (!IsCompatibleRail(GetRailType(cur_tile), totype)) {
-					ret = TunnelBridgeIsFree(cur_tile, endtile);
-					if (ret.Failed()) {
-						error = std::move(ret);
-						continue;
-					}
-				}
-
-				if (flags.Test(DoCommandFlag::Execute)) {
-					Track track = DiagDirToDiagTrack(GetTunnelBridgeDirection(cur_tile));
-					if (HasTunnelBridgeReservation(cur_tile)) {
-						Train *v = GetTrainForReservation(cur_tile, track);
-						if (v != nullptr && !HasPowerOnRail(v->railtypes, totype)) {
-							/* No power on new rail type, reroute. */
-							FreeTrainTrackReservation(v);
-							vehicles_affected.push_back(v);
-						}
-					}
-
-					/* Update the company infrastructure counters. */
-					uint num_pieces = (GetTunnelBridgeLength(cur_tile, endtile) + 2) * TUNNELBRIDGE_TRACKBIT_FACTOR;
-					Company *c = Company::Get(GetTileOwner(cur_tile));
-					c->infrastructure.rail[GetRailType(cur_tile)] -= num_pieces;
-					c->infrastructure.rail[totype] += num_pieces;
-					DirtyCompanyInfrastructureWindows(c->index);
-
-					SetRailType(cur_tile, totype);
-					SetRailType(endtile, totype);
-
-					for (Vehicle *v : VehiclesOnTile(cur_tile)) {
-						if (v->type == VehicleType::Train) include(affected_trains, Train::From(v)->First());
-					}
-					for (Vehicle *v : VehiclesOnTile(endtile)) {
-						if (v->type == VehicleType::Train) include(affected_trains, Train::From(v)->First());
-					}
-
-					YapfNotifyTrackLayoutChange(cur_tile, track);
-					YapfNotifyTrackLayoutChange(endtile, track);
-
-					if (IsBridge(cur_tile)) {
-						MarkBridgeDirty(cur_tile);
-					} else {
-						MarkTileDirtyByTile(cur_tile);
-						MarkTileDirtyByTile(endtile);
-					}
-				}
-
-				found_convertible_track = true;
-				cost.AddCost((GetTunnelBridgeLength(cur_tile, endtile) + 2) * RailConvertCost(type, totype));
-				break;
-			}
-
-			case TileType::Station:
-			case TileType::Road:
-				if (flags.Test(DoCommandFlag::Execute)) {
-					Track track = ((tt == TileType::Station) ? GetRailStationTrack(cur_tile) : GetCrossingRailTrack(cur_tile));
-					YapfNotifyTrackLayoutChange(cur_tile, track);
-				}
-
-				found_convertible_track = true;
-				cost.AddCost(RailConvertCost(type, totype));
-				break;
-		}
-
-		for (uint i = 0; i < vehicles_affected.size(); ++i) {
-			TryPathReserve(vehicles_affected[i], true);
-		}
-	}
+	ConvertRailContext ctx;
+	ctx.flags = flags;
+	ctx.error = CommandCost(STR_ERROR_NO_SUITABLE_RAILROAD_TRACK); // by default, there is no track to convert.
+	ctx.area = &tilearea;
+	RttdConvertRail params{tiles.data(), static_cast<uint32_t>(tiles.size()), totype, flags.Test(DoCommandFlag::Execute), _settings_game.vehicle.disable_elrails};
+	RttdConvertRailHost host = _convert_rail_host;
+	host.ctx = static_cast<RailCommandContext *>(&ctx);
+	CommandCost cost = RailCommandResult(rttd_cmd_convert_rail(&params, &host), ctx);
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		/* Railtype changed, update trains as when entering different track */
-		for (Train *v : affected_trains) {
+		for (Train *v : ctx.affected_trains) {
 			v->ConsistChanged(CCF_TRACK);
 		}
 	}
 
-	return found_convertible_track ? cost : error;
+	return cost;
 }
 
-static CommandCost RemoveTrainDepot(TileIndex tile, DoCommandFlags flags)
-{
-	if (_current_company != OWNER_WATER) {
-		CommandCost ret = CheckTileOwnership(tile);
-		if (ret.Failed()) return ret;
-	}
-
-	CommandCost ret = EnsureNoVehicleOnGround(tile);
-	if (ret.Failed()) return ret;
-
-	if (flags.Test(DoCommandFlag::Execute)) {
+static const RttdClearRailHost _clear_rail_host{
+	nullptr,
+	[](void *ctx, uint32_t t, uint8_t track, int64_t *cost) {
+		CommandCost ret = Command<Commands::RemoveRail>::Do(static_cast<RailCommandContext *>(ctx)->flags, TileIndex{t}, static_cast<Track>(track));
+		*cost = ret.GetCost().base();
+		return RailCheck(ctx, std::move(ret));
+	},
+	[](void *ctx, uint32_t t) { return RailCheck(ctx, CheckTileOwnership(TileIndex{t})); },
+	[](void *ctx, uint32_t t) { return RailCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+	[](uint32_t t) { DoClearSquare(TileIndex{t}); },
+	[](uint32_t t) {
+		TileIndex tile{t};
 		/* read variables before the depot is removed */
 		DiagDirection dir = GetRailDepotDirection(tile);
 		Owner owner = GetTileOwner(tile);
@@ -1235,63 +1109,20 @@ static CommandCost RemoveTrainDepot(TileIndex tile, DoCommandFlags flags)
 		AddSideToSignalBuffer(tile, dir, owner);
 		YapfNotifyTrackLayoutChange(tile, DiagDirToDiagTrack(dir));
 		if (v != nullptr) TryPathReserve(v, true);
-	}
-
-	return CommandCost(ExpensesType::Construction, _price[Price::ClearDepotTrain]);
-}
+	},
+};
 
 /** @copydoc ClearTileProc */
 static CommandCost ClearTile_Rail(TileIndex tile, DoCommandFlags flags)
 {
-	CommandCost cost(ExpensesType::Construction);
-
-	if (flags.Test(DoCommandFlag::Auto)) {
-		if (!IsTileOwner(tile, _current_company)) {
-			return CommandCost(STR_ERROR_AREA_IS_OWNED_BY_ANOTHER);
-		}
-
-		if (IsPlainRail(tile)) {
-			return CommandCost(STR_ERROR_MUST_REMOVE_RAILROAD_TRACK);
-		} else {
-			return CommandCost(STR_ERROR_BUILDING_MUST_BE_DEMOLISHED);
-		}
-	}
-
-	switch (GetRailTileType(tile)) {
-		case RailTileType::Signals:
-		case RailTileType::Normal: {
-			Slope tileh = GetTileSlope(tile);
-			/* Is there flat water on the lower halftile that gets cleared expensively? */
-			bool water_ground = (GetRailGroundType(tile) == RailGroundType::HalfTileWater && IsSlopeWithOneCornerRaised(tileh));
-
-			for (Track track : GetTrackBits(tile)) {
-				CommandCost ret = Command<Commands::RemoveRail>::Do(flags, tile, track);
-				if (ret.Failed()) return ret;
-				cost.AddCost(ret.GetCost());
-			}
-
-			/* When bankrupting, don't make water dirty, there could be a ship on lower halftile.
-			 * Same holds for non-companies clearing the tile, e.g. disasters. */
-			if (water_ground && !flags.Test(DoCommandFlag::Bankrupt) && Company::IsValidID(_current_company)) {
-				CommandCost ret = EnsureNoVehicleOnGround(tile);
-				if (ret.Failed()) return ret;
-
-				/* The track was removed, and left a coast tile. Now also clear the water. */
-				if (flags.Test(DoCommandFlag::Execute)) {
-					DoClearSquare(tile);
-				}
-				cost.AddCost(_price[Price::ClearWater]);
-			}
-
-			return cost;
-		}
-
-		case RailTileType::Depot:
-			return RemoveTrainDepot(tile, flags);
-
-		default:
-			return CMD_ERROR;
-	}
+	/* The checks and the costs are in Rust: rust/openrttd/src/command/rail.rs. */
+	RailCommandContext ctx{flags, CommandCost()};
+	RttdClearRail params{tile.base(), flags.Test(DoCommandFlag::Execute), flags.Test(DoCommandFlag::Auto), flags.Test(DoCommandFlag::Bankrupt),
+			_current_company.base(), Company::IsValidID(_current_company), _current_company == OWNER_WATER, _price[Price::ClearWater].base(),
+			_price[Price::ClearDepotTrain].base()};
+	RttdClearRailHost host = _clear_rail_host;
+	host.ctx = &ctx;
+	return RailCommandResult(rttd_clear_rail(&params, &host), ctx);
 }
 
 /**
