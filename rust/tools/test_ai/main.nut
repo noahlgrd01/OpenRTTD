@@ -619,6 +619,31 @@ function TestAI::StationExercises(town)
 		RoadLog("remove rail waypoint", AIRail.RemoveRailWaypointTileRectangle(a + 4 * dx, a + 5 * dx, true));
 		break;
 	}
+	/* Docks on the coast near the town, removed again; a small airport, demolished. */
+	local docks = 0;
+	for (local y = -30; y <= 30 && docks < 2; y++) {
+		for (local x = -30; x <= 30 && docks < 2; x++) {
+			local t = loc + AIMap.GetTileIndex(x, y);
+			if (!AIMap.IsValidTile(t) || !AITile.IsCoastTile(t) && !AITile.IsBuildable(t)) continue;
+			local slope = AITile.GetSlope(t);
+			if (slope != AITile.SLOPE_NE && slope != AITile.SLOPE_SE && slope != AITile.SLOPE_SW && slope != AITile.SLOPE_NW) continue;
+			local ok = AIMarine.BuildDock(t, AIStation.STATION_NEW);
+			RoadLog("dock " + t, ok);
+			if (!ok) continue;
+			docks++;
+			RoadLog("dock again", AIMarine.BuildDock(t, AIStation.STATION_NEW));
+			RoadLog("remove dock", docks == 1 ? AIMarine.RemoveDock(t) : AITile.DemolishTile(t));
+		}
+	}
+	foreach (o in [[12, 12], [-16, 10], [10, -16], [-20, -20]]) {
+		local t = loc + AIMap.GetTileIndex(o[0], o[1]);
+		if (!AIMap.IsValidTile(t)) continue;
+		local ok = AIAirport.BuildAirport(t, AIAirport.AT_SMALL, AIStation.STATION_NEW);
+		RoadLog("airport " + t, ok);
+		if (!ok) continue;
+		RoadLog("demolish airport", AITile.DemolishTile(t + AIMap.GetTileIndex(1, 1)));
+		break;
+	}
 	local stops = 0, junctions = 0, others = 0;
 	for (local y = -10; y <= 10; y++) {
 		for (local x = -10; x <= 10; x++) {

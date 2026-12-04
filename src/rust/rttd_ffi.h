@@ -1894,4 +1894,53 @@ extern "C" {
 	RttdCmdResult rttd_remove_rail_station_tiles(const RttdRemoveRailStation *p, const RttdRemoveRailStationHost *h);
 }
 
+/** The C++ parts of checking airports (command::station::AirportHost). */
+struct RttdAirportHost {
+	void *ctx;
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	bool (*landscape_clear)(void *ctx, uint32_t tile, int64_t *cost);
+};
+/** The parameters of checking the land of airports (command::station::AirportLand). */
+struct RttdAirportLand {
+	const uint32_t *tiles;
+	const uint8_t *special; ///< bool values.
+	uint32_t count;
+	bool build_on_slopes;
+	int64_t foundation_price;
+};
+/** The C++ parts of building docks (command::station::DockHost). */
+struct RttdDockHost {
+	void *ctx;
+	bool (*has_water_ground)(uint32_t tile);
+	bool (*authority)(void *ctx, uint32_t tile);
+	bool (*bridge_above_ok)(void *ctx, uint32_t tile, uint8_t layout);
+	bool (*landscape_clear)(void *ctx, uint32_t tile, int64_t *cost);
+};
+/** The parameters of the site checks of docks (command::station::DockSite). */
+struct RttdDockSite {
+	uint32_t tile;
+	int64_t dock_price;
+	uint8_t direction;
+	uint8_t water_class;
+};
+/** The C++ parts of removing docks (command::station::RemoveDockHost). */
+struct RttdRemoveDockHost {
+	void *ctx;
+	uint8_t (*station_owner)(uint32_t tile);
+	bool (*check_ownership)(void *ctx, uint8_t owner);
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	void (*remove)(void *ctx, uint32_t land, uint32_t water);
+};
+/** The parameters of removing docks (command::station::RemoveDock). */
+struct RttdRemoveDock {
+	uint32_t tile;
+	bool execute;
+	int64_t price;
+};
+extern "C" {
+	RttdCmdResult rttd_airport_land_cost(const RttdAirportLand *p, const RttdAirportHost *h);
+	RttdCmdResult rttd_dock_site(RttdDockSite *p, const RttdDockHost *h);
+	RttdCmdResult rttd_remove_dock(const RttdRemoveDock *p, const RttdRemoveDockHost *h);
+}
+
 #endif /* RTTD_FFI_H */

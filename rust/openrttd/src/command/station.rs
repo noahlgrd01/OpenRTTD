@@ -9,7 +9,8 @@
 
 //! Port of building and removing stations (`src/station_cmd.cpp`): `CheckBuildableTile`, `CheckFlatLandRoadStop`,
 //! `CalculateRoadStopCost`, the tiles of `CmdBuildRoadStop`, `RemoveGenericRoadStop`, `CheckFlatLandRailStation`,
-//! `CalculateRailStationCost` and `RemoveFromRailBaseStation`. The station, road stop
+//! `CalculateRailStationCost`, `RemoveFromRailBaseStation`, `CheckFlatLandAirport`, the site checks of `CmdBuildDock`,
+//! `FindDockLandPart` and the checks of `RemoveDock`. The station, road stop
 //! and NewGRF objects, ownership and vehicle checks, sub-commands, road type properties, company infrastructure
 //! and redraws are C++ callbacks.
 
@@ -33,6 +34,7 @@ pub const ERR_NO_SUITABLE_ROAD: u8 = 8;
 pub const ERR_THERE_IS_NO_ROAD: u8 = 9;
 pub const ERR_THERE_IS_NO_STATION: u8 = 10;
 pub const ERR_MUST_REMOVE_SIGNALS_FIRST: u8 = 11;
+pub const ERR_SITE_UNSUITABLE: u8 = 12;
 
 /// `StationType`.
 const STATION_TRUCK: u8 = 2;
@@ -682,6 +684,213 @@ pub fn remove_rail_station_tiles(p: &RemoveRailStation, h: &RemoveRailStationHos
     CmdResult::ok(cost.saturating_add(quantity.saturating_mul(p.removal_cost)))
 }
 
+/// The C++ parts of checking airports.
+#[repr(C)]
+pub struct AirportHost {
+    pub ctx: *mut c_void,
+    pub no_vehicle: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> bool,
+    /// `Command<Commands::LandscapeClear>::Do(flags, tile)`, its cost in `cost`.
+    pub landscape_clear: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, cost: *mut i64) -> bool,
+}
+
+/// The parameters of `CheckFlatLandAirport`.
+#[repr(C)]
+pub struct AirportLand {
+    /// The tiles of the airport layout, and whether each is a clear tile checked specially.
+    pub tiles: *const u32,
+    pub special: *const bool,
+    pub count: u32,
+    pub build_on_slopes: bool,
+    pub foundation_price: i64,
+}
+
+/// `CheckFlatLandAirport`: the cost of clearing the land of an airport, or the error.
+pub fn airport_land_cost(p: &AirportLand, h: &AirportHost) -> CmdResult {
+    let tiles = unsafe { std::slice::from_raw_parts(p.tiles, p.count as usize) };
+    let special = unsafe { std::slice::from_raw_parts(p.special, p.count as usize) };
+    let mut cost: i64 = 0;
+    let mut allowed_z = -1;
+    for (&tile, &special) in tiles.iter().zip(special) {
+        if special {
+            let m = map();
+            if !m.is_tile_type(tile, TileType::Clear) || m.tile_flat_height(tile).is_none() {
+                return CmdResult::error(ERR_SITE_UNSUITABLE);
+            }
+            continue;
+        }
+        match check_buildable_tile(
+            tile,
+            0,
+            &mut allowed_z,
+            true,
+            true,
+            p.build_on_slopes,
+            p.foundation_price,
+            &BuildableHost { ctx: h.ctx, no_vehicle: h.no_vehicle },
+        ) {
+            Ok(c) => cost = cost.saturating_add(c),
+            Err(e) => return e,
+        }
+        let mut c = 0;
+        if !cb!(h.landscape_clear(h.ctx, tile, &mut c)) {
+            return CmdResult::context_error();
+        }
+        cost = cost.saturating_add(c);
+    }
+    CmdResult::ok(cost)
+}
+
+/// The C++ parts of building docks.
+#[repr(C)]
+pub struct DockHost {
+    pub ctx: *mut c_void,
+    /// `HasTileWaterGround(tile)`.
+    pub has_water_ground: unsafe extern "C" fn(tile: u32) -> bool,
+    /// `CheckIfAuthorityAllowsNewStation(tile, flags)`.
+    pub authority: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> bool,
+    /// `IsDockBridgeAboveOk(tile, layout)`.
+    pub bridge_above_ok: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, layout: u8) -> bool,
+    /// `Command<Commands::LandscapeClear>::Do(flags, tile)`, its cost in `cost`.
+    pub landscape_clear: unsafe extern "C" fn(ctx: *mut c_void, tile: u32, cost: *mut i64) -> bool,
+}
+
+/// The parameters of the site checks of `CmdBuildDock`; the direction of the dock and the water class of its
+/// water part are returned.
+#[repr(C)]
+pub struct DockSite {
+    pub tile: u32,
+    /// `_price[Price::BuildStationDock]`.
+    pub dock_price: i64,
+    pub direction: u8,
+    pub water_class: u8,
+}
+
+/// `GFX_DOCK_BASE_WATER_PART` and `StationType::Dock`.
+const GFX_DOCK_BASE_WATER_PART: u8 = 4;
+const STATION_DOCK: u8 = 5;
+
+/// The site checks of `CmdBuildDock`: a slope down to the water, a flat water tile, then another water tile.
+pub fn dock_site(p: &mut DockSite, h: &DockHost) -> CmdResult {
+    let ctx = h.ctx;
+    let tile = p.tile;
+    // `GetInclinedSlopeDirection`, reversed: towards the water.
+    let direction = match map().tile_slope_z(tile).0 {
+        0x0C => 2,
+        0x06 => 3,
+        0x03 => 0,
+        0x09 => 1,
+        _ => return CmdResult::error(ERR_SITE_UNSUITABLE),
+    };
+    // Not on rapids.
+    if cb!(h.has_water_ground(tile)) {
+        return CmdResult::error(ERR_SITE_UNSUITABLE);
+    }
+    if !cb!(h.authority(ctx, tile)) || !cb!(h.bridge_above_ok(ctx, tile, direction)) {
+        return CmdResult::context_error();
+    }
+    let mut cost = p.dock_price;
+    let mut c = 0;
+    if !cb!(h.landscape_clear(ctx, tile, &mut c)) {
+        return CmdResult::context_error();
+    }
+    cost = cost.saturating_add(c);
+
+    let tile_cur = map().tile_add_diagdir(tile, direction as usize);
+    if !cb!(h.has_water_ground(tile_cur)) || map().tile_flat_height(tile_cur).is_none() {
+        return CmdResult::error(ERR_SITE_UNSUITABLE);
+    }
+    if !cb!(h.bridge_above_ok(ctx, tile_cur, GFX_DOCK_BASE_WATER_PART + (direction & 1))) {
+        return CmdResult::context_error();
+    }
+    // The water class before clearing the tile.
+    let m = map();
+    let wc = m.water_class(tile_cur);
+    let add_cost = !(m.is_tile_type(tile_cur, TileType::Water) && m.water_tile_type(tile_cur) == 0);
+    let mut c = 0;
+    if !cb!(h.landscape_clear(ctx, tile_cur, &mut c)) {
+        return CmdResult::context_error();
+    }
+    if add_cost {
+        cost = cost.saturating_add(c);
+    }
+
+    let m = map();
+    let tile_cur = m.tile_add_diagdir(tile_cur, direction as usize);
+    if !m.is_tile_type(tile_cur, TileType::Water) || m.tile_flat_height(tile_cur).is_none() {
+        return CmdResult::error(ERR_SITE_UNSUITABLE);
+    }
+    p.direction = direction;
+    p.water_class = wc;
+    CmdResult::ok(cost)
+}
+
+impl MapState {
+    /// `IsDockTile`.
+    fn is_dock_tile(&self, t: TileIndex) -> bool {
+        self.is_tile_type(t, TileType::Station) && self.station_type(t) == STATION_DOCK
+    }
+
+    /// `FindDockLandPart`: the land tile of a dock.
+    fn dock_land_part(&self, t: TileIndex) -> Option<TileIndex> {
+        if self.base(t).m5 < GFX_DOCK_BASE_WATER_PART {
+            return Some(t);
+        }
+        (0..4).map(|d| self.tile_add_diagdir(t, d)).find(|&tile| {
+            self.is_valid_tile(tile)
+                && self.is_dock_tile(tile)
+                && self.base(tile).m5 < GFX_DOCK_BASE_WATER_PART
+                && self.tile_add_diagdir(tile, self.base(tile).m5 as usize) == t
+        })
+    }
+}
+
+/// The C++ parts of removing docks.
+#[repr(C)]
+pub struct RemoveDockHost {
+    pub ctx: *mut c_void,
+    /// The owner of the station of the tile.
+    pub station_owner: unsafe extern "C" fn(tile: u32) -> u8,
+    /// `CheckOwnership(owner)` and `EnsureNoVehicleOnGround(tile)`.
+    pub check_ownership: unsafe extern "C" fn(ctx: *mut c_void, owner: u8) -> bool,
+    pub no_vehicle: unsafe extern "C" fn(ctx: *mut c_void, tile: u32) -> bool,
+    /// Remove the dock: both tiles, the station areas, the infrastructure, the docking tiles and the ships.
+    pub remove: unsafe extern "C" fn(ctx: *mut c_void, land: u32, water: u32),
+}
+
+/// The parameters of `RemoveDock`.
+#[repr(C)]
+pub struct RemoveDock {
+    pub tile: u32,
+    pub execute: bool,
+    /// `_price[Price::ClearStationDock]`.
+    pub price: i64,
+}
+
+/// `RemoveDock`.
+pub fn remove_dock(p: &RemoveDock, h: &RemoveDockHost) -> CmdResult {
+    let ctx = h.ctx;
+    let tile = p.tile;
+    let owner = cb!(h.station_owner(tile));
+    if !cb!(h.check_ownership(ctx, owner)) {
+        return CmdResult::context_error();
+    }
+    let m = map();
+    if !m.is_dock_tile(tile) {
+        return CmdResult::cmd_error();
+    }
+    let Some(land) = m.dock_land_part(tile) else {
+        return CmdResult::cmd_error();
+    };
+    let water = m.tile_add_diagdir(land, m.base(land).m5 as usize);
+    if !cb!(h.no_vehicle(ctx, land)) || !cb!(h.no_vehicle(ctx, water)) {
+        return CmdResult::context_error();
+    }
+    if p.execute {
+        cb!(h.remove(ctx, land, water));
+    }
+    CmdResult::ok(p.price)
+}
+
 /// The C ABI of the station commands.
 #[allow(clippy::missing_safety_doc)]
 pub mod ffi {
@@ -725,6 +934,21 @@ pub mod ffi {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn rttd_remove_rail_station_tiles(p: *const RemoveRailStation, h: *const RemoveRailStationHost) -> CmdResult {
         unsafe { remove_rail_station_tiles(&*p, &*h) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_airport_land_cost(p: *const AirportLand, h: *const AirportHost) -> CmdResult {
+        unsafe { airport_land_cost(&*p, &*h) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_dock_site(p: *mut DockSite, h: *const DockHost) -> CmdResult {
+        unsafe { dock_site(&mut *p, &*h) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rttd_remove_dock(p: *const RemoveDock, h: *const RemoveDockHost) -> CmdResult {
+        unsafe { remove_dock(&*p, &*h) }
     }
 
     #[unsafe(no_mangle)]

@@ -776,7 +776,7 @@ static const StringID _station_errors[] = {
 	INVALID_STRING_ID, STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST, STR_ERROR_FLAT_LAND_REQUIRED, STR_ERROR_DRIVE_THROUGH_DIRECTION,
 	STR_ERROR_DRIVE_THROUGH_CORNER, STR_ERROR_DRIVE_THROUGH_JUNCTION, STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING,
 	STR_ERROR_DRIVE_THROUGH_ON_TOWN_ROAD, STR_ERROR_NO_SUITABLE_ROAD, STR_ERROR_THERE_IS_NO_ROAD, STR_ERROR_THERE_IS_NO_STATION,
-	STR_ERROR_MUST_REMOVE_SIGNALS_FIRST,
+	STR_ERROR_MUST_REMOVE_SIGNALS_FIRST, STR_ERROR_SITE_UNSUITABLE,
 };
 
 /**
@@ -837,26 +837,26 @@ CommandCost CheckBuildableTile(TileIndex tile, DiagDirections invalid_dirs, int 
  */
 static CommandCost CheckFlatLandAirport(AirportTileTableIterator tile_iter, DoCommandFlags flags)
 {
-	CommandCost cost(ExpensesType::Construction);
-	int allowed_z = -1;
-
+	/* In Rust: rust/openrttd/src/command/station.rs. */
+	StationCommandContext ctx{flags, CommandCost()};
+	std::vector<uint32_t> tiles;
+	std::vector<uint8_t> special;
 	for (; *tile_iter != INVALID_TILE; ++tile_iter) {
-		if (tile_iter.GetAirportGfx() == AIRPORTGFX_CLEARTILE_SPECIALCHECK) {
-			if (!IsTileType(*tile_iter, TileType::Clear) || !IsTileFlat(*tile_iter)) {
-				return CommandCost(STR_ERROR_SITE_UNSUITABLE);
-			}
-		} else {
-			CommandCost ret = CheckBuildableTile(*tile_iter, {}, allowed_z, true);
-			if (ret.Failed()) return ret;
-			cost.AddCost(ret.GetCost());
-
-			ret = Command<Commands::LandscapeClear>::Do(flags, *tile_iter);
-			if (ret.Failed()) return ret;
-			cost.AddCost(ret.GetCost());
-		}
+		tiles.push_back((*tile_iter).base());
+		special.push_back(tile_iter.GetAirportGfx() == AIRPORTGFX_CLEARTILE_SPECIALCHECK);
 	}
-
-	return cost;
+	RttdAirportLand params{tiles.data(), special.data(), static_cast<uint32_t>(tiles.size()), _settings_game.construction.build_on_slopes,
+			_price[Price::BuildFoundation].base()};
+	RttdAirportHost host{
+		&ctx,
+		[](void *ctx, uint32_t t) { return StationCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+		[](void *ctx, uint32_t t, int64_t *cost) {
+			CommandCost ret = Command<Commands::LandscapeClear>::Do(static_cast<StationCommandContext *>(ctx)->flags, TileIndex{t});
+			*cost = ret.GetCost().base();
+			return StationCheck(ctx, std::move(ret));
+		},
+	};
+	return StationCommandResult(rttd_airport_land_cost(&params, &host), ctx);
 }
 
 /**
@@ -2726,45 +2726,26 @@ CommandCost CmdBuildDock(DoCommandFlags flags, TileIndex tile, StationID station
 
 	if (distant_join && (!_settings_game.station.distant_join_stations || !Station::IsValidID(station_to_join))) return CMD_ERROR;
 
-	DiagDirection direction = GetInclinedSlopeDirection(GetTileSlope(tile));
-	if (direction == DiagDirection::Invalid) return CommandCost(STR_ERROR_SITE_UNSUITABLE);
-	direction = ReverseDiagDir(direction);
-
-	/* Docks cannot be placed on rapids */
-	if (HasTileWaterGround(tile)) return CommandCost(STR_ERROR_SITE_UNSUITABLE);
-
-	CommandCost ret = CheckIfAuthorityAllowsNewStation(tile, flags);
-	if (ret.Failed()) return ret;
-
-	ret = IsDockBridgeAboveOk(tile, to_underlying(direction));
-	if (ret.Failed()) return ret;
-
-	CommandCost cost(ExpensesType::Construction, _price[Price::BuildStationDock]);
-	ret = Command<Commands::LandscapeClear>::Do(flags, tile);
-	if (ret.Failed()) return ret;
-	cost.AddCost(ret.GetCost());
-
-	TileIndex tile_cur = tile + TileOffsByDiagDir(direction);
-
-	if (!HasTileWaterGround(tile_cur) || !IsTileFlat(tile_cur)) {
-		return CommandCost(STR_ERROR_SITE_UNSUITABLE);
-	}
-
-	ret = IsDockBridgeAboveOk(tile_cur, GFX_DOCK_BASE_WATER_PART + to_underlying(DiagDirToAxis(direction)));
-	if (ret.Failed()) return ret;
-
-	/* Get the water class of the water tile before it is cleared.*/
-	WaterClass wc = GetWaterClass(tile_cur);
-
-	bool add_cost = !IsWaterTile(tile_cur);
-	ret = Command<Commands::LandscapeClear>::Do(flags, tile_cur);
-	if (ret.Failed()) return ret;
-	if (add_cost) cost.AddCost(ret.GetCost());
-
-	tile_cur += TileOffsByDiagDir(direction);
-	if (!IsTileType(tile_cur, TileType::Water) || !IsTileFlat(tile_cur)) {
-		return CommandCost(STR_ERROR_SITE_UNSUITABLE);
-	}
+	/* The site checks are in Rust: rust/openrttd/src/command/station.rs. */
+	StationCommandContext ctx{flags, CommandCost()};
+	RttdDockSite site{tile.base(), _price[Price::BuildStationDock].base(), 0, 0};
+	RttdDockHost host{
+		&ctx,
+		[](uint32_t t) { return HasTileWaterGround(TileIndex{t}); },
+		[](void *ctx, uint32_t t) { return StationCheck(ctx, CheckIfAuthorityAllowsNewStation(TileIndex{t}, static_cast<StationCommandContext *>(ctx)->flags)); },
+		[](void *ctx, uint32_t t, uint8_t layout) { return StationCheck(ctx, IsDockBridgeAboveOk(TileIndex{t}, layout)); },
+		[](void *ctx, uint32_t t, int64_t *cost) {
+			CommandCost ret = Command<Commands::LandscapeClear>::Do(static_cast<StationCommandContext *>(ctx)->flags, TileIndex{t});
+			*cost = ret.GetCost().base();
+			return StationCheck(ctx, std::move(ret));
+		},
+	};
+	CommandCost cost = StationCommandResult(rttd_dock_site(&site, &host), ctx);
+	if (cost.Failed()) return cost;
+	DiagDirection direction = static_cast<DiagDirection>(site.direction);
+	/* The water class of the water tile before it was cleared. */
+	WaterClass wc = static_cast<WaterClass>(site.water_class);
+	CommandCost ret;
 
 	TileArea dock_area = TileArea(tile + ToTileIndexDiff(_dock_tileoffs_chkaround[direction]),
 			_dock_w_chk[direction], _dock_h_chk[direction]);
@@ -2844,28 +2825,6 @@ void ClearDockingTilesCheckingNeighbours(TileIndex tile)
 }
 
 /**
- * Find the part of a dock that is land-based
- * @param t Dock tile to find land part of
- * @return tile of land part of dock
- */
-static TileIndex FindDockLandPart(TileIndex t)
-{
-	assert(IsDockTile(t));
-
-	StationGfx gfx = GetStationGfx(t);
-	if (gfx < GFX_DOCK_BASE_WATER_PART) return t;
-
-	for (DiagDirection d : EnumRange(DiagDirection::End)) {
-		TileIndex tile = t + TileOffsByDiagDir(d);
-		if (!IsValidTile(tile)) continue;
-		if (!IsDockTile(tile)) continue;
-		if (GetStationGfx(tile) < GFX_DOCK_BASE_WATER_PART && tile + TileOffsByDiagDir(GetDockDirection(tile)) == t) return tile;
-	}
-
-	return INVALID_TILE;
-}
-
-/**
  * Remove a dock
  * @param tile TileIndex been queried
  * @param flags operation to perform
@@ -2873,64 +2832,62 @@ static TileIndex FindDockLandPart(TileIndex t)
  */
 static CommandCost RemoveDock(TileIndex tile, DoCommandFlags flags)
 {
-	Station *st = Station::GetByTile(tile);
-	CommandCost ret = CheckOwnership(st->owner);
-	if (ret.Failed()) return ret;
+	/* The checks are in Rust: rust/openrttd/src/command/station.rs. */
+	StationCommandContext ctx{flags, CommandCost()};
+	RttdRemoveDock params{tile.base(), flags.Test(DoCommandFlag::Execute), _price[Price::ClearStationDock].base()};
+	RttdRemoveDockHost host{
+		&ctx,
+		[](uint32_t t) { return Station::GetByTile(TileIndex{t})->owner.base(); },
+		[](void *ctx, uint8_t owner) { return StationCheck(ctx, CheckOwnership(Owner{owner})); },
+		[](void *ctx, uint32_t t) { return StationCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+		[](void *, uint32_t land, uint32_t water) {
+			TileIndex tile1{land};
+			TileIndex tile2{water};
+			Station *st = Station::GetByTile(tile1);
 
-	if (!IsDockTile(tile)) return CMD_ERROR;
+			DoClearSquare(tile1);
+			MarkTileDirtyByTile(tile1);
+			MakeWaterKeepingClass(tile2, st->owner);
 
-	TileIndex tile1 = FindDockLandPart(tile);
-	if (tile1 == INVALID_TILE) return CMD_ERROR;
-	TileIndex tile2 = tile1 + TileOffsByDiagDir(GetDockDirection(tile1));
+			MakeShipStationAreaSmaller(st);
+			MakeStationSpreadAreaSmaller(st);
 
-	ret = EnsureNoVehicleOnGround(tile1);
-	if (ret.Succeeded()) ret = EnsureNoVehicleOnGround(tile2);
-	if (ret.Failed()) return ret;
-
-	if (flags.Test(DoCommandFlag::Execute)) {
-		DoClearSquare(tile1);
-		MarkTileDirtyByTile(tile1);
-		MakeWaterKeepingClass(tile2, st->owner);
-
-		MakeShipStationAreaSmaller(st);
-		MakeStationSpreadAreaSmaller(st);
-
-		if (st->ship_station.IsEmpty()) {
-			st->docking_station.Clear();
-			st->facilities.Reset(StationFacility::Dock);
-			SetWindowClassesDirty(WindowClass::VehicleOrders);
-		}
-
-		Company::Get(st->owner)->infrastructure.station -= 2;
-
-		st->AfterStationTileSetChange(false, StationType::Dock);
-
-		ClearDockingTilesCheckingNeighbours(tile1);
-		ClearDockingTilesCheckingNeighbours(tile2);
-
-		for (Ship *s : Ship::Iterate()) {
-			/* Find all ships going to our dock. */
-			if (s->current_order.GetDestination() != st->index) {
-				continue;
+			if (st->ship_station.IsEmpty()) {
+				st->docking_station.Clear();
+				st->facilities.Reset(StationFacility::Dock);
+				SetWindowClassesDirty(WindowClass::VehicleOrders);
 			}
 
-			/* Find ships that are marked as "loading" but are no longer on a
-			 * docking tile. Force them to leave the station (as they were loading
-			 * on the removed dock). */
-			if (s->current_order.IsType(OT_LOADING) && !(IsDockingTile(s->tile) && IsShipDestinationTile(s->tile, st->index))) {
-				s->LeaveStation();
-			}
+			Company::Get(st->owner)->infrastructure.station -= 2;
 
-			/* If we no longer have a dock, mark the order as invalid and send
-			 * the ship to the next order (or, if there is none, make it
-			 * wander the world). */
-			if (s->current_order.IsType(OT_GOTO_STATION) && !st->facilities.Test(StationFacility::Dock)) {
-				s->SetDestTile(s->GetOrderStationLocation(st->index));
-			}
-		}
-	}
+			st->AfterStationTileSetChange(false, StationType::Dock);
 
-	return CommandCost(ExpensesType::Construction, _price[Price::ClearStationDock]);
+			ClearDockingTilesCheckingNeighbours(tile1);
+			ClearDockingTilesCheckingNeighbours(tile2);
+
+			for (Ship *s : Ship::Iterate()) {
+				/* Find all ships going to our dock. */
+				if (s->current_order.GetDestination() != st->index) {
+					continue;
+				}
+
+				/* Find ships that are marked as "loading" but are no longer on a
+				 * docking tile. Force them to leave the station (as they were loading
+				 * on the removed dock). */
+				if (s->current_order.IsType(OT_LOADING) && !(IsDockingTile(s->tile) && IsShipDestinationTile(s->tile, st->index))) {
+					s->LeaveStation();
+				}
+
+				/* If we no longer have a dock, mark the order as invalid and send
+				 * the ship to the next order (or, if there is none, make it
+				 * wander the world). */
+				if (s->current_order.IsType(OT_GOTO_STATION) && !st->facilities.Test(StationFacility::Dock)) {
+					s->SetDestTile(s->GetOrderStationLocation(st->index));
+				}
+			}
+		},
+	};
+	return StationCommandResult(rttd_remove_dock(&params, &host), ctx);
 }
 
 /**
