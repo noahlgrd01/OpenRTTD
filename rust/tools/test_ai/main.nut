@@ -679,6 +679,50 @@ function TestAI::ObjectExercises(town)
 	}
 }
 
+/** Trees near a town: on land, again on the same tiles, on water, coast, roads and under bridges, in big areas up to the tree limit; cut again. */
+function TestAI::TreeExercises(town)
+{
+	local loc = AITown.GetLocation(town);
+	local kinds = {};
+	for (local y = -20; y <= 20; y++) {
+		for (local x = -20; x <= 20; x++) {
+			local t = loc + AIMap.GetTileIndex(x, y);
+			if (!AIMap.IsValidTile(t)) continue;
+			local kind = null;
+			if (AITile.IsWaterTile(t)) kind = "water";
+			else if (AITile.IsCoastTile(t)) kind = "coast";
+			else if (AIRoad.IsRoadTile(t)) kind = "road";
+			else if (AITile.HasTreeOnTile(t)) kind = "trees";
+			else if (AITile.IsBuildable(t)) kind = AITile.IsFarmTile(t) ? "field" : AITile.IsRockTile(t) ? "rocks" : "land";
+			if (kind == null || (kind in kinds && kinds[kind] >= 2)) continue;
+			kinds[kind] <- (kind in kinds ? kinds[kind] : 0) + 1;
+			local ok = AITile.PlantTree(t);
+			RoadLog("tree on " + kind, ok);
+			if (ok) {
+				for (local i = 0; i < 4; i++) RoadLog("more trees on " + kind, AITile.PlantTree(t));
+				if (kinds[kind] == 1) RoadLog("cut trees on " + kind, AITile.DemolishTile(t));
+			}
+		}
+	}
+	for (local y = -25; y <= 25; y++) {
+		for (local x = -25; x <= 25; x++) {
+			local t = loc + AIMap.GetTileIndex(x, y);
+			if (AIMap.IsValidTile(t) && AIBridge.IsBridgeTile(t)) {
+				local o = AIBridge.GetOtherBridgeEnd(t);
+				local mid = AIMap.GetTileIndex((AIMap.GetTileX(t) + AIMap.GetTileX(o)) / 2, (AIMap.GetTileY(t) + AIMap.GetTileY(o)) / 2);
+				RoadLog("tree under bridge", AITile.PlantTree(mid));
+				x = 99; y = 99;
+			}
+		}
+	}
+	/* Big areas, up to the tree limit. */
+	for (local i = 0; i < 12; i++) {
+		local t = loc + AIMap.GetTileIndex(-30 + (i % 4) * 20, -30 + (i / 4) * 20);
+		if (!AIMap.IsValidTile(t)) continue;
+		RoadLog("tree area", AITile.PlantTreeRectangle(t, 20, 20));
+	}
+}
+
 /** Canals, locks and ship depots near a town, built and demolished again. */
 function TestAI::WaterExercises(town)
 {
@@ -1103,6 +1147,7 @@ function TestAI::Start()
 		if (round == 5) StationExercises(first);
 		if (round == 5) WaterExercises(first);
 		if (round == 5) ObjectExercises(first);
+		if (round == 5) TreeExercises(first);
 		TownAction(round % 2 == 0 ? first : second, round);
 		foreach (line in lines) {
 			if (line.vehicles.len() < line.max && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);

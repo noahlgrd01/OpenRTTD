@@ -507,133 +507,72 @@ void GenerateTrees()
  */
 CommandCost CmdPlantTree(DoCommandFlags flags, TileIndex tile, TileIndex start_tile, uint8_t tree_to_plant, bool diagonal)
 {
-	StringID msg = INVALID_STRING_ID;
-	CommandCost cost(ExpensesType::Other);
-
 	if (start_tile >= Map::Size()) return CMD_ERROR;
 	/* Check the tree type within the current climate */
 	if (tree_to_plant != TREE_INVALID && !IsInsideBS(tree_to_plant, _tree_base_by_landscape[to_underlying(_settings_game.game_creation.landscape)], _tree_count_by_landscape[to_underlying(_settings_game.game_creation.landscape)])) return CMD_ERROR;
 
 	Company *c = (_game_mode != GameMode::Editor) ? Company::GetIfValid(_current_company) : nullptr;
-	int limit = (c == nullptr ? INT32_MAX : GB(c->tree_limit, 16, 16));
 
-	for (TileIndex current_tile : CreateOrthoDiagonalArea(tile, start_tile, diagonal)) {
-		TileType tile_type = GetTileType(current_tile);
-		switch (tile_type) {
-			case TileType::Trees:
-				/* no more space for trees? */
-				if (GetTreeCount(current_tile) == 4) {
-					msg = STR_ERROR_TREE_ALREADY_HERE;
-					continue;
-				}
-
-				/* Test tree limit. */
-				if (--limit < 1) {
-					msg = STR_ERROR_TREE_PLANT_LIMIT_REACHED;
-					break;
-				}
-
-				if (flags.Test(DoCommandFlag::Execute)) {
-					AddTreeCount(current_tile, 1);
-					MarkTileDirtyByTile(current_tile);
-					if (c != nullptr) c->tree_limit -= 1 << 16;
-				}
-				/* 2x as expensive to add more trees to an existing tile */
-				cost.AddCost(_price[Price::BuildTrees] * 2);
-				break;
-
-			case TileType::Water:
-				if (!IsCoast(current_tile) || IsSlopeWithOneCornerRaised(GetTileSlope(current_tile))) {
-					msg = STR_ERROR_CAN_T_BUILD_ON_WATER;
-					continue;
-				}
-				[[fallthrough]];
-
-			case TileType::Clear: {
-				if (IsBridgeAbove(current_tile)) {
-					msg = STR_ERROR_SITE_UNSUITABLE;
-					continue;
-				}
-
-				TreeType treetype = (TreeType)tree_to_plant;
-				/* Be a bit picky about which trees go where. */
-				if (_settings_game.game_creation.landscape == LandscapeType::Tropic && treetype != TREE_INVALID && (
-						/* No cacti outside the desert */
-						(treetype == TREE_CACTUS && GetTropicZone(current_tile) != TropicZone::Desert) ||
-						/* No rainforest trees outside the rainforest, except in the editor mode where it makes those tiles rainforest tile */
-						(IsInsideMM(treetype, TREE_RAINFOREST, TREE_CACTUS) && GetTropicZone(current_tile) != TropicZone::Rainforest && _game_mode != GameMode::Editor) ||
-						/* And no subtropical trees in the desert/rainforest */
-						(IsInsideMM(treetype, TREE_SUB_TROPICAL, TREE_TOYLAND) && GetTropicZone(current_tile) != TropicZone::Normal))) {
-					msg = STR_ERROR_TREE_WRONG_TERRAIN_FOR_TREE_TYPE;
-					continue;
-				}
-
-				/* Test tree limit. */
-				if (--limit < 1) {
-					msg = STR_ERROR_TREE_PLANT_LIMIT_REACHED;
-					break;
-				}
-
-				bool tile_needs_to_be_cleared = false;
-				if (tile_type == TileType::Clear) {
-					/* Remove fields or rocks. Note that the ground will get barrened */
-					switch (GetClearGround(current_tile)) {
-						case ClearGround::Fields:
-						case ClearGround::Rocks:
-							tile_needs_to_be_cleared = true;
-							break;
-
-						default:
-							break;
-					}
-				} else if (tile_type == TileType::Water) {
-					tile_needs_to_be_cleared = GetWaterTileType(current_tile) != WaterTileType::Coast;
-				}
-
-				if (tile_needs_to_be_cleared) {
-					CommandCost ret = Command<Commands::LandscapeClear>::Do(flags, current_tile);
-					if (ret.Failed()) return ret;
-					cost.AddCost(ret.GetCost());
-				}
-
-				if (_game_mode != GameMode::Editor && Company::IsValidID(_current_company)) {
-					Town *t = ClosestTownFromTile(current_tile, _settings_game.economy.dist_local_authority);
-					if (t != nullptr) ChangeTownRating(t, RATING_TREE_UP_STEP, RATING_TREE_MAXIMUM, flags);
-				}
-
-				if (flags.Test(DoCommandFlag::Execute)) {
-					if (treetype == TREE_INVALID) {
-						treetype = GetRandomTreeType(current_tile, GB(Random(), 24, 8));
-						if (treetype == TREE_INVALID) treetype = TREE_CACTUS;
-					}
-
-					/* Plant full grown trees in scenario editor */
-					PlantTreesOnTile(current_tile, treetype, 0, _game_mode == GameMode::Editor ? TreeGrowthStage::Grown : TreeGrowthStage::Growing1);
-					MarkTileDirtyByTile(current_tile);
-					if (c != nullptr) c->tree_limit -= 1 << 16;
-
-					/* When planting rainforest-trees, set tropiczone to rainforest in editor. */
-					if (_game_mode == GameMode::Editor && IsInsideMM(treetype, TREE_RAINFOREST, TREE_CACTUS)) {
-						SetTropicZone(current_tile, TropicZone::Rainforest);
-					}
-				}
-				cost.AddCost(_price[Price::BuildTrees]);
-				break;
+	/* The tile loop is in Rust: rust/openrttd/src/command/tree.rs. */
+	struct PlantTreeContext {
+		DoCommandFlags flags;
+		CommandCost error;
+		Company *c;
+	} ctx{flags, CommandCost(), c};
+	std::vector<uint32_t> tiles;
+	for (TileIndex current_tile : CreateOrthoDiagonalArea(tile, start_tile, diagonal)) tiles.push_back(current_tile.base());
+	RttdPlantTree params{tiles.data(), static_cast<uint32_t>(tiles.size()), tree_to_plant, _settings_game.game_creation.landscape == LandscapeType::Tropic,
+			_game_mode == GameMode::Editor, c == nullptr ? INT32_MAX : static_cast<int32_t>(GB(c->tree_limit, 16, 16)), flags.Test(DoCommandFlag::Execute),
+			_game_mode != GameMode::Editor && Company::IsValidID(_current_company), _price[Price::BuildTrees].base()};
+	RttdPlantTreeHost host{
+		&ctx,
+		[](void *ctx, uint32_t t, int64_t *cost) {
+			PlantTreeContext *x = static_cast<PlantTreeContext *>(ctx);
+			CommandCost ret = Command<Commands::LandscapeClear>::Do(x->flags, TileIndex{t});
+			*cost = ret.GetCost().base();
+			if (ret.Succeeded()) return true;
+			x->error = std::move(ret);
+			return false;
+		},
+		[](void *ctx, uint32_t t) {
+			Town *town = ClosestTownFromTile(TileIndex{t}, _settings_game.economy.dist_local_authority);
+			if (town != nullptr) ChangeTownRating(town, RATING_TREE_UP_STEP, RATING_TREE_MAXIMUM, static_cast<PlantTreeContext *>(ctx)->flags);
+		},
+		[](void *ctx, uint32_t t, uint8_t tree_type) {
+			Company *c = static_cast<PlantTreeContext *>(ctx)->c;
+			TileIndex current_tile{t};
+			TreeType treetype = static_cast<TreeType>(tree_type);
+			if (treetype == TREE_INVALID) {
+				treetype = GetRandomTreeType(current_tile, GB(Random(), 24, 8));
+				if (treetype == TREE_INVALID) treetype = TREE_CACTUS;
 			}
 
-			default:
-				msg = STR_ERROR_SITE_UNSUITABLE;
-				break;
-		}
+			/* Plant full grown trees in scenario editor */
+			PlantTreesOnTile(current_tile, treetype, 0, _game_mode == GameMode::Editor ? TreeGrowthStage::Grown : TreeGrowthStage::Growing1);
+			MarkTileDirtyByTile(current_tile);
+			if (c != nullptr) c->tree_limit -= 1 << 16;
 
-		/* Tree limit used up? No need to check more. */
-		if (limit < 0) break;
-	}
-
-	if (cost.GetCost() == 0) {
-		return CommandCost(msg);
-	} else {
-		return cost;
+			/* When planting rainforest-trees, set tropiczone to rainforest in editor. */
+			if (_game_mode == GameMode::Editor && IsInsideMM(treetype, TREE_RAINFOREST, TREE_CACTUS)) {
+				SetTropicZone(current_tile, TropicZone::Rainforest);
+			}
+		},
+		[](void *ctx, uint32_t t) {
+			Company *c = static_cast<PlantTreeContext *>(ctx)->c;
+			AddTreeCount(TileIndex{t}, 1);
+			MarkTileDirtyByTile(TileIndex{t});
+			if (c != nullptr) c->tree_limit -= 1 << 16;
+		},
+	};
+	static const StringID errors[] = {
+		INVALID_STRING_ID, STR_ERROR_TREE_ALREADY_HERE, STR_ERROR_TREE_PLANT_LIMIT_REACHED, STR_ERROR_CAN_T_BUILD_ON_WATER,
+		STR_ERROR_SITE_UNSUITABLE, STR_ERROR_TREE_WRONG_TERRAIN_FOR_TREE_TYPE,
+	};
+	RttdCmdResult res = rttd_cmd_plant_tree(&params, &host);
+	switch (res.status) {
+		case 0: return CommandCost(ExpensesType::Other, res.cost);
+		case 1: return std::move(ctx.error);
+		default: return CommandCost(errors[res.error]);
 	}
 }
 
@@ -723,22 +662,23 @@ static int GetSlopePixelZ_Trees(TileIndex tile, uint x, uint y, [[maybe_unused]]
 /** @copydoc ClearTileProc */
 static CommandCost ClearTile_Trees(TileIndex tile, DoCommandFlags flags)
 {
-	if (Company::IsValidID(_current_company)) {
-		Town *t = ClosestTownFromTile(tile, _settings_game.economy.dist_local_authority);
-		if (t != nullptr) ChangeTownRating(t, RATING_TREE_DOWN_STEP, RATING_TREE_MINIMUM, flags);
-	}
+	/* In Rust: rust/openrttd/src/command/tree.rs. */
+	RttdClearTreesHost host{
+		&flags,
+		[](void *ctx, uint32_t t) {
+			Town *town = ClosestTownFromTile(TileIndex{t}, _settings_game.economy.dist_local_authority);
+			if (town != nullptr) ChangeTownRating(town, RATING_TREE_DOWN_STEP, RATING_TREE_MINIMUM, *static_cast<DoCommandFlags *>(ctx));
+		},
+		[](void *ctx, uint32_t t) {
+			TileIndex tile{t};
+			DoClearSquare(tile);
 
-	uint num = GetTreeCount(tile);
-	if (IsInsideMM(GetTreeType(tile), TREE_RAINFOREST, TREE_CACTUS)) num *= 4;
-
-	if (flags.Test(DoCommandFlag::Execute)) {
-		DoClearSquare(tile);
-
-		/* We might want to clear to rocks instead of dirt/grass. */
-		if (flags.Test(DoCommandFlag::ClearToRocks)) MakeClear(tile, ClearGround::Rocks, 3);
-	}
-
-	return CommandCost(ExpensesType::Construction, num * _price[Price::ClearTrees]);
+			/* We might want to clear to rocks instead of dirt/grass. */
+			if (static_cast<DoCommandFlags *>(ctx)->Test(DoCommandFlag::ClearToRocks)) MakeClear(tile, ClearGround::Rocks, 3);
+		},
+	};
+	RttdCmdResult res = rttd_clear_trees(tile.base(), Company::IsValidID(_current_company), flags.Test(DoCommandFlag::Execute), _price[Price::ClearTrees].base(), &host);
+	return CommandCost(ExpensesType::Construction, res.cost);
 }
 
 /** @copydoc GetTileDescProc */

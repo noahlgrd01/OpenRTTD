@@ -15,6 +15,7 @@ pub mod object;
 pub mod rail;
 pub mod road;
 pub mod station;
+pub mod tree;
 pub mod tunnelbridge;
 pub mod water;
 

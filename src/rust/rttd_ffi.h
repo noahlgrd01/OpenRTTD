@@ -2068,4 +2068,35 @@ extern "C" {
 	RttdCmdResult rttd_clear_object(const RttdObjectClear *p, const RttdObjectClearHost *h);
 }
 
+/** The C++ parts of planting trees (command::tree::PlantTreeHost). */
+struct RttdPlantTreeHost {
+	void *ctx;
+	bool (*landscape_clear)(void *ctx, uint32_t tile, int64_t *cost);
+	void (*town_rating)(void *ctx, uint32_t tile);
+	void (*plant)(void *ctx, uint32_t tile, uint8_t tree_type);
+	void (*add_tree)(void *ctx, uint32_t tile);
+};
+/** The parameters of planting trees (command::tree::PlantTree). */
+struct RttdPlantTree {
+	const uint32_t *tiles;
+	uint32_t count;
+	uint8_t tree_to_plant;
+	bool tropic;
+	bool editor;
+	int32_t limit;
+	bool execute;
+	bool rate_town;
+	int64_t price;
+};
+/** The C++ parts of removing trees (command::tree::ClearTreesHost). */
+struct RttdClearTreesHost {
+	void *ctx;
+	void (*town_rating)(void *ctx, uint32_t tile);
+	void (*clear)(void *ctx, uint32_t tile);
+};
+extern "C" {
+	RttdCmdResult rttd_cmd_plant_tree(const RttdPlantTree *p, const RttdPlantTreeHost *h);
+	RttdCmdResult rttd_clear_trees(uint32_t tile, bool rate_town, bool execute, int64_t price, const RttdClearTreesHost *h);
+}
+
 #endif /* RTTD_FFI_H */
