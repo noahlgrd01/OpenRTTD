@@ -202,6 +202,58 @@ void UpdateObjectColours(const Company *c)
 extern CommandCost CheckBuildableTile(TileIndex tile, DiagDirections invalid_dirs, int &allowed_z, bool allow_steep, bool check_bridge);
 static CommandCost ClearTile_Object(TileIndex tile, DoCommandFlags flags);
 
+/** The context of an object command in Rust. */
+struct ObjectCommandContext {
+	DoCommandFlags flags; ///< The command flags.
+	CommandCost error; ///< The first error of the checks.
+	bool failed = false; ///< Whether a check failed.
+	ObjectType type = 0; ///< The object to build.
+	uint8_t view = 0; ///< Its view.
+	TileIndex tile{}; ///< Its northern tile.
+	const ObjectSpec *spec = nullptr; ///< Its spec.
+	int hq_score = 0; ///< The company score for the size of the new headquarters.
+};
+
+/** The error messages of command::object. */
+static const StringID _object_errors[] = {
+	INVALID_STRING_ID, STR_ERROR_CAN_T_BUILD_ON_WATER, STR_ERROR_TOO_CLOSE_TO_EDGE_OF_MAP, STR_ERROR_MUST_BE_BUILT_ON_WATER,
+	STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST, STR_ERROR_FLAT_LAND_REQUIRED, STR_ERROR_YOU_ALREADY_OWN_IT, STR_ERROR_ALREADY_BUILT,
+	STR_ERROR_BUILD_OBJECT_LIMIT_REACHED, STR_ERROR_COMPANY_HEADQUARTERS_IN, STR_ERROR_OBJECT_IN_THE_WAY,
+};
+
+/**
+ * Keep the first error of the checks, as CommandCost::AddCost does.
+ * @param ctx The ObjectCommandContext.
+ * @param ret The result of the check.
+ * @return Whether the check succeeded.
+ */
+static bool ObjectCheck(void *ctx, CommandCost &&ret)
+{
+	if (ret.Succeeded()) return true;
+	ObjectCommandContext *c = static_cast<ObjectCommandContext *>(ctx);
+	if (!c->failed) {
+		c->error = std::move(ret);
+		c->failed = true;
+	}
+	return false;
+}
+
+/**
+ * The CommandCost of an object command in Rust.
+ * @param res The result of the command.
+ * @param ctx Its context.
+ * @return The cost or the error.
+ */
+static CommandCost ObjectCommandResult(const RttdCmdResult &res, ObjectCommandContext &ctx)
+{
+	switch (res.status) {
+		case 0: return CommandCost(ExpensesType::Construction, res.cost);
+		case 1: return std::move(ctx.error);
+		case 2: return CommandCost(_object_errors[res.error]);
+		default: return CMD_ERROR;
+	}
+}
+
 /**
  * Build an object object
  * @param flags type of operation
@@ -212,8 +264,6 @@ static CommandCost ClearTile_Object(TileIndex tile, DoCommandFlags flags);
  */
 CommandCost CmdBuildObject(DoCommandFlags flags, TileIndex tile, ObjectType type, uint8_t view)
 {
-	CommandCost cost(ExpensesType::Construction);
-
 	if (type >= ObjectSpec::Count()) return CMD_ERROR;
 	const ObjectSpec *spec = ObjectSpec::Get(type);
 	if (_game_mode == GameMode::Normal && !spec->IsAvailable() && !_generating_world) return CMD_ERROR;
@@ -229,163 +279,118 @@ CommandCost CmdBuildObject(DoCommandFlags flags, TileIndex tile, ObjectType type
 	int size_x = GB(spec->size, HasBit(view, 0) ? 4 : 0, 4);
 	int size_y = GB(spec->size, HasBit(view, 0) ? 0 : 4, 4);
 	TileArea ta(tile, size_x, size_y);
+	std::vector<uint32_t> tiles;
 	for (TileIndex t : ta) {
 		if (!IsValidTile(t)) return CommandCost(STR_ERROR_TOO_CLOSE_TO_EDGE_OF_MAP); // Might be off the map
+		tiles.push_back(t.base());
 	}
 
-	if (type == OBJECT_OWNED_LAND) {
-		/* Owned land is special as it can be placed on any slope. */
-		cost.AddCost(Command<Commands::LandscapeClear>::Do(flags, tile));
-	} else {
-		/* Check the surface to build on. At this time we can't actually execute the
-		 * the CLEAR_TILE commands since the newgrf callback later on can check
-		 * some information about the tiles. */
-		bool allow_water = spec->flags.Any({ObjectFlag::BuiltOnWater, ObjectFlag::NotOnLand});
-		bool allow_ground = !spec->flags.Test(ObjectFlag::NotOnLand);
-		for (TileIndex t : ta) {
-			if (HasTileWaterGround(t)) {
-				if (!allow_water) return CommandCost(STR_ERROR_CAN_T_BUILD_ON_WATER);
-				if (!IsWaterTile(t)) {
-					/* Normal water tiles don't have to be cleared. For all other tile types clear
-					 * the tile but leave the water. */
-					cost.AddCost(Command<Commands::LandscapeClear>::Do(DoCommandFlags{flags}.Reset({DoCommandFlag::NoWater, DoCommandFlag::Execute}), t));
-				} else {
-					/* Can't build on water owned by another company. */
-					Owner o = GetTileOwner(t);
-					if (o != OWNER_NONE && o != OWNER_WATER) cost.AddCost(CheckOwnership(o, t));
-
-					/* If freeform edges are disabled, don't allow building on edge tiles. */
-					if (!_settings_game.construction.freeform_edges && (!IsInsideMM(TileX(t), 1, Map::MaxX() - 1) || !IsInsideMM(TileY(t), 1, Map::MaxY() - 1))) {
-						return CommandCost(STR_ERROR_TOO_CLOSE_TO_EDGE_OF_MAP);
-					}
-
-					/* However, the tile has to be clear of vehicles. */
-					cost.AddCost(EnsureNoVehicleOnGround(t));
-				}
-			} else {
-				if (!allow_ground) return CommandCost(STR_ERROR_MUST_BE_BUILT_ON_WATER);
-				/* For non-water tiles, we'll have to clear it before building. */
-
-				/* When relocating HQ, allow it to be relocated (partial) on itself. */
-				if (!(type == OBJECT_HQ &&
-						IsTileType(t, TileType::Object) &&
-						IsTileOwner(t, _current_company) &&
-						IsObjectType(t, OBJECT_HQ))) {
-					cost.AddCost(Command<Commands::LandscapeClear>::Do(DoCommandFlags{flags}.Reset(DoCommandFlag::Execute), t));
-				}
+	/* The land checks are in Rust: rust/openrttd/src/command/object.rs. */
+	ObjectCommandContext ctx{flags, CommandCost()};
+	ctx.type = type;
+	ctx.view = view;
+	ctx.tile = tile;
+	ctx.spec = spec;
+	uint8_t kind;
+	switch (type) {
+		case OBJECT_TRANSMITTER:
+		case OBJECT_LIGHTHOUSE: kind = 0; break;
+		case OBJECT_OWNED_LAND: kind = 1; break;
+		case OBJECT_HQ: kind = 2; break;
+		case OBJECT_STATUE: kind = 3; break;
+		default: kind = 4; break;
+	}
+	const Company *company = Company::GetIfValid(_current_company);
+	const Company *hq_company = type == OBJECT_HQ ? Company::Get(_current_company) : nullptr;
+	RttdObjectBuild params{tile.base(), tiles.data(), static_cast<uint32_t>(tiles.size()), kind,
+			spec->flags.Any({ObjectFlag::BuiltOnWater, ObjectFlag::NotOnLand}), !spec->flags.Test(ObjectFlag::NotOnLand),
+			spec->flags.Test(ObjectFlag::AllowUnderBridge), spec->height, _current_company.base(), _settings_game.construction.freeform_edges,
+			flags.Test(DoCommandFlag::Execute), hq_company != nullptr && hq_company->location_of_HQ != INVALID_TILE ? hq_company->location_of_HQ.base() : UINT32_MAX,
+			company != nullptr, company != nullptr ? GB(company->build_object_limit, 16, 16) : 0, spec->GetBuildCost().base()};
+	RttdObjectHost host{
+		&ctx,
+		[](uint32_t t) { return HasTileWaterGround(TileIndex{t}); },
+		[](void *ctx, uint32_t t, uint8_t mode, int64_t *cost) {
+			DoCommandFlags flags = static_cast<ObjectCommandContext *>(ctx)->flags;
+			switch (mode) {
+				case 1: flags.Reset({DoCommandFlag::NoWater, DoCommandFlag::Execute}); break;
+				case 2: flags.Reset(DoCommandFlag::Execute); break;
+				case 3: flags.Reset(DoCommandFlag::NoWater); break;
+				default: break;
 			}
-		}
-
-		/* So, now the surface is checked... check the slope of said surface. */
-		auto [slope, allowed_z] = GetTileSlopeZ(tile);
-		if (slope != SLOPE_FLAT) allowed_z++;
-
-		for (TileIndex t : ta) {
+			CommandCost ret = Command<Commands::LandscapeClear>::Do(flags, TileIndex{t});
+			*cost = ret.GetCost().base();
+			return ObjectCheck(ctx, std::move(ret));
+		},
+		[](void *ctx, uint8_t owner, uint32_t t) { return ObjectCheck(ctx, CheckOwnership(Owner{owner}, TileIndex{t})); },
+		[](void *ctx, uint32_t t) { return ObjectCheck(ctx, EnsureNoVehicleOnGround(TileIndex{t})); },
+		[](void *ctx, uint32_t t, int32_t *allowed_z, int64_t *cost) -> uint8_t {
+			ObjectCommandContext *c = static_cast<ObjectCommandContext *>(ctx);
+			const ObjectSpec *spec = c->spec;
+			TileIndex tile{t};
+			*cost = 0;
 			uint16_t callback = CALLBACK_FAILED;
 			std::array<int32_t, 16> regs100;
 			if (spec->callback_mask.Test(ObjectCallbackMask::SlopeCheck)) {
-				TileIndex diff = t - tile;
-				callback = GetObjectCallback(CBID_OBJECT_LAND_SLOPE_CHECK, GetTileSlope(t), TileY(diff) << 4 | TileX(diff), spec, nullptr, t, regs100, view);
+				TileIndex diff = tile - c->tile;
+				callback = GetObjectCallback(CBID_OBJECT_LAND_SLOPE_CHECK, GetTileSlope(tile), TileY(diff) << 4 | TileX(diff), spec, nullptr, tile, regs100, c->view);
 			}
 
 			if (callback == CALLBACK_FAILED) {
-				cost.AddCost(CheckBuildableTile(t, {}, allowed_z, false, false));
-			} else {
-				/* The meaning of bit 10 is inverted for a grf version < 8. */
-				if (spec->grf_prop.grffile->grf_version < 8) ToggleBit(callback, 10);
-				CommandCost ret = GetErrorMessageFromLocationCallbackResult(callback, regs100, spec->grf_prop.grffile, STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
-				if (ret.Failed()) return ret;
+				int z = *allowed_z;
+				CommandCost ret = CheckBuildableTile(tile, {}, z, false, false);
+				*allowed_z = z;
+				*cost = ret.GetCost().base();
+				return ObjectCheck(ctx, std::move(ret)) ? 0 : 1;
 			}
-		}
-
-		if (flags.Test(DoCommandFlag::Execute)) {
-			/* This is basically a copy of the loop above with the exception that we now
-			 * execute the commands and don't check for errors, since that's already done. */
-			for (TileIndex t : ta) {
-				if (HasTileWaterGround(t)) {
-					if (!IsWaterTile(t)) {
-						Command<Commands::LandscapeClear>::Do(DoCommandFlags{flags}.Reset(DoCommandFlag::NoWater), t);
-					}
-				} else {
-					Command<Commands::LandscapeClear>::Do(flags, t);
-				}
-			}
-		}
-	}
-	if (cost.Failed()) return cost;
-
-	/* Finally do a check for bridges. */
-	for (TileIndex t : ta) {
-		if (IsBridgeAbove(t)) {
-			if (!spec->flags.Test(ObjectFlag::AllowUnderBridge)) return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
-
-			int height_diff = GetTileMaxZ(t) + spec->height - GetBridgeHeight(GetSouthernBridgeEnd(t));
-			if (height_diff > 0) return CommandCostWithParam(STR_ERROR_BRIDGE_TOO_LOW_FOR_OBJECT, height_diff * TILE_HEIGHT_STEP);
-		}
-	}
-
-	int hq_score = 0;
-	uint build_object_size = 1;
-	switch (type) {
-		case OBJECT_TRANSMITTER:
-		case OBJECT_LIGHTHOUSE:
-			if (!IsTileFlat(tile)) return CommandCost(STR_ERROR_FLAT_LAND_REQUIRED);
-			break;
-
-		case OBJECT_OWNED_LAND:
-			if (IsTileType(tile, TileType::Object) &&
-					IsTileOwner(tile, _current_company) &&
-					IsObjectType(tile, OBJECT_OWNED_LAND)) {
-				return CommandCost(STR_ERROR_YOU_ALREADY_OWN_IT);
-			}
-			break;
-
-		case OBJECT_HQ: {
+			/* The meaning of bit 10 is inverted for a grf version < 8. */
+			if (spec->grf_prop.grffile->grf_version < 8) ToggleBit(callback, 10);
+			CommandCost ret = GetErrorMessageFromLocationCallbackResult(callback, regs100, spec->grf_prop.grffile, STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
+			if (ret.Succeeded()) return 0;
+			c->error = std::move(ret);
+			return 2;
+		},
+		[](uint32_t t, uint8_t kind) {
+			TileIndex tile{t};
+			return IsTileType(tile, TileType::Object) && IsTileOwner(tile, _current_company) && IsObjectType(tile, kind == 2 ? OBJECT_HQ : OBJECT_OWNED_LAND);
+		},
+		[](void *ctx, int32_t levels) {
+			static_cast<ObjectCommandContext *>(ctx)->error = CommandCostWithParam(STR_ERROR_BRIDGE_TOO_LOW_FOR_OBJECT, levels * TILE_HEIGHT_STEP);
+		},
+		[](void *ctx, int64_t *cost) {
+			ObjectCommandContext *x = static_cast<ObjectCommandContext *>(ctx);
 			Company *c = Company::Get(_current_company);
+			bool ok = true;
+			*cost = 0;
 			if (c->location_of_HQ != INVALID_TILE) {
-				/* Don't relocate HQ on the same location. */
-				if (c->location_of_HQ == tile) return CommandCost(STR_ERROR_ALREADY_BUILT);
 				/* We need to persuade a bit harder to remove the old HQ. */
 				_current_company = OWNER_WATER;
-				cost.AddCost(ClearTile_Object(c->location_of_HQ, flags));
+				CommandCost ret = ClearTile_Object(c->location_of_HQ, x->flags);
 				_current_company = c->index;
+				*cost = ret.GetCost().base();
+				ok = ObjectCheck(ctx, std::move(ret));
 			}
 
-			if (flags.Test(DoCommandFlag::Execute)) {
-				hq_score = UpdateCompanyRatingAndValue(c, false);
-				c->location_of_HQ = tile;
+			if (x->flags.Test(DoCommandFlag::Execute)) {
+				x->hq_score = UpdateCompanyRatingAndValue(c, false);
+				c->location_of_HQ = x->tile;
 				SetWindowDirty(WindowClass::Company, c->index);
 			}
-			break;
-		}
+			return ok;
+		},
+		[](void *ctx, uint32_t size) {
+			ObjectCommandContext *x = static_cast<ObjectCommandContext *>(ctx);
+			BuildObject(x->type, x->tile, _current_company == OWNER_DEITY ? OWNER_NONE : _current_company, nullptr, x->view);
 
-		case OBJECT_STATUE:
-			/* This may never be constructed using this method. */
-			return CMD_ERROR;
+			/* Make sure the HQ starts at the right size. */
+			if (x->type == OBJECT_HQ) UpdateCompanyHQ(x->tile, x->hq_score);
 
-		default: // i.e. NewGRF provided.
-			build_object_size = size_x * size_y;
-			break;
-	}
-
-	/* Don't allow building more objects if the company has reached its limit. */
-	Company *c = Company::GetIfValid(_current_company);
-	if (c != nullptr && GB(c->build_object_limit, 16, 16) < build_object_size) {
-		return CommandCost(STR_ERROR_BUILD_OBJECT_LIMIT_REACHED);
-	}
-
-	if (flags.Test(DoCommandFlag::Execute)) {
-		BuildObject(type, tile, _current_company == OWNER_DEITY ? OWNER_NONE : _current_company, nullptr, view);
-
-		/* Make sure the HQ starts at the right size. */
-		if (type == OBJECT_HQ) UpdateCompanyHQ(tile, hq_score);
-
-		/* Subtract the tile from the build limit. */
-		if (c != nullptr) c->build_object_limit -= build_object_size << 16;
-	}
-
-	cost.AddCost(spec->GetBuildCost() * build_object_size);
-	return cost;
+			/* Subtract the tile from the build limit. */
+			Company *c = Company::GetIfValid(_current_company);
+			if (c != nullptr) c->build_object_limit -= size << 16;
+		},
+	};
+	return ObjectCommandResult(rttd_cmd_build_object(&params, &host), ctx);
 }
 
 /**
@@ -408,37 +413,31 @@ CommandCost CmdBuildObjectArea(DoCommandFlags flags, TileIndex tile, TileIndex s
 
 	if (spec->size != OBJECT_SIZE_1X1) return CMD_ERROR;
 
-	Money money = GetAvailableMoneyForCommand();
-	CommandCost cost(ExpensesType::Construction);
-	CommandCost last_error = CMD_ERROR;
-	bool had_success = false;
-
+	/* In Rust: rust/openrttd/src/command/object.rs. */
 	const Company *c = Company::GetIfValid(_current_company);
-	int limit = (c == nullptr ? INT32_MAX : GB(c->build_object_limit, 16, 16));
-
-	for (TileIndex t : CreateOrthoDiagonalArea(tile, start_tile, diagonal)) {
-		CommandCost ret = Command<Commands::BuildObject>::Do(DoCommandFlags{flags}.Reset(DoCommandFlag::Execute), t, type, view);
-
-		/* If we've reached the limit, stop building (or testing). */
-		if (c != nullptr && limit-- <= 0) break;
-
-		if (ret.Failed()) {
-			last_error = std::move(ret);
-			continue;
-		}
-
-		had_success = true;
-		if (flags.Test(DoCommandFlag::Execute)) {
-			money -= ret.GetCost();
-
-			/* If we run out of money, stop building. */
-			if (ret.GetCost() > 0 && money < 0) break;
-			Command<Commands::BuildObject>::Do(flags, t, type, view);
-		}
-		cost.AddCost(ret.GetCost());
-	}
-
-	return had_success ? cost : last_error;
+	std::vector<uint32_t> tiles;
+	for (TileIndex t : CreateOrthoDiagonalArea(tile, start_tile, diagonal)) tiles.push_back(t.base());
+	ObjectCommandContext ctx{flags, CommandCost()};
+	ctx.type = type;
+	ctx.view = view;
+	RttdObjectArea params{tiles.data(), static_cast<uint32_t>(tiles.size()), flags.Test(DoCommandFlag::Execute), c != nullptr,
+			c == nullptr ? INT32_MAX : static_cast<int32_t>(GB(c->build_object_limit, 16, 16)), GetAvailableMoneyForCommand().base()};
+	RttdObjectAreaHost host{
+		&ctx,
+		[](void *ctx, uint32_t t, int64_t *cost) {
+			ObjectCommandContext *x = static_cast<ObjectCommandContext *>(ctx);
+			CommandCost ret = Command<Commands::BuildObject>::Do(DoCommandFlags{x->flags}.Reset(DoCommandFlag::Execute), TileIndex{t}, x->type, x->view);
+			*cost = ret.GetCost().base();
+			if (ret.Succeeded()) return true;
+			x->error = std::move(ret);
+			return false;
+		},
+		[](void *ctx, uint32_t t) {
+			ObjectCommandContext *x = static_cast<ObjectCommandContext *>(ctx);
+			Command<Commands::BuildObject>::Do(x->flags, TileIndex{t}, x->type, x->view);
+		},
+	};
+	return ObjectCommandResult(rttd_cmd_build_object_area(&params, &host), ctx);
 }
 
 /** @copydoc GetFoundationProc */
@@ -552,74 +551,41 @@ static CommandCost ClearTile_Object(TileIndex tile, DoCommandFlags flags)
 	ObjectType type = o->type;
 	const ObjectSpec *spec = ObjectSpec::Get(type);
 
-	CommandCost cost(ExpensesType::Construction, spec->GetClearCost() * ta.w * ta.h / 5);
-	if (spec->flags.Test(ObjectFlag::ClearIncome)) cost.MultiplyCost(-1); // They get an income!
-
-	/* Towns can't remove any objects. */
-	if (_current_company == OWNER_TOWN) return CMD_ERROR;
-
-	/* Water can remove everything! */
-	if (_current_company != OWNER_WATER) {
-		if (flags.Test(DoCommandFlag::NoWater) && IsTileOnWater(tile)) {
-			/* There is water under the object, treat it as water tile. */
-			return CommandCost(STR_ERROR_CAN_T_BUILD_ON_WATER);
-		} else if (!spec->flags.Test(ObjectFlag::Autoremove) && flags.Test(DoCommandFlag::Auto)) {
-			/* No automatic removal by overbuilding stuff. */
-			return CommandCost(type == OBJECT_HQ ? STR_ERROR_COMPANY_HEADQUARTERS_IN : STR_ERROR_OBJECT_IN_THE_WAY);
-		} else if (_game_mode == GameMode::Editor) {
-			/* No further limitations for the editor. */
-		} else if (GetTileOwner(tile) == OWNER_NONE) {
-			/* Owned by nobody and unremovable, so we can only remove it with brute force! */
-			if (!_cheats.magic_bulldozer.value && spec->flags.Test(ObjectFlag::CannotRemove)) return CMD_ERROR;
-		} else if (CommandCost ret = CheckTileOwnership(tile); ret.Failed()) {
-			/* We don't own it!. */
-			return ret;
-		} else if (spec->flags.Test(ObjectFlag::CannotRemove) && !spec->flags.Test(ObjectFlag::Autoremove)) {
-			/* In the game editor or with cheats we can remove, otherwise we can't. */
-			if (!_cheats.magic_bulldozer.value) {
-				if (type == OBJECT_HQ) return CommandCost(STR_ERROR_COMPANY_HEADQUARTERS_IN);
-				return CMD_ERROR;
-			}
-
-			/* Removing with the cheat costs more in TTDPatch / the specs. */
-			cost.MultiplyCost(25);
-		}
-	} else if (spec->flags.Any({ObjectFlag::BuiltOnWater, ObjectFlag::NotOnLand})) {
-		/* Water can't remove objects that are buildable on water. */
-		return CMD_ERROR;
-	}
-
-	switch (type) {
-		case OBJECT_HQ: {
-			Company *c = Company::Get(GetTileOwner(tile));
-			if (flags.Test(DoCommandFlag::Execute)) {
+	/* The checks and the costs are in Rust: rust/openrttd/src/command/object.rs. */
+	ObjectCommandContext ctx{flags, CommandCost()};
+	RttdObjectClear params{tile.base(), static_cast<uint32_t>(ta.w * ta.h),
+			static_cast<uint8_t>(type == OBJECT_HQ ? 2 : type == OBJECT_STATUE ? 3 : type == OBJECT_OWNED_LAND ? 1 : 4),
+			spec->GetClearCost().base(), spec->flags.Test(ObjectFlag::ClearIncome), spec->flags.Test(ObjectFlag::Autoremove),
+			spec->flags.Test(ObjectFlag::CannotRemove), spec->flags.Any({ObjectFlag::BuiltOnWater, ObjectFlag::NotOnLand}),
+			_current_company.base(), flags.Test(DoCommandFlag::Execute), flags.Test(DoCommandFlag::Auto), flags.Test(DoCommandFlag::NoWater),
+			IsTileOnWater(tile), _game_mode == GameMode::Editor, _cheats.magic_bulldozer.value};
+	RttdObjectClearHost host{
+		&ctx,
+		[](void *ctx, uint32_t t) { return ObjectCheck(ctx, CheckTileOwnership(TileIndex{t})); },
+		[](void *ctx, uint32_t t) -> int64_t {
+			Company *c = Company::Get(GetTileOwner(TileIndex{t}));
+			if (static_cast<ObjectCommandContext *>(ctx)->flags.Test(DoCommandFlag::Execute)) {
 				c->location_of_HQ = INVALID_TILE; // reset HQ position
 				SetWindowDirty(WindowClass::Company, c->index);
 				CargoPacket::InvalidateAllFrom({c->index, SourceType::Headquarters});
 			}
 
 			/* cost of relocating company is 1% of company value */
-			cost = CommandCost(ExpensesType::Construction, CalculateCompanyValue(c) / 100);
-			break;
-		}
+			return (CalculateCompanyValue(c) / 100).base();
+		},
+		[](void *, uint32_t t) {
+			Town *town = Object::GetByTile(TileIndex{t})->town;
+			town->statues.Reset(GetTileOwner(TileIndex{t}));
+			SetWindowDirty(WindowClass::TownAuthority, town->index);
+		},
+		[](void *ctx, uint32_t t) {
+			Object *o = Object::GetByTile(TileIndex{t});
+			_cleared_object_areas.emplace_back(TileIndex{t}, o->location);
 
-		case OBJECT_STATUE:
-			if (flags.Test(DoCommandFlag::Execute)) {
-				Town *town = o->town;
-				town->statues.Reset(GetTileOwner(tile));
-				SetWindowDirty(WindowClass::TownAuthority, town->index);
-			}
-			break;
-
-		default:
-			break;
-	}
-
-	_cleared_object_areas.emplace_back(tile, ta);
-
-	if (flags.Test(DoCommandFlag::Execute)) ReallyClearObjectTile(o);
-
-	return cost;
+			if (static_cast<ObjectCommandContext *>(ctx)->flags.Test(DoCommandFlag::Execute)) ReallyClearObjectTile(o);
+		},
+	};
+	return ObjectCommandResult(rttd_clear_object(&params, &host), ctx);
 }
 
 /** @copydoc AddAcceptedCargoProc */

@@ -588,6 +588,97 @@ function TestAI::RoadExercises(town)
 	AIRoad.SetCurrentRoadType(AIRoadTypeList(AIRoad.ROADTRAMTYPES_ROAD).Begin());
 }
 
+/** Objects near a town: owned land, the headquarters moved, objects on water, a statue. */
+function TestAI::ObjectExercises(town)
+{
+	local loc = AITown.GetLocation(town);
+	local land = 0, water = 0;
+	for (local y = -20; y <= 20; y++) {
+		for (local x = -20; x <= 20; x++) {
+			local t = loc + AIMap.GetTileIndex(x, y);
+			if (!AIMap.IsValidTile(t)) continue;
+			if (land < 3 && AITile.IsBuildable(t)) {
+				local ok = AIObjectType.BuildObject(3, 0, t);
+				RoadLog("purchase land", ok);
+				land++;
+				if (!ok) continue;
+				RoadLog("purchase land again", AIObjectType.BuildObject(3, 0, t));
+				if (land == 1) RoadLog("demolish owned land", AITile.DemolishTile(t));
+				if (land == 2) RoadLog("rail on owned land", AIRail.BuildRailTrack(t, AIRail.RAILTRACK_NE_SW));
+			}
+			if (water < 2 && AITile.IsWaterTile(t)) {
+				RoadLog(water == 0 ? "purchase water" : "headquarters on water", water == 0 ? AIObjectType.BuildObject(3, 0, t) : AICompany.BuildCompanyHQ(t));
+				water++;
+			}
+		}
+	}
+	/* Owned land under a bridge, objects of others and objects of nobody. */
+	local me = AICompany.ResolveCompanyID(AICompany.COMPANY_SELF), others = 0, bridges = 0;
+	for (local y = -25; y <= 25; y++) {
+		for (local x = -25; x <= 25; x++) {
+			local t = loc + AIMap.GetTileIndex(x, y);
+			if (!AIMap.IsValidTile(t)) continue;
+			if (bridges < 1 && AIBridge.IsBridgeTile(t)) {
+				local o = AIBridge.GetOtherBridgeEnd(t);
+				local mid = AIMap.GetTileIndex((AIMap.GetTileX(t) + AIMap.GetTileX(o)) / 2, (AIMap.GetTileY(t) + AIMap.GetTileY(o)) / 2);
+				if (mid != t && mid != o) {
+					RoadLog("owned land under bridge", AIObjectType.BuildObject(3, 0, mid));
+					bridges++;
+				}
+			}
+			local owner = AITile.GetOwner(t);
+			if (others < 3 && owner != me && AICompany.ResolveCompanyID(owner) != AICompany.COMPANY_INVALID && !AIRoad.IsRoadTile(t) &&
+					!AITile.IsStationTile(t) && !AIRail.IsRailTile(t) && !AIRoad.IsRoadDepotTile(t) && !AIRail.IsRailDepotTile(t) &&
+					!AIBridge.IsBridgeTile(t) && !AITunnel.IsTunnelTile(t) && !AIMarine.IsCanalTile(t) && !AIMarine.IsWaterDepotTile(t) && !AIMarine.IsLockTile(t)) {
+				RoadLog("demolish object of others", AITile.DemolishTile(t));
+				others++;
+			}
+		}
+	}
+	local nobody = 0;
+	for (local y = 1; y < AIMap.GetMapSizeY() - 1 && nobody < 3; y++) {
+		for (local x = 1; x < AIMap.GetMapSizeX() - 1 && nobody < 3; x++) {
+			local t = AIMap.GetTileIndex(x, y);
+			if (AITile.GetOwner(t) != AICompany.COMPANY_INVALID || AITile.IsBuildable(t) || AITile.IsHouseTile(t) || AITile.IsWaterTile(t) ||
+					AITile.IsCoastTile(t) || AIRoad.IsRoadTile(t) || AIIndustry.IsValidIndustry(AIIndustry.GetIndustryID(t)) || AITile.IsStationTile(t) ||
+					AIBridge.IsBridgeTile(t) || AITunnel.IsTunnelTile(t) || AIRail.IsRailTile(t) || AIMarine.IsLockTile(t) || AIMarine.IsCanalTile(t)) continue;
+			RoadLog("demolish object of nobody", AITile.DemolishTile(t));
+			nobody++;
+		}
+	}
+	/* Move the headquarters, to the same place again, and try to demolish them. */
+	local hq = AICompany.GetCompanyHQ(AICompany.COMPANY_SELF);
+	if (AIMap.IsValidTile(hq)) {
+		RoadLog("headquarters again", AICompany.BuildCompanyHQ(hq));
+		RoadLog("demolish headquarters", AITile.DemolishTile(hq));
+		local moved = false;
+		for (local d = 4; d < 14 && !moved; d++) {
+			foreach (o in [[d, 2], [2, d], [-d, 2], [2, -d]]) {
+				local t = hq + AIMap.GetTileIndex(o[0], o[1]);
+				if (!AIMap.IsValidTile(t)) continue;
+				moved = AICompany.BuildCompanyHQ(t);
+				RoadLog("move headquarters", moved);
+				if (moved) break;
+			}
+		}
+	}
+	RoadLog("headquarters partly on themselves", AICompany.BuildCompanyHQ(AICompany.GetCompanyHQ(AICompany.COMPANY_SELF) + AIMap.GetTileIndex(1, 0)));
+	RoadLog("transmitter", AIObjectType.BuildObject(0, 0, loc + AIMap.GetTileIndex(5, 5)));
+	/* A statue in the town, then demolish it. */
+	if (AITown.PerformTownAction(town, AITown.TOWN_ACTION_BUILD_STATUE)) {
+		for (local y = -12; y <= 12; y++) {
+			for (local x = -12; x <= 12; x++) {
+				local t = loc + AIMap.GetTileIndex(x, y);
+				if (AIMap.IsValidTile(t) && AITile.GetOwner(t) == AICompany.ResolveCompanyID(AICompany.COMPANY_SELF) && !AITile.IsBuildable(t) &&
+						!AIRoad.IsRoadTile(t) && !AITile.IsStationTile(t) && !AIRail.IsRailTile(t) && !AIRoad.IsRoadDepotTile(t) &&
+						!AIBridge.IsBridgeTile(t) && !AITunnel.IsTunnelTile(t) && !AIMarine.IsCanalTile(t) && !AIRail.IsRailDepotTile(t) && t != AICompany.GetCompanyHQ(AICompany.COMPANY_SELF)) {
+					RoadLog("demolish statue", AITile.DemolishTile(t));
+				}
+			}
+		}
+	}
+}
+
 /** Canals, locks and ship depots near a town, built and demolished again. */
 function TestAI::WaterExercises(town)
 {
@@ -1011,6 +1102,7 @@ function TestAI::Start()
 		if (round == 5) TunnelBridgeExercises(first);
 		if (round == 5) StationExercises(first);
 		if (round == 5) WaterExercises(first);
+		if (round == 5) ObjectExercises(first);
 		TownAction(round % 2 == 0 ? first : second, round);
 		foreach (line in lines) {
 			if (line.vehicles.len() < line.max && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);

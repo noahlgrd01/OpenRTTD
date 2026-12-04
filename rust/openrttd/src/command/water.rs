@@ -60,7 +60,7 @@ macro_rules! cb {
 
 impl MapState {
     /// `IsWaterTile`: plain water.
-    fn is_water_tile(&self, t: TileIndex) -> bool {
+    pub(crate) fn is_water_tile(&self, t: TileIndex) -> bool {
         self.is_tile_type(t, TileType::Water) && self.water_tile_type(t) == WATER_CLEAR
     }
 
@@ -70,7 +70,7 @@ impl MapState {
     }
 
     /// The minimal bridge height above a tile is reached: the missing height levels.
-    fn bridge_height_missing(&self, t: TileIndex, base: TileIndex, minimal: i32) -> i32 {
+    pub(crate) fn bridge_height_missing(&self, t: TileIndex, base: TileIndex, minimal: i32) -> i32 {
         if !self.is_bridge_above(t) {
             return 0;
         }

@@ -1990,4 +1990,82 @@ extern "C" {
 	RttdCmdResult rttd_clear_water(const RttdWaterCmd *p, const RttdWaterHost *h);
 }
 
+/** The C++ parts of building objects (command::object::ObjectHost). */
+struct RttdObjectHost {
+	void *ctx;
+	bool (*has_water_ground)(uint32_t tile);
+	bool (*landscape_clear)(void *ctx, uint32_t tile, uint8_t mode, int64_t *cost);
+	bool (*check_ownership)(void *ctx, uint8_t owner, uint32_t tile);
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	uint8_t (*slope_check)(void *ctx, uint32_t tile, int32_t *allowed_z, int64_t *cost);
+	bool (*own_object)(uint32_t tile, uint8_t kind);
+	void (*bridge_too_low)(void *ctx, int32_t levels);
+	bool (*relocate_hq)(void *ctx, int64_t *cost);
+	void (*build)(void *ctx, uint32_t size);
+};
+/** The parameters of building objects (command::object::ObjectBuild). */
+struct RttdObjectBuild {
+	uint32_t tile;
+	const uint32_t *tiles;
+	uint32_t count;
+	uint8_t kind;
+	bool allow_water;
+	bool allow_ground;
+	bool allow_under_bridge;
+	int32_t height;
+	uint8_t company;
+	bool freeform_edges;
+	bool execute;
+	uint32_t hq_location;
+	bool has_company;
+	uint32_t limit;
+	int64_t build_cost;
+};
+/** The C++ parts of building objects in an area (command::object::ObjectAreaHost). */
+struct RttdObjectAreaHost {
+	void *ctx;
+	bool (*test)(void *ctx, uint32_t tile, int64_t *cost);
+	void (*build)(void *ctx, uint32_t tile);
+};
+/** The parameters of building objects in an area (command::object::ObjectArea). */
+struct RttdObjectArea {
+	const uint32_t *tiles;
+	uint32_t count;
+	bool execute;
+	bool has_company;
+	int32_t limit;
+	int64_t money;
+};
+/** The C++ parts of clearing objects (command::object::ObjectClearHost). */
+struct RttdObjectClearHost {
+	void *ctx;
+	bool (*check_tile_ownership)(void *ctx, uint32_t tile);
+	int64_t (*clear_hq)(void *ctx, uint32_t tile);
+	void (*clear_statue)(void *ctx, uint32_t tile);
+	void (*clear)(void *ctx, uint32_t tile);
+};
+/** The parameters of clearing objects (command::object::ObjectClear). */
+struct RttdObjectClear {
+	uint32_t tile;
+	uint32_t area;
+	uint8_t kind;
+	int64_t clear_cost;
+	bool clear_income;
+	bool autoremove;
+	bool cannot_remove;
+	bool on_water_spec;
+	uint8_t company;
+	bool execute;
+	bool auto_;
+	bool no_water;
+	bool on_water;
+	bool editor;
+	bool magic_bulldozer;
+};
+extern "C" {
+	RttdCmdResult rttd_cmd_build_object(const RttdObjectBuild *p, const RttdObjectHost *h);
+	RttdCmdResult rttd_cmd_build_object_area(const RttdObjectArea *p, const RttdObjectAreaHost *h);
+	RttdCmdResult rttd_clear_object(const RttdObjectClear *p, const RttdObjectClearHost *h);
+}
+
 #endif /* RTTD_FFI_H */
