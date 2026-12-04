@@ -44,6 +44,8 @@
 
 #include "table/strings.h"
 
+#include "rust/rttd_ffi.h"
+
 #include "safeguards.h"
 
 /**
@@ -101,6 +103,166 @@ VehicleTypeIndexArray<const StringID> _send_to_depot_msg_table = {
 /** @} */
 
 
+/** The context of a vehicle command in Rust. */
+struct VehicleCommandContext {
+	CommandCost error; ///< The error of a failed check.
+	const Vehicle *v = nullptr; ///< The vehicle of the command.
+};
+
+/**
+ * Keep the error of a failed check in the context.
+ * @param ctx The VehicleCommandContext.
+ * @param ret The result of the check.
+ * @return Whether the check succeeded.
+ */
+static bool VehicleCheck(void *ctx, CommandCost &&ret)
+{
+	if (ret.Succeeded()) return true;
+	static_cast<VehicleCommandContext *>(ctx)->error = std::move(ret);
+	return false;
+}
+
+/**
+ * Whether a name is unique amongst the vehicle names, for Rust.
+ * @param name The name.
+ * @param len Its length.
+ * @return Whether no vehicle has this name.
+ */
+static bool RustUniqueVehicleName(const uint8_t *name, size_t len)
+{
+	return IsUniqueVehicleName(std::string(reinterpret_cast<const char *>(name), len));
+}
+
+/** The checks of the vehicle commands. */
+static const RttdVehicleCheckHost _vehicle_check_host{
+	nullptr,
+	[](void *ctx, uint8_t owner) { return VehicleCheck(ctx, CheckOwnership(Owner{owner})); },
+	[](void *ctx) {
+		const Vehicle *v = static_cast<VehicleCommandContext *>(ctx)->v;
+		/* Check if this vehicle can be started/stopped. Failure means 'allow'. */
+		std::array<int32_t, 1> regs100;
+		uint16_t callback = GetVehicleCallback(CBID_VEHICLE_START_STOP_CHECK, 0, 0, v->engine_type, v, regs100);
+		StringID error = STR_NULL;
+		if (callback != CALLBACK_FAILED) {
+			if (v->GetGRF()->grf_version < 8) {
+				/* 8 bit result 0xFF means 'allow' */
+				if (callback < 0x400 && GB(callback, 0, 8) != 0xFF) error = GetGRFStringID(v->GetGRFID(), GRFSTR_MISC_GRF_TEXT + callback);
+			} else {
+				if (callback < 0x400) {
+					error = GetGRFStringID(v->GetGRFID(), GRFSTR_MISC_GRF_TEXT + callback);
+				} else {
+					switch (callback) {
+						case 0x400: // allow
+							break;
+
+						case 0x40F:
+							error = GetGRFStringID(v->GetGRFID(), static_cast<GRFStringID>(regs100[0]));
+							break;
+
+						default: // unknown reason -> disallow
+							error = STR_ERROR_INCOMPATIBLE_RAIL_TYPES;
+							break;
+					}
+				}
+			}
+		}
+		if (error == STR_NULL) return true;
+		static_cast<VehicleCommandContext *>(ctx)->error = CommandCost(error);
+		return false;
+	},
+	RustUniqueVehicleName,
+};
+
+/**
+ * The view of a vehicle for the checks in Rust.
+ * @param v The vehicle, may be nullptr.
+ * @return The view.
+ */
+static RttdVehicleView MakeVehicleView(const Vehicle *v)
+{
+	if (v == nullptr || !IsCompanyBuildableVehicleType(v)) return RttdVehicleView{};
+	RttdVehicleView view{true, v->IsPrimaryVehicle(), v->owner.base(), to_underlying(v->type), v->vehstatus.Test(VehState::Crashed),
+			v->vehstatus.Test(VehState::Stopped), v->IsStoppedInDepot(), false, 0, false};
+	if (v->type == VehicleType::Train) view.no_power = Train::From(v)->gcache.cached_power == 0;
+	if (v->type == VehicleType::Aircraft) {
+		const Aircraft *a = Aircraft::From(v);
+		view.air_state = a->state;
+		view.direct_descent = a->flags.Test(VehicleAirFlag::HelicopterDirectDescent);
+	}
+	return view;
+}
+
+/**
+ * The CommandCost of the checks of a vehicle command in Rust.
+ * @param res The result of the checks.
+ * @param ctx Their context.
+ * @param type The vehicle type, for the errors which depend on it.
+ * @return The cost or the error.
+ */
+static CommandCost VehicleCheckResult(const RttdCmdResult &res, VehicleCommandContext &ctx, VehicleType type)
+{
+	switch (res.status) {
+		case 0: return CommandCost();
+		case 1: return std::move(ctx.error);
+		case 2:
+			switch (res.error) {
+				case 1: return CommandCost(STR_ERROR_VEHICLE_IS_DESTROYED);
+				case 2: return CommandCost(STR_ERROR_TRAIN_START_NO_POWER);
+				case 3: return CommandCost(STR_ERROR_AIRCRAFT_IS_IN_FLIGHT);
+				case 4: return CommandCost(STR_ERROR_TRAIN_MUST_BE_STOPPED_INSIDE_DEPOT + to_underlying(type));
+				case 5: return CommandCost(STR_ERROR_TOO_MANY_VEHICLES_IN_GAME);
+				case 6: return CommandCost(STR_ERROR_NAME_MUST_BE_UNIQUE);
+				default: NOT_REACHED();
+			}
+		default: return CMD_ERROR;
+	}
+}
+
+/**
+ * Run the checks of a vehicle command in Rust.
+ * @param v The vehicle of the command.
+ * @param check The checks.
+ * @return The result of the checks.
+ */
+template <typename F>
+static CommandCost RunVehicleChecks(const Vehicle *v, F check)
+{
+	VehicleCommandContext ctx{CommandCost(), v};
+	RttdVehicleCheckHost host = _vehicle_check_host;
+	host.ctx = &ctx;
+	RttdCmdResult res = check(host);
+	return VehicleCheckResult(res, ctx, v != nullptr ? v->type : VehicleType::Train);
+}
+
+/**
+ * Run a command on many vehicles in Rust.
+ * @param kind The kind of command (command::vehicle::MASS_*).
+ * @param list The vehicles.
+ * @param eligible Which vehicles are concerned.
+ * @param flags The command flags.
+ * @param act Run the command on a vehicle.
+ * @return The result, and the error of the last failure.
+ */
+template <typename F>
+static std::pair<RttdCmdResult, CommandCost> RunMassCommand(uint8_t kind, const VehicleList &list, const std::vector<uint8_t> &eligible, DoCommandFlags flags, F act)
+{
+	struct Ctx {
+		const VehicleList *list;
+		F *act;
+		CommandCost last_error;
+	} ctx{&list, &act, CMD_ERROR};
+	RttdMassHost host{&ctx, [](void *c, uint32_t i, int64_t *cost) {
+		Ctx *x = static_cast<Ctx *>(c);
+		CommandCost ret = (*x->act)((*x->list)[i]);
+		*cost = ret.GetCost().base();
+		if (ret.Succeeded()) return true;
+		x->last_error = std::move(ret);
+		return false;
+	}};
+	RttdCmdResult res = rttd_mass_command(kind, reinterpret_cast<const bool *>(eligible.data()), static_cast<uint32_t>(eligible.size()), flags.Test(DoCommandFlag::Execute), &host);
+	return {res, std::move(ctx.last_error)};
+}
+
 /**
  * Build a vehicle.
  * @param flags for command
@@ -134,14 +296,11 @@ std::tuple<CommandCost, VehicleID, uint, uint16_t, CargoArray> CmdBuildVehicle(D
 	bool refitting = IsValidCargoType(cargo) && cargo != default_cargo;
 
 	/* Check whether the number of vehicles we need to build can be built according to pool space. */
-	uint num_vehicles;
-	switch (type) {
-		case VehicleType::Train:    num_vehicles = (e->VehInfo<RailVehicleInfo>().railveh_type == RailVehicleType::Multihead ? 2 : 1) + CountArticulatedParts(eid); break;
-		case VehicleType::Road:     num_vehicles = 1 + CountArticulatedParts(eid); break;
-		case VehicleType::Ship:     num_vehicles = 1; break;
-		case VehicleType::Aircraft: num_vehicles = e->VehInfo<AircraftVehicleInfo>().subtype & AIR_CTOL ? 2 : 3; break;
-		default: NOT_REACHED(); // Safe due to IsDepotTile()
-	}
+	/* In Rust: rust/openrttd/src/command/vehicle.rs. */
+	uint num_vehicles = rttd_new_vehicle_parts(to_underlying(type),
+			type == VehicleType::Train && e->VehInfo<RailVehicleInfo>().railveh_type == RailVehicleType::Multihead,
+			(type == VehicleType::Train || type == VehicleType::Road) ? CountArticulatedParts(eid) : 0,
+			type == VehicleType::Aircraft && (e->VehInfo<AircraftVehicleInfo>().subtype & AIR_CTOL));
 	if (!Vehicle::CanAllocateItem(num_vehicles)) return { CommandCost(STR_ERROR_TOO_MANY_VEHICLES_IN_GAME), VehicleID::Invalid(), 0, 0, {} };
 
 	/* Check whether we can allocate a unit number. Autoreplace does not allocate
@@ -254,12 +413,10 @@ CommandCost CmdSellVehicle(DoCommandFlags flags, VehicleID v_id, bool sell_chain
 
 	Vehicle *front = v->First();
 
-	CommandCost ret = CheckOwnership(front->owner);
+	/* The checks are in Rust: rust/openrttd/src/command/vehicle.rs. */
+	RttdVehicleView view = MakeVehicleView(front);
+	CommandCost ret = RunVehicleChecks(front, [&](const RttdVehicleCheckHost &h) { return rttd_sell_checks(&view, &h); });
 	if (ret.Failed()) return ret;
-
-	if (front->vehstatus.Test(VehState::Crashed)) return CommandCost(STR_ERROR_VEHICLE_IS_DESTROYED);
-
-	if (!front->IsStoppedInDepot()) return CommandCost(STR_ERROR_TRAIN_MUST_BE_STOPPED_INSIDE_DEPOT + to_underlying(front->type));
 
 	if (v->type == VehicleType::Train) {
 		ret = CmdSellRailWagon(flags, v, sell_chain, backup_order, client_id);
@@ -376,10 +533,7 @@ struct RefitResult {
 static std::tuple<CommandCost, uint, uint16_t, CargoArray> RefitVehicle(Vehicle *v, bool only_this, uint8_t num_vehicles, CargoType new_cargo_type, uint8_t new_subtype, DoCommandFlags flags, bool auto_refit)
 {
 	CommandCost cost(v->GetExpenseType(false));
-	uint total_capacity = 0;
-	uint total_mail_capacity = 0;
 	num_vehicles = num_vehicles == 0 ? UINT8_MAX : num_vehicles;
-	CargoArray cargo_capacities{};
 
 	VehicleSet vehicles_to_refit;
 	if (!only_this) {
@@ -388,108 +542,74 @@ static std::tuple<CommandCost, uint, uint16_t, CargoArray> RefitVehicle(Vehicle 
 		v = v->First();
 	}
 
-	std::vector<RefitResult> refit_result;
-
 	v->InvalidateNewGRFCacheOfChain();
-	uint8_t actual_subtype = new_subtype;
+
+	/* The refit of the chain is decided in Rust: rust/openrttd/src/command/vehicle.rs. */
+	std::vector<Vehicle *> vehicles;
+	std::vector<RttdRefitPart> parts;
 	for (; v != nullptr; v = (only_this ? nullptr : v->Next())) {
-		/* Reset actual_subtype for every new vehicle */
-		if (!v->IsArticulatedPart()) actual_subtype = new_subtype;
-
-		if (v->type == VehicleType::Train && std::ranges::find(vehicles_to_refit, v->index) == vehicles_to_refit.end() && !only_this) continue;
-
 		const Engine *e = v->GetEngine();
-		if (!e->CanCarryCargo()) continue;
-
-		/* If the vehicle is not refittable, or does not allow automatic refitting,
-		 * count its capacity nevertheless if the cargo matches */
-		bool refittable = e->info.refit_mask.Test(new_cargo_type) && (!auto_refit || e->info.misc_flags.Test(EngineMiscFlag::AutoRefit));
-		if (!refittable && v->cargo_type != new_cargo_type) {
-			uint amount = e->DetermineCapacity(v, nullptr);
-			if (amount > 0) cargo_capacities[v->cargo_type] += amount;
-			continue;
-		}
-
-		/* Determine best fitting subtype if requested */
-		if (actual_subtype == 0xFF) {
-			actual_subtype = GetBestFittingSubType(v, v, new_cargo_type);
-		}
-
-		/* Back up the vehicle's cargo type */
-		CargoType temp_cargo_type = v->cargo_type;
-		uint8_t temp_subtype = v->cargo_subtype;
-		if (refittable) {
-			v->cargo_type = new_cargo_type;
-			v->cargo_subtype = actual_subtype;
-		}
-
-		uint16_t mail_capacity = 0;
-		uint amount = e->DetermineCapacity(v, &mail_capacity);
-		total_capacity += amount;
-		/* mail_capacity will always be zero if the vehicle is not an aircraft. */
-		total_mail_capacity += mail_capacity;
-
-		cargo_capacities[new_cargo_type] += amount;
-		CargoType mail = GetCargoTypeByLabel(CT_MAIL);
-		if (IsValidCargoType(mail)) cargo_capacities[mail] += mail_capacity;
-
-		if (!refittable) continue;
-
-		/* Restore the original cargo type */
-		v->cargo_type = temp_cargo_type;
-		v->cargo_subtype = temp_subtype;
-
-		bool auto_refit_allowed;
-		CommandCost refit_cost = GetRefitCost(v, v->engine_type, new_cargo_type, actual_subtype, &auto_refit_allowed);
-		if (auto_refit && !flags.Test(DoCommandFlag::QueryCost) && !auto_refit_allowed) {
-			/* Sorry, auto-refitting not allowed, subtract the cargo amount again from the total.
-			 * When querying cost/capacity (for example in order refit GUI), we always assume 'allowed'.
-			 * It is not predictable. */
-			total_capacity -= amount;
-			total_mail_capacity -= mail_capacity;
-
-			if (v->cargo_type == new_cargo_type) {
-				/* Add the old capacity nevertheless, if the cargo matches */
-				total_capacity += v->cargo_cap;
-				if (v->type == VehicleType::Aircraft) total_mail_capacity += v->Next()->cargo_cap;
-			}
-			continue;
-		}
-		cost.AddCost(std::move(refit_cost));
-
-		/* Record the refitting.
-		 * Do not execute the refitting immediately, so DetermineCapacity and GetRefitCost do the same in test and exec run.
-		 * (weird NewGRFs)
-		 * Note:
-		 *  - If the capacity of vehicles depends on other vehicles in the chain, the actual capacity is
-		 *    set after RefitVehicle() via ConsistChanged() and friends. The estimation via _returned_refit_capacity will be wrong.
-		 *  - We have to call the refit cost callback with the pre-refit configuration of the chain because we want refit and
-		 *    autorefit to behave the same, and we need its result for auto_refit_allowed.
-		 */
-		refit_result.emplace_back(v, amount, mail_capacity, actual_subtype);
+		bool skip = v->type == VehicleType::Train && std::ranges::find(vehicles_to_refit, v->index) == vehicles_to_refit.end() && !only_this;
+		uint mail_cap = (v->type == VehicleType::Aircraft && v->Next() != nullptr) ? v->Next()->cargo_cap : 0;
+		vehicles.push_back(v);
+		parts.push_back({skip, v->IsArticulatedPart(), e->CanCarryCargo(), e->info.refit_mask.Test(new_cargo_type), e->info.misc_flags.Test(EngineMiscFlag::AutoRefit),
+				v->cargo_type, v->cargo_cap, mail_cap});
 	}
-
-	if (flags.Test(DoCommandFlag::Execute)) {
-		/* Store the result */
-		for (RefitResult &result : refit_result) {
-			Vehicle *u = result.v;
-			u->refit_cap = (u->cargo_type == new_cargo_type) ? std::min<uint16_t>(result.capacity, u->refit_cap) : 0;
+	struct RefitContext {
+		std::vector<Vehicle *> &vehicles;
+		CargoType new_cargo_type;
+	} ctx{vehicles, new_cargo_type};
+	CargoType mail = GetCargoTypeByLabel(CT_MAIL);
+	RttdRefit params{parts.data(), static_cast<uint32_t>(parts.size()), new_cargo_type, new_subtype, auto_refit, flags.Test(DoCommandFlag::QueryCost),
+			flags.Test(DoCommandFlag::Execute), IsValidCargoType(mail) ? mail : INVALID_CARGO, 0, 0, {}};
+	RttdRefitHost host{
+		&ctx,
+		[](void *ctx, uint32_t i, bool refit, uint8_t subtype, uint16_t *mail_capacity) -> uint32_t {
+			RefitContext *x = static_cast<RefitContext *>(ctx);
+			Vehicle *u = x->vehicles[i];
+			if (!refit) return u->GetEngine()->DetermineCapacity(u, mail_capacity);
+			/* Back up the vehicle's cargo type */
+			CargoType temp_cargo_type = u->cargo_type;
+			uint8_t temp_subtype = u->cargo_subtype;
+			u->cargo_type = x->new_cargo_type;
+			u->cargo_subtype = subtype;
+			uint amount = u->GetEngine()->DetermineCapacity(u, mail_capacity);
+			/* Restore the original cargo type */
+			u->cargo_type = temp_cargo_type;
+			u->cargo_subtype = temp_subtype;
+			return amount;
+		},
+		[](void *ctx, uint32_t i) -> uint8_t {
+			RefitContext *x = static_cast<RefitContext *>(ctx);
+			Vehicle *u = x->vehicles[i];
+			return GetBestFittingSubType(u, u, x->new_cargo_type);
+		},
+		[](void *ctx, uint32_t i, uint8_t subtype, bool *allowed) -> int64_t {
+			RefitContext *x = static_cast<RefitContext *>(ctx);
+			Vehicle *u = x->vehicles[i];
+			return GetRefitCost(u, u->engine_type, x->new_cargo_type, subtype, allowed).GetCost().base();
+		},
+		[](void *ctx, uint32_t i, uint32_t capacity, uint32_t mail_capacity, uint8_t subtype) {
+			RefitContext *x = static_cast<RefitContext *>(ctx);
+			Vehicle *u = x->vehicles[i];
+			u->refit_cap = (u->cargo_type == x->new_cargo_type) ? std::min<uint16_t>(capacity, u->refit_cap) : 0;
 			if (u->cargo.TotalCount() > u->refit_cap) u->cargo.Truncate(u->cargo.TotalCount() - u->refit_cap);
-			u->cargo_type = new_cargo_type;
-			u->cargo_cap = result.capacity;
-			u->cargo_subtype = result.subtype;
+			u->cargo_type = x->new_cargo_type;
+			u->cargo_cap = capacity;
+			u->cargo_subtype = subtype;
 			if (u->type == VehicleType::Aircraft) {
 				Vehicle *w = u->Next();
 				assert(w != nullptr);
-				w->refit_cap = std::min<uint16_t>(w->refit_cap, result.mail_capacity);
-				w->cargo_cap = result.mail_capacity;
+				w->refit_cap = std::min<uint16_t>(w->refit_cap, mail_capacity);
+				w->cargo_cap = mail_capacity;
 				if (w->cargo.TotalCount() > w->refit_cap) w->cargo.Truncate(w->cargo.TotalCount() - w->refit_cap);
 			}
-		}
-	}
-
-	refit_result.clear();
-	return { cost, total_capacity, total_mail_capacity, cargo_capacities };
+		},
+	};
+	cost.AddCost(Money(rttd_refit_vehicle(&params, &host)));
+	CargoArray cargo_capacities{};
+	for (CargoType c{}; c < NUM_CARGO; c++) cargo_capacities[c] = params.capacities[c];
+	return { cost, params.capacity, static_cast<uint16_t>(params.mail_capacity), cargo_capacities };
 }
 
 /**
@@ -511,26 +631,13 @@ std::tuple<CommandCost, uint, uint16_t, CargoArray> CmdRefitVehicle(DoCommandFla
 
 	Vehicle *front = v->First();
 
-	CommandCost ret = CheckOwnership(front->owner);
-	if (ret.Failed()) return { ret, 0, 0, {} };
-
 	bool free_wagon = v->type == VehicleType::Train && Train::From(front)->IsFreeWagon(); // used by autoreplace/renew
 
-	/* Don't allow shadows and such to be refitted. */
-	if (v != front && (v->type == VehicleType::Ship || v->type == VehicleType::Aircraft)) return { CMD_ERROR, 0, 0, {} };
-
-	/* Allow auto-refitting only during loading and normal refitting only in a depot. */
-	if (!flags.Test(DoCommandFlag::QueryCost) && // used by the refit GUI, including the order refit GUI.
-			!free_wagon && // used by autoreplace/renew
-			(!auto_refit || !front->current_order.IsType(OT_LOADING)) && // refit inside stations
-			!front->IsStoppedInDepot()) { // refit inside depots
-		return { CommandCost(STR_ERROR_TRAIN_MUST_BE_STOPPED_INSIDE_DEPOT + to_underlying(front->type)), 0, 0, {} };
-	}
-
-	if (front->vehstatus.Test(VehState::Crashed)) return { CommandCost(STR_ERROR_VEHICLE_IS_DESTROYED), 0, 0, {} };
-
-	/* Check cargo */
-	if (new_cargo_type >= NUM_CARGO) return { CMD_ERROR, 0, 0, {} };
+	/* The checks are in Rust: rust/openrttd/src/command/vehicle.rs. */
+	RttdVehicleView view = MakeVehicleView(front);
+	RttdRefitChecks checks{v == front, free_wagon, flags.Test(DoCommandFlag::QueryCost), auto_refit, front->current_order.IsType(OT_LOADING), new_cargo_type};
+	CommandCost ret = RunVehicleChecks(front, [&](const RttdVehicleCheckHost &h) { return rttd_refit_checks(&view, &checks, &h); });
+	if (ret.Failed()) return { ret, 0, 0, {} };
 
 	/* For ships and aircraft there is always only one. */
 	only_this |= front->type == VehicleType::Ship || front->type == VehicleType::Aircraft;
@@ -588,63 +695,11 @@ CommandCost CmdStartStopVehicle(DoCommandFlags flags, VehicleID veh_id, bool eva
 	if (!flags.Test(DoCommandFlag::AutoReplace)) evaluate_startstop_cb = true;
 
 	Vehicle *v = Vehicle::GetIfValid(veh_id);
-	if (v == nullptr || !IsCompanyBuildableVehicleType(v) || !v->IsPrimaryVehicle()) return CMD_ERROR;
 
-	CommandCost ret = CheckOwnership(v->owner);
+	/* The checks are in Rust: rust/openrttd/src/command/vehicle.rs. */
+	RttdVehicleView view = MakeVehicleView(v);
+	CommandCost ret = RunVehicleChecks(v, [&](const RttdVehicleCheckHost &h) { return rttd_start_stop_checks(&view, evaluate_startstop_cb, &h); });
 	if (ret.Failed()) return ret;
-
-	if (v->vehstatus.Test(VehState::Crashed)) return CommandCost(STR_ERROR_VEHICLE_IS_DESTROYED);
-
-	switch (v->type) {
-		case VehicleType::Train:
-			if (v->vehstatus.Test(VehState::Stopped) && Train::From(v)->gcache.cached_power == 0) return CommandCost(STR_ERROR_TRAIN_START_NO_POWER);
-			break;
-
-		case VehicleType::Ship:
-		case VehicleType::Road:
-			break;
-
-		case VehicleType::Aircraft: {
-			Aircraft *a = Aircraft::From(v);
-			/* cannot stop airplane when in flight, or when taking off / landing */
-			if (a->state >= STARTTAKEOFF && a->state < TERM7) return CommandCost(STR_ERROR_AIRCRAFT_IS_IN_FLIGHT);
-			if (a->flags.Test(VehicleAirFlag::HelicopterDirectDescent)) return CommandCost(STR_ERROR_AIRCRAFT_IS_IN_FLIGHT);
-			break;
-		}
-
-		default: return CMD_ERROR;
-	}
-
-	if (evaluate_startstop_cb) {
-		/* Check if this vehicle can be started/stopped. Failure means 'allow'. */
-		std::array<int32_t, 1> regs100;
-		uint16_t callback = GetVehicleCallback(CBID_VEHICLE_START_STOP_CHECK, 0, 0, v->engine_type, v, regs100);
-		StringID error = STR_NULL;
-		if (callback != CALLBACK_FAILED) {
-			if (v->GetGRF()->grf_version < 8) {
-				/* 8 bit result 0xFF means 'allow' */
-				if (callback < 0x400 && GB(callback, 0, 8) != 0xFF) error = GetGRFStringID(v->GetGRFID(), GRFSTR_MISC_GRF_TEXT + callback);
-			} else {
-				if (callback < 0x400) {
-					error = GetGRFStringID(v->GetGRFID(), GRFSTR_MISC_GRF_TEXT + callback);
-				} else {
-					switch (callback) {
-						case 0x400: // allow
-							break;
-
-						case 0x40F:
-							error = GetGRFStringID(v->GetGRFID(), static_cast<GRFStringID>(regs100[0]));
-							break;
-
-						default: // unknown reason -> disallow
-							error = STR_ERROR_INCOMPATIBLE_RAIL_TYPES;
-							break;
-					}
-				}
-			}
-		}
-		if (error != STR_NULL) return CommandCost(error);
-	}
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		if (v->IsStoppedInDepot() && !flags.Test(DoCommandFlag::AutoReplace)) DeleteVehicleNews(veh_id, AdviceType::VehicleWaiting);
@@ -688,14 +743,11 @@ CommandCost CmdMassStartStopVehicle(DoCommandFlags flags, TileIndex tile, bool d
 		BuildDepotVehicleList(vli.vtype, tile, &list, nullptr);
 	}
 
-	for (const Vehicle *v : list) {
-		if (v->vehstatus.Test(VehState::Stopped) != do_start) continue;
-
-		if (!vehicle_list_window && !v->IsChainInDepot()) continue;
-
-		/* Just try and don't care if some vehicle's can't be stopped. */
-		Command<Commands::StartStopVehicle>::Do(flags, v->index, false);
-	}
+	/* The loop is in Rust: rust/openrttd/src/command/vehicle.rs. */
+	std::vector<uint8_t> eligible;
+	for (const Vehicle *v : list) eligible.push_back(v->vehstatus.Test(VehState::Stopped) == do_start && (vehicle_list_window || v->IsChainInDepot()));
+	/* Just try and don't care if some vehicle's can't be stopped. */
+	RunMassCommand(3, list, eligible, flags, [&](const Vehicle *v) { return Command<Commands::StartStopVehicle>::Do(flags, v->index, false); });
 
 	return CommandCost();
 }
@@ -719,19 +771,14 @@ CommandCost CmdDepotSellAllVehicles(DoCommandFlags flags, TileIndex tile, Vehicl
 	/* Get the list of vehicles in the depot */
 	BuildDepotVehicleList(vehicle_type, tile, &list, &list);
 
-	CommandCost last_error = CMD_ERROR;
-	bool had_success = false;
-	for (const Vehicle *v : list) {
-		CommandCost ret = Command<Commands::SellVehicle>::Do(flags, v->index, true, false, ClientID::Invalid);
-		if (ret.Succeeded()) {
-			cost.AddCost(ret.GetCost());
-			had_success = true;
-		} else {
-			last_error = std::move(ret);
-		}
+	/* The loop is in Rust: rust/openrttd/src/command/vehicle.rs. */
+	std::vector<uint8_t> eligible(list.size(), 1);
+	auto [res, last_error] = RunMassCommand(0, list, eligible, flags, [&](const Vehicle *v) { return Command<Commands::SellVehicle>::Do(flags, v->index, true, false, ClientID::Invalid); });
+	if (res.status == 0) {
+		cost.AddCost(Money(res.cost));
+		return cost;
 	}
-
-	return had_success ? cost : last_error;
+	return std::move(last_error);
 }
 
 /**
@@ -752,14 +799,12 @@ CommandCost CmdDepotMassAutoReplace(DoCommandFlags flags, TileIndex tile, Vehicl
 	/* Get the list of vehicles in the depot */
 	BuildDepotVehicleList(vehicle_type, tile, &list, &list, true);
 
-	for (const Vehicle *v : list) {
-		/* Ensure that the vehicle completely in the depot */
-		if (!v->IsChainInDepot()) continue;
-
-		CommandCost ret = Command<Commands::AutoreplaceVehicle>::Do(flags, v->index);
-
-		if (ret.Succeeded()) cost.AddCost(ret.GetCost());
-	}
+	/* The loop is in Rust: rust/openrttd/src/command/vehicle.rs. */
+	std::vector<uint8_t> eligible;
+	/* Ensure that the vehicle completely in the depot */
+	for (const Vehicle *v : list) eligible.push_back(v->IsChainInDepot());
+	auto [res, last_error] = RunMassCommand(2, list, eligible, flags, [&](const Vehicle *v) { return Command<Commands::AutoreplaceVehicle>::Do(flags, v->index); });
+	cost.AddCost(Money(res.cost));
 	return cost;
 }
 
@@ -784,48 +829,12 @@ bool IsUniqueVehicleName(const std::string &name)
  */
 static void CloneVehicleName(const Vehicle *src, Vehicle *dst)
 {
-	std::string buf;
-
-	/* Find the position of the first digit in the last group of digits. */
-	size_t number_position;
-	for (number_position = src->name.length(); number_position > 0; number_position--) {
-		/* The design of UTF-8 lets this work simply without having to check
-		 * for UTF-8 sequences. */
-		if (src->name[number_position - 1] < '0' || src->name[number_position - 1] > '9') break;
-	}
-
-	/* Format buffer and determine starting number. */
-	long num;
-	uint8_t padding = 0;
-	if (number_position == src->name.length()) {
-		/* No digit at the end, so start at number 2. */
-		buf = src->name;
-		buf += " ";
-		num = 2;
-	} else {
-		/* Found digits, parse them and start at the next number. */
-		buf = src->name.substr(0, number_position);
-
-		auto num_str = std::string_view(src->name).substr(number_position);
-		padding = (uint8_t)num_str.length();
-
-		[[maybe_unused]] auto err = std::from_chars(num_str.data(), num_str.data() + num_str.size(), num, 10).ec;
-		assert(err == std::errc());
-		num++;
-	}
-
-	/* Check if this name is already taken. */
-	for (int max_iterations = 1000; max_iterations > 0; max_iterations--, num++) {
-		std::string new_name = fmt::format("{}{:0{}}", buf, num, padding);
-
-		/* Check the name is unique. */
-		if (IsUniqueVehicleName(new_name)) {
-			dst->name = std::move(new_name);
-			break;
-		}
-	}
-
-	/* All done. If we didn't find a name, it'll just use its default. */
+	/* In Rust: rust/openrttd/src/command/vehicle.rs. */
+	RttdVehicleCheckHost host = _vehicle_check_host;
+	char buf[256];
+	size_t len = rttd_clone_vehicle_name(reinterpret_cast<const uint8_t *>(src->name.data()), src->name.size(), reinterpret_cast<uint8_t *>(buf), sizeof(buf), &host);
+	/* If we didn't find a name, it'll just use its default. */
+	if (len != 0) dst->name.assign(buf, len);
 }
 
 /**
@@ -1034,24 +1043,12 @@ static CommandCost SendAllVehiclesToDepot(DoCommandFlags flags, bool service, co
 
 	if (!GenerateVehicleSortList(&list, vli)) return CMD_ERROR;
 
-	/* Send all the vehicles to a depot */
-	bool had_success = false;
-	for (uint i = 0; i < list.size(); i++) {
-		const Vehicle *v = list[i];
-		CommandCost ret = Command<Commands::SendVehicleToDepot>::Do(flags, v->index, (service ? DepotCommandFlag::Service : DepotCommandFlags{}) | DepotCommandFlag::DontCancel, {});
-
-		if (ret.Succeeded()) {
-			had_success = true;
-
-			/* Return 0 if DoCommandFlag::Execute is not set this is a valid goto depot command)
-			 * In this case we know that at least one vehicle can be sent to a depot
-			 * and we will issue the command. We can now safely quit the loop, knowing
-			 * it will succeed at least once. With DoCommandFlag::Execute we really need to send them to the depot */
-			if (!flags.Test(DoCommandFlag::Execute)) break;
-		}
-	}
-
-	return had_success ? CommandCost() : CMD_ERROR;
+	/* Send all the vehicles to a depot; the loop is in Rust: rust/openrttd/src/command/vehicle.rs. */
+	std::vector<uint8_t> eligible(list.size(), 1);
+	auto [res, last_error] = RunMassCommand(1, list, eligible, flags, [&](const Vehicle *v) {
+		return Command<Commands::SendVehicleToDepot>::Do(flags, v->index, (service ? DepotCommandFlag::Service : DepotCommandFlags{}) | DepotCommandFlag::DontCancel, {});
+	});
+	return res.status == 0 ? CommandCost() : CMD_ERROR;
 }
 
 /**
@@ -1094,10 +1091,11 @@ CommandCost CmdRenameVehicle(DoCommandFlags flags, VehicleID veh_id, const std::
 
 	bool reset = text.empty();
 
-	if (!reset) {
-		if (Utf8StringLength(text) >= MAX_LENGTH_VEHICLE_NAME_CHARS) return CMD_ERROR;
-		if (!flags.Test(DoCommandFlag::AutoReplace) && !IsUniqueVehicleName(text)) return CommandCost(STR_ERROR_NAME_MUST_BE_UNIQUE);
-	}
+	/* The checks of the name are in Rust: rust/openrttd/src/command/vehicle.rs. */
+	ret = RunVehicleChecks(v, [&](const RttdVehicleCheckHost &h) {
+		return rttd_rename_checks(reinterpret_cast<const uint8_t *>(text.data()), text.size(), flags.Test(DoCommandFlag::AutoReplace), &h);
+	});
+	if (ret.Failed()) return ret;
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		if (reset) {

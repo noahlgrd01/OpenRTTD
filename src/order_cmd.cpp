@@ -1844,14 +1844,8 @@ void DeleteVehicleOrders(Vehicle *v, bool keep_orderlist, bool reset_order_indic
  */
 uint16_t GetServiceIntervalClamped(int interval, bool ispercent)
 {
-	/* Service intervals are in percents. */
-	if (ispercent) return Clamp(interval, MIN_SERVINT_PERCENT, MAX_SERVINT_PERCENT);
-
-	/* Service intervals are in minutes. */
-	if (TimerGameEconomy::UsingWallclockUnits(_game_mode == GameMode::Menu)) return Clamp(interval, MIN_SERVINT_MINUTES, MAX_SERVINT_MINUTES);
-
-	/* Service intervals are in days. */
-	return Clamp(interval, MIN_SERVINT_DAYS, MAX_SERVINT_DAYS);
+	/* In Rust: rust/openrttd/src/command/vehicle.rs. */
+	return rttd_service_interval_clamped(interval, ispercent, TimerGameEconomy::UsingWallclockUnits(_game_mode == GameMode::Menu));
 }
 
 /* The order processing is in Rust (rust/openrttd/src/order); these are its callbacks. */

@@ -2214,4 +2214,83 @@ extern "C" {
 	RttdCmdResult rttd_remove_buoy(const RttdBuoy *p, const RttdBuoyHost *h);
 }
 
+/** What the vehicle commands need to know of a vehicle (command::vehicle::VehicleView). */
+struct RttdVehicleView {
+	bool valid;
+	bool primary;
+	uint8_t owner;
+	uint8_t vtype;
+	bool crashed;
+	bool stopped;
+	bool stopped_in_depot;
+	bool no_power;
+	uint8_t air_state;
+	bool direct_descent;
+};
+/** The C++ checks of the vehicle commands (command::vehicle::VehicleCheckHost). */
+struct RttdVehicleCheckHost {
+	void *ctx;
+	bool (*check_ownership)(void *ctx, uint8_t owner);
+	bool (*start_stop_allowed)(void *ctx);
+	bool (*unique_name)(const uint8_t *name, size_t len);
+};
+/** The parameters of the checks of refitting (command::vehicle::RefitChecks). */
+struct RttdRefitChecks {
+	bool is_front;
+	bool free_wagon;
+	bool query_cost;
+	bool auto_refit;
+	bool loading;
+	uint8_t new_cargo;
+};
+/** A vehicle of the chain to refit (command::vehicle::RefitPart). */
+struct RttdRefitPart {
+	bool skip;
+	bool articulated;
+	bool can_carry;
+	bool refittable_to;
+	bool auto_refit;
+	uint8_t cargo_type;
+	uint32_t cargo_cap;
+	uint32_t mail_cap;
+};
+/** The C++ parts of refitting (command::vehicle::RefitHost). */
+struct RttdRefitHost {
+	void *ctx;
+	uint32_t (*capacity)(void *ctx, uint32_t part, bool refit, uint8_t subtype, uint16_t *mail);
+	uint8_t (*best_subtype)(void *ctx, uint32_t part);
+	int64_t (*refit_cost)(void *ctx, uint32_t part, uint8_t subtype, bool *allowed);
+	void (*store)(void *ctx, uint32_t part, uint32_t capacity, uint32_t mail, uint8_t subtype);
+};
+/** The parameters and results of refitting (command::vehicle::Refit). */
+struct RttdRefit {
+	const RttdRefitPart *parts;
+	uint32_t count;
+	uint8_t new_cargo;
+	uint8_t new_subtype;
+	bool auto_refit;
+	bool query_cost;
+	bool execute;
+	uint8_t mail_cargo;
+	uint32_t capacity;
+	uint32_t mail_capacity;
+	uint32_t capacities[64];
+};
+/** The C++ part of the commands on many vehicles (command::vehicle::MassHost). */
+struct RttdMassHost {
+	void *ctx;
+	bool (*act)(void *ctx, uint32_t i, int64_t *cost);
+};
+extern "C" {
+	RttdCmdResult rttd_start_stop_checks(const RttdVehicleView *v, bool evaluate_callback, const RttdVehicleCheckHost *h);
+	RttdCmdResult rttd_sell_checks(const RttdVehicleView *front, const RttdVehicleCheckHost *h);
+	RttdCmdResult rttd_refit_checks(const RttdVehicleView *front, const RttdRefitChecks *p, const RttdVehicleCheckHost *h);
+	int64_t rttd_refit_vehicle(RttdRefit *p, const RttdRefitHost *h);
+	uint32_t rttd_new_vehicle_parts(uint8_t vtype, bool multihead, uint32_t articulated, bool ctol);
+	size_t rttd_clone_vehicle_name(const uint8_t *src, size_t len, uint8_t *out, size_t cap, const RttdVehicleCheckHost *h);
+	RttdCmdResult rttd_rename_checks(const uint8_t *name, size_t len, bool auto_replace, const RttdVehicleCheckHost *h);
+	uint16_t rttd_service_interval_clamped(int32_t interval, bool percent, bool minutes);
+	RttdCmdResult rttd_mass_command(uint8_t kind, const bool *eligible, uint32_t count, bool execute, const RttdMassHost *h);
+}
+
 #endif /* RTTD_FFI_H */

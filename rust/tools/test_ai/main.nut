@@ -1180,6 +1180,69 @@ function TestAI::RailExercises(town)
 	}
 }
 
+/** Exercise the vehicle commands: names, clones, refits and the errors of moving vehicles. */
+function TestAI::VehicleExercises()
+{
+	local bus = null, air = null;
+	foreach (line in lines) {
+		if (bus == null && line.kind == "bus" && line.vehicles.len() > 1) bus = line;
+		if (air == null && line.kind == "air" && line.vehicles.len() > 0) air = line;
+	}
+	if (bus != null) {
+		local v = bus.vehicles[0], w = bus.vehicles[1];
+		Log("veh: name " + AIVehicle.SetName(v, "Bus 7") + " dup " + AIVehicle.SetName(w, "Bus 7") + " " + AIError.GetLastErrorString());
+		Log("veh: long name " + AIVehicle.SetName(w, "abcdefghijklmnopqrstuvwxyz0123456789") + " " + AIError.GetLastErrorString());
+		Log("veh: sell running " + AIVehicle.SellVehicle(v) + " " + AIError.GetLastErrorString());
+		Log("veh: refit running " + AIVehicle.RefitVehicle(v, bus.cargo) + " " + AIError.GetLastErrorString());
+		foreach (n in ["", "Coach", "Coach 007", "Bus 7"]) {
+			if (n != "") AIVehicle.SetName(w, n);
+			foreach (i in [0, 1]) {
+				local c = AIVehicle.CloneVehicle(bus.depot, w, i == 0);
+				if (!AIVehicle.IsValidVehicle(c)) { Log("veh: clone failed " + AIError.GetLastErrorString()); continue; }
+				Log("veh: clone " + c + " name " + AIVehicle.GetName(c));
+				if (i == 1) AIVehicle.SellVehicle(c);
+				else bus.vehicles.append(c);
+			}
+		}
+	}
+	if (bus != null) {
+		local v = bus.vehicles[0];
+		foreach (k in [0, 1, 2]) Log("veh: mass " + k + " " + AIVehicle.SendVehicleToDepotForServicing(v) + " " + AIError.GetLastErrorString());
+		local c = AIVehicle.CloneVehicle(bus.depot, v, true);
+		if (AIVehicle.IsValidVehicle(c)) {
+			foreach (k in [3, 4, 5]) Log("veh: mass " + k + " " + AIVehicle.SendVehicleToDepotForServicing(c) + " " + AIError.GetLastErrorString());
+		}
+	}
+	if (air != null) {
+		foreach (v in air.vehicles) {
+			local ok = AIVehicle.StartStopVehicle(v);
+			Log("veh: stop aircraft " + ok + " " + AIError.GetLastErrorString());
+			if (ok) AIVehicle.StartStopVehicle(v);
+		}
+	}
+	/* Refit a vehicle of each kind to every cargo it can carry. */
+	local done = {};
+	foreach (line in lines) {
+		if (line.kind in done) continue;
+		done[line.kind] <- true;
+		local vt = line.kind == "rail" ? AIVehicle.VT_RAIL : line.kind == "ship" ? AIVehicle.VT_WATER : line.kind == "air" ? AIVehicle.VT_AIR : AIVehicle.VT_ROAD;
+		local engines = AIEngineList(vt);
+		foreach (e, _ in engines) {
+			if (!AIEngine.IsBuildable(e)) continue;
+			local cargos = [];
+			foreach (c, _ in AICargoList()) if (AIEngine.CanRefitCargo(e, c)) cargos.append(c);
+			if (cargos.len() < 2) continue;
+			local v = AIVehicle.BuildVehicle(line.depot, e);
+			if (!AIVehicle.IsValidVehicle(v)) continue;
+			foreach (c in cargos) {
+				Log("veh: refit " + e + " to " + c + " capacity " + AIVehicle.GetRefitCapacity(v, c) + " ok " + AIVehicle.RefitVehicle(v, c) + " now " + AIVehicle.GetCapacity(v, c));
+			}
+			Log("veh: sell refitted " + AIVehicle.SellVehicle(v));
+			break;
+		}
+	}
+}
+
 function TestAI::TownAction(town, n)
 {
 	if (town == null) return;
@@ -1242,6 +1305,7 @@ function TestAI::Start()
 		if (round == 5) ObjectExercises(first);
 		if (round == 5) TreeExercises(first);
 		if (round == 5) RoadConvertExercises(first);
+		if (round == 6) VehicleExercises();
 		TownAction(round % 2 == 0 ? first : second, round);
 		foreach (line in lines) {
 			if (line.vehicles.len() < line.max && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);
