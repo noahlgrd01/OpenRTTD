@@ -2125,4 +2125,47 @@ extern "C" {
 	RttdCmdResult rttd_cmd_convert_road(const RttdConvertRoad *p, const RttdConvertRoadHost *h);
 }
 
+/** The C++ parts of clearing a tile (command::landscape::LandscapeClearHost). */
+struct RttdLandscapeClearHost {
+	void *ctx;
+	bool (*cleared_object)(uint32_t tile);
+	bool (*clear_tile_proc)(void *ctx, uint32_t tile, int64_t *cost);
+	void (*use_limit)(void *ctx);
+	void (*clear_water)(uint32_t tile);
+};
+/** The parameters of clearing a tile (command::landscape::LandscapeClear). */
+struct RttdLandscapeClear {
+	uint32_t tile;
+	bool force_clear;
+	bool auto_;
+	bool no_water;
+	bool execute;
+	uint8_t company;
+	bool has_limit;
+	uint32_t limit;
+	int64_t clear_canal_price;
+	int64_t clear_water_price;
+};
+/** The C++ parts of clearing an area (command::landscape::ClearAreaHost). */
+struct RttdClearAreaHost {
+	void *ctx;
+	bool (*test)(void *ctx, uint32_t tile, int64_t *cost);
+	bool (*limit_reached)();
+	void (*clear)(void *ctx, uint32_t tile);
+};
+/** The parameters of clearing an area (command::landscape::ClearArea). */
+struct RttdClearArea {
+	const uint32_t *tiles;
+	uint32_t count;
+	bool execute;
+	bool has_limit;
+	int32_t limit;
+	int64_t money;
+	int64_t needed;
+};
+extern "C" {
+	RttdCmdResult rttd_cmd_landscape_clear(const RttdLandscapeClear *p, const RttdLandscapeClearHost *h);
+	RttdCmdResult rttd_cmd_clear_area(RttdClearArea *p, const RttdClearAreaHost *h);
+}
+
 #endif /* RTTD_FFI_H */

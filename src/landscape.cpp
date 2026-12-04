@@ -688,43 +688,36 @@ bool IsMapSurroundedByWater()
  */
 CommandCost CmdLandscapeClear(DoCommandFlags flags, TileIndex tile)
 {
-	CommandCost cost(ExpensesType::Construction);
-	bool do_clear = false;
-	/* Test for stuff which results in water when cleared. Then add the cost to also clear the water. */
-	if (flags.Test(DoCommandFlag::ForceClearTile) && HasTileWaterClass(tile) && IsTileOnWater(tile) && !IsWaterTile(tile) && !IsCoastTile(tile)) {
-		if (flags.Test(DoCommandFlag::Auto) && GetWaterClass(tile) == WaterClass::Canal) return CommandCost(STR_ERROR_MUST_DEMOLISH_CANAL_FIRST);
-		/* Buoy tiles are special as they can be cleared by anyone, but the underlying tile shouldn't be cleared if it has a different owner. */
-		if (!IsBuoyTile(tile) || GetTileOwner(tile) == _current_company) {
-			do_clear = true;
-			cost.AddCost(GetWaterClass(tile) == WaterClass::Canal ? _price[Price::ClearCanal] : _price[Price::ClearWater]);
-		}
-	}
-
+	/* In Rust: rust/openrttd/src/command/landscape.rs. */
 	Company *c = flags.Any({DoCommandFlag::Auto, DoCommandFlag::Bankrupt}) ? nullptr : Company::GetIfValid(_current_company);
-	if (c != nullptr && (int)GB(c->clear_limit, 16, 16) < 1) {
-		return CommandCost(STR_ERROR_CLEARING_LIMIT_REACHED);
-	}
-
-	const ClearedObjectArea *coa = FindClearedObject(tile);
-
-	/* If this tile was the first tile which caused object destruction, always
-	 * pass it on to the tile_type_proc. That way multiple test runs and the exec run stay consistent. */
-	if (coa != nullptr && coa->first_tile != tile) {
-		/* If this tile belongs to an object which was already cleared via another tile, pretend it has been
-		 * already removed.
-		 * However, we need to check stuff, which is not the same for all object tiles. (e.g. being on water or not) */
-
-		/* If a object is removed, it leaves either bare land or water. */
-		if (flags.Test(DoCommandFlag::NoWater) && HasTileWaterClass(tile) && IsTileOnWater(tile)) {
-			return CommandCost(STR_ERROR_CAN_T_BUILD_ON_WATER);
-		}
-	} else {
-		cost.AddCost(_tile_type_procs[GetTileType(tile)]->clear_tile_proc(tile, flags));
-	}
-
-	if (flags.Test(DoCommandFlag::Execute)) {
-		if (c != nullptr) c->clear_limit -= 1 << 16;
-		if (do_clear) {
+	struct LandscapeClearContext {
+		DoCommandFlags flags;
+		CommandCost error;
+		Company *c;
+	} ctx{flags, CommandCost(), c};
+	RttdLandscapeClear params{tile.base(), flags.Test(DoCommandFlag::ForceClearTile), flags.Test(DoCommandFlag::Auto), flags.Test(DoCommandFlag::NoWater),
+			flags.Test(DoCommandFlag::Execute), _current_company.base(), c != nullptr, c != nullptr ? GB(c->clear_limit, 16, 16) : 0,
+			_price[Price::ClearCanal].base(), _price[Price::ClearWater].base()};
+	RttdLandscapeClearHost host{
+		&ctx,
+		[](uint32_t t) {
+			/* If this tile was the first tile which caused object destruction, always
+			 * pass it on to the tile_type_proc. That way multiple test runs and the exec run stay consistent. */
+			const ClearedObjectArea *coa = FindClearedObject(TileIndex{t});
+			return coa != nullptr && coa->first_tile != TileIndex{t};
+		},
+		[](void *ctx, uint32_t t, int64_t *cost) {
+			LandscapeClearContext *x = static_cast<LandscapeClearContext *>(ctx);
+			TileIndex tile{t};
+			CommandCost ret = _tile_type_procs[GetTileType(tile)]->clear_tile_proc(tile, x->flags);
+			*cost = ret.GetCost().base();
+			if (ret.Succeeded()) return true;
+			x->error = std::move(ret);
+			return false;
+		},
+		[](void *ctx) { static_cast<LandscapeClearContext *>(ctx)->c->clear_limit -= 1 << 16; },
+		[](uint32_t t) {
+			TileIndex tile{t};
 			if (IsWaterTile(tile) && IsCanal(tile)) {
 				Owner owner = GetTileOwner(tile);
 				if (Company::IsValidID(owner)) {
@@ -734,9 +727,16 @@ CommandCost CmdLandscapeClear(DoCommandFlags flags, TileIndex tile)
 			}
 			DoClearSquare(tile);
 			ClearNeighbourNonFloodingStates(tile);
-		}
+		},
+	};
+	static const StringID errors[] = {INVALID_STRING_ID, STR_ERROR_MUST_DEMOLISH_CANAL_FIRST, STR_ERROR_CLEARING_LIMIT_REACHED, STR_ERROR_CAN_T_BUILD_ON_WATER};
+	RttdCmdResult res = rttd_cmd_landscape_clear(&params, &host);
+	switch (res.status) {
+		case 0: return CommandCost(ExpensesType::Construction, res.cost);
+		case 1: return std::move(ctx.error);
+		case 2: return CommandCost(errors[res.error]);
+		default: return CMD_ERROR;
 	}
-	return cost;
 }
 
 /**
@@ -751,33 +751,38 @@ std::tuple<CommandCost, Money> CmdClearArea(DoCommandFlags flags, TileIndex tile
 {
 	if (start_tile >= Map::Size()) return { CMD_ERROR, 0 };
 
-	Money money = GetAvailableMoneyForCommand();
-	CommandCost cost(ExpensesType::Construction);
-	CommandCost last_error = CMD_ERROR;
-	bool had_success = false;
-
 	const Company *c = flags.Any({DoCommandFlag::Auto, DoCommandFlag::Bankrupt}) ? nullptr : Company::GetIfValid(_current_company);
-	int limit = (c == nullptr ? INT32_MAX : GB(c->clear_limit, 16, 16));
 
 	if (tile != start_tile) flags.Set(DoCommandFlag::ForceClearTile);
 
-	for (TileIndex t : CreateOrthoDiagonalArea(tile, start_tile, diagonal)) {
-		CommandCost ret = Command<Commands::LandscapeClear>::Do(DoCommandFlags{flags}.Reset(DoCommandFlag::Execute), t);
-		if (ret.Failed()) {
-			last_error = std::move(ret);
-
-			/* We may not clear more tiles. */
-			if (c != nullptr && GB(c->clear_limit, 16, 16) < 1) break;
-			continue;
-		}
-
-		had_success = true;
-		if (flags.Test(DoCommandFlag::Execute)) {
-			money -= ret.GetCost();
-			if (ret.GetCost() > 0 && money < 0) {
-				return { cost, ret.GetCost() };
-			}
-			Command<Commands::LandscapeClear>::Do(flags, t);
+	/* In Rust: rust/openrttd/src/command/landscape.rs. */
+	struct ClearAreaContext {
+		DoCommandFlags flags;
+		CommandCost error; ///< The error of the last tile which could not be cleared.
+		TileIndex tile;
+		TileIndex start_tile;
+	} ctx{flags, CommandCost(), tile, start_tile};
+	std::vector<uint32_t> tiles;
+	for (TileIndex t : CreateOrthoDiagonalArea(tile, start_tile, diagonal)) tiles.push_back(t.base());
+	RttdClearArea params{tiles.data(), static_cast<uint32_t>(tiles.size()), flags.Test(DoCommandFlag::Execute), c != nullptr,
+			c == nullptr ? INT32_MAX : static_cast<int32_t>(GB(c->clear_limit, 16, 16)), GetAvailableMoneyForCommand().base(), 0};
+	RttdClearAreaHost host{
+		&ctx,
+		[](void *ctx, uint32_t t, int64_t *cost) {
+			ClearAreaContext *x = static_cast<ClearAreaContext *>(ctx);
+			CommandCost ret = Command<Commands::LandscapeClear>::Do(DoCommandFlags{x->flags}.Reset(DoCommandFlag::Execute), TileIndex{t});
+			*cost = ret.GetCost().base();
+			if (ret.Succeeded()) return true;
+			x->error = std::move(ret);
+			return false;
+		},
+		[]() { return GB(Company::Get(_current_company)->clear_limit, 16, 16) < 1; },
+		[](void *ctx, uint32_t tt) {
+			ClearAreaContext *x = static_cast<ClearAreaContext *>(ctx);
+			TileIndex t{tt};
+			TileIndex tile = x->tile;
+			TileIndex start_tile = x->start_tile;
+			Command<Commands::LandscapeClear>::Do(x->flags, t);
 
 			/* draw explosion animation...
 			 * Disable explosions when game is paused. Looks silly and blocks the view. */
@@ -787,14 +792,14 @@ std::tuple<CommandCost, Money> CmdClearArea(DoCommandFlags flags, TileIndex tile
 					TileX(tile) == TileX(start_tile) && TileY(tile) == TileY(start_tile) ? EV_EXPLOSION_SMALL : EV_EXPLOSION_LARGE
 				);
 			}
-		} else {
-			/* When we're at the clearing limit we better bail (unneed) testing as well. */
-			if (ret.GetCost() != 0 && --limit <= 0) break;
-		}
-		cost.AddCost(ret.GetCost());
+		},
+	};
+	RttdCmdResult res = rttd_cmd_clear_area(&params, &host);
+	switch (res.status) {
+		case 0: return { CommandCost(ExpensesType::Construction, res.cost), params.needed };
+		case 1: return { std::move(ctx.error), 0 };
+		default: return { CMD_ERROR, 0 };
 	}
-
-	return { had_success ? cost : last_error, 0 };
 }
 
 
