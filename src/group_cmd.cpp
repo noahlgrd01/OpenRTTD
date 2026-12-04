@@ -23,6 +23,8 @@
 
 #include "table/strings.h"
 
+#include "rust/rttd_ffi.h"
+
 #include "safeguards.h"
 
 GroupPool _group_pool("Group");
@@ -358,6 +360,70 @@ void UpdateCompanyGroupLiveries(const Company *c)
 
 
 /**
+ * The view of a group for the checks in Rust.
+ * @param id The group.
+ * @return The view; not valid if the group does not exist.
+ */
+static RttdGroupView RustGroupView(uint16_t id)
+{
+	const Group *g = Group::GetIfValid(GroupID{id});
+	if (g == nullptr) return RttdGroupView{false, 0, 0, GroupID::Invalid().base()};
+	return RttdGroupView{true, g->owner.base(), to_underlying(g->vehicle_type), g->parent.base()};
+}
+
+/**
+ * The group pool for Rust, with a statistic of each group.
+ * @param ctx The context of the statistic.
+ * @param stat The statistic of a group.
+ * @return The host.
+ */
+static RttdGroupHost MakeGroupHost(void *ctx, int64_t (*stat)(void *ctx, uint16_t id))
+{
+	return RttdGroupHost{
+		ctx,
+		RustGroupView,
+		[](uint16_t id) -> uint32_t { return static_cast<uint32_t>(Group::Get(GroupID{id})->children.size()); },
+		[](uint16_t id, uint32_t i) -> uint16_t { return (Group::Get(GroupID{id})->children.begin() + i)->base(); },
+		stat,
+	};
+}
+
+/** The context of a statistic of groups. */
+struct GroupStatContext {
+	CompanyID company; ///< The company of the groups.
+	VehicleType type; ///< The vehicle type of the groups.
+	EngineID engine; ///< The engine to count, if any.
+};
+
+/**
+ * A statistic of a group and its sub-groups, summed in Rust (rust/openrttd/src/command/group.rs).
+ * @param company The company the group belongs to.
+ * @param id_g The group.
+ * @param type The vehicle type of the group.
+ * @param engine The engine to count, if any.
+ * @param stat The statistic of one group.
+ * @return The sum.
+ */
+static int64_t GroupSum(CompanyID company, GroupID id_g, VehicleType type, EngineID engine, int64_t (*stat)(void *ctx, uint16_t id))
+{
+	GroupStatContext ctx{company, type, engine};
+	RttdGroupHost host = MakeGroupHost(&ctx, stat);
+	return rttd_group_sum(id_g.base(), &host);
+}
+
+/**
+ * The result of the checks of a group command in Rust.
+ * @param res The result.
+ * @return The command cost.
+ */
+static CommandCost GroupCheckResult(const RttdCmdResult &res)
+{
+	if (res.status == 0) return CommandCost();
+	if (res.status == 2) return CommandCost(STR_ERROR_GROUP_CAN_T_SET_PARENT_RECURSION);
+	return CMD_ERROR;
+}
+
+/**
  * Create a new vehicle group.
  * @param flags type of operation
  * @param vt vehicle type
@@ -366,15 +432,12 @@ void UpdateCompanyGroupLiveries(const Company *c)
  */
 std::tuple<CommandCost, GroupID> CmdCreateGroup(DoCommandFlags flags, VehicleType vt, GroupID parent_group)
 {
-	if (!IsCompanyBuildableVehicleType(vt)) return { CMD_ERROR, GroupID::Invalid() };
-
-	if (!Group::CanAllocateItem()) return { CMD_ERROR, GroupID::Invalid() };
-
+	/* The checks are in Rust: rust/openrttd/src/command/group.rs. */
+	bool vt_ok = IsCompanyBuildableVehicleType(vt);
+	bool can_allocate = vt_ok && Group::CanAllocateItem();
+	RttdGroupView parent = RustGroupView(parent_group.base());
+	if (rttd_create_group_checks(vt_ok, can_allocate, &parent, to_underlying(vt), _current_company.base()).status != 0) return { CMD_ERROR, GroupID::Invalid() };
 	Group *pg = Group::GetIfValid(parent_group);
-	if (pg != nullptr) {
-		if (pg->owner != _current_company) return { CMD_ERROR, GroupID::Invalid() };
-		if (pg->vehicle_type != vt) return { CMD_ERROR, GroupID::Invalid() };
-	}
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		Group *g = Group::Create(_current_company, vt);
@@ -461,16 +524,17 @@ CommandCost CmdDeleteGroup(DoCommandFlags flags, GroupID group_id)
  */
 CommandCost CmdAlterGroup(DoCommandFlags flags, AlterGroupMode mode, GroupID group_id, GroupID parent_id, const std::string &text)
 {
-	Group *g = Group::GetIfValid(group_id);
-	if (g == nullptr || g->owner != _current_company) return CMD_ERROR;
+	/* The checks are in Rust: rust/openrttd/src/command/group.rs. */
+	RttdAlterGroup params{to_underlying(mode), group_id.base(), parent_id.base(), _current_company.base(), static_cast<uint32_t>(Utf8StringLength(text)), false};
+	RttdGroupHost host = MakeGroupHost(nullptr, nullptr);
+	CommandCost ret = GroupCheckResult(rttd_alter_group_checks(&params, &host));
+	if (ret.Failed()) return ret;
+	if (params.unchanged) return CommandCost();
+	Group *g = Group::Get(group_id);
 
 	if (mode == AlterGroupMode::Rename) {
 		/* Rename group */
 		bool reset = text.empty();
-
-		if (!reset) {
-			if (Utf8StringLength(text) >= MAX_LENGTH_GROUP_NAME_CHARS) return CMD_ERROR;
-		}
 
 		if (flags.Test(DoCommandFlag::Execute)) {
 			/* Assign the new one */
@@ -481,20 +545,8 @@ CommandCost CmdAlterGroup(DoCommandFlags flags, AlterGroupMode mode, GroupID gro
 			}
 		}
 	} else if (mode == AlterGroupMode::SetParent) {
-		/* Do nothing if the parent group isn't actually changed. */
-		if (g->parent == parent_id) return CommandCost();
-
 		/* Set group parent */
 		const Group *pg = Group::GetIfValid(parent_id);
-
-		if (pg != nullptr) {
-			if (pg->owner != _current_company) return CMD_ERROR;
-			if (pg->vehicle_type != g->vehicle_type) return CMD_ERROR;
-
-			/* Ensure request parent isn't child of group.
-			 * This is the only place that infinite loops are prevented. */
-			if (GroupIsInGroup(pg->index, g->index)) return CommandCost(STR_ERROR_GROUP_CAN_T_SET_PARENT_RECURSION);
-		}
 
 		if (flags.Test(DoCommandFlag::Execute)) {
 			if (g->parent != GroupID::Invalid()) Group::Get(g->parent)->children.erase(g->index);
@@ -513,8 +565,6 @@ CommandCost CmdAlterGroup(DoCommandFlags flags, AlterGroupMode mode, GroupID gro
 				MarkWholeScreenDirty();
 			}
 		}
-	} else {
-		return CMD_ERROR;
 	}
 
 	if (flags.Test(DoCommandFlag::Execute)) {
@@ -575,7 +625,8 @@ static void AddVehicleToGroup(Vehicle *v, GroupID new_g)
 std::tuple<CommandCost, GroupID> CmdAddVehicleGroup(DoCommandFlags flags, GroupID group_id, VehicleID veh_id, bool add_shared, const VehicleListIdentifier &vli)
 {
 	GroupID new_g = group_id;
-	if (!Group::IsValidID(new_g) && !IsDefaultGroupID(new_g) && new_g != NEW_GROUP) return { CMD_ERROR, GroupID::Invalid() };
+	/* The checks are in Rust: rust/openrttd/src/command/group.rs. */
+	if (!rttd_group_id_valid(new_g.base(), Group::IsValidID(new_g))) return { CMD_ERROR, GroupID::Invalid() };
 
 	VehicleList list;
 	if (veh_id == VehicleID::Invalid() && vli.Valid()) {
@@ -587,13 +638,11 @@ std::tuple<CommandCost, GroupID> CmdAddVehicleGroup(DoCommandFlags flags, GroupI
 	}
 
 	VehicleType vtype = list.front()->type;
-	for (const Vehicle *v : list) {
-		if (v->owner != _current_company || !v->IsPrimaryVehicle()) return { CMD_ERROR, GroupID::Invalid() };
-	}
-
-	if (Group::IsValidID(new_g)) {
-		const Group *g = Group::Get(new_g);
-		if (g->owner != _current_company || g->vehicle_type != vtype) return { CMD_ERROR, GroupID::Invalid() };
+	std::vector<RttdGroupVehicle> vehicles;
+	for (const Vehicle *v : list) vehicles.push_back({v->owner.base(), v->IsPrimaryVehicle()});
+	RttdGroupHost host = MakeGroupHost(nullptr, nullptr);
+	if (rttd_add_vehicle_group_checks(new_g.base(), vehicles.data(), static_cast<uint32_t>(vehicles.size()), to_underlying(vtype), _current_company.base(), &host).status != 0) {
+		return { CMD_ERROR, GroupID::Invalid() };
 	}
 
 	if (new_g == NEW_GROUP) {
@@ -705,7 +754,8 @@ CommandCost CmdSetGroupLivery(DoCommandFlags flags, GroupID group_id, bool prima
 
 	if (g == nullptr || g->owner != _current_company) return CMD_ERROR;
 
-	if (colour >= Colours::End && colour != Colours::Invalid) return CMD_ERROR;
+	/* In Rust: rust/openrttd/src/command/group.rs. */
+	if (!rttd_group_livery_valid(to_underlying(colour))) return CMD_ERROR;
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		if (primary) {
@@ -761,7 +811,8 @@ CommandCost CmdSetGroupFlag(DoCommandFlags flags, GroupID group_id, GroupFlag fl
 	Group *g = Group::GetIfValid(group_id);
 	if (g == nullptr || g->owner != _current_company) return CMD_ERROR;
 
-	if (flag != GroupFlag::ReplaceProtection && flag != GroupFlag::ReplaceWagonRemoval) return CMD_ERROR;
+	/* In Rust: rust/openrttd/src/command/group.rs. */
+	if (!rttd_group_flag_valid(to_underlying(flag))) return CMD_ERROR;
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		SetGroupFlag(g, flag, value, recursive);
@@ -835,15 +886,12 @@ void UpdateTrainGroupID(Train *v)
  */
 uint GetGroupNumEngines(CompanyID company, GroupID id_g, EngineID id_e)
 {
-	uint count = 0;
-
-	if (const Group *g = Group::GetIfValid(id_g); g != nullptr) {
-		for (const GroupID &childgroup : g->children) {
-			count += GetGroupNumEngines(company, childgroup, id_e);
-		}
-	}
-
-	return count + GroupStatistics::Get(company, id_g, Engine::Get(id_e)->type).GetNumEngines(id_e);
+	/* The sum over the sub-groups is in Rust: rust/openrttd/src/command/group.rs. */
+	auto stat = [](void *ctx, uint16_t id) -> int64_t {
+		const GroupStatContext *x = static_cast<const GroupStatContext *>(ctx);
+		return GroupStatistics::Get(x->company, GroupID{id}, x->type).GetNumEngines(x->engine);
+	};
+	return static_cast<uint>(GroupSum(company, id_g, Engine::Get(id_e)->type, id_e, stat));
 }
 
 /**
@@ -856,15 +904,12 @@ uint GetGroupNumEngines(CompanyID company, GroupID id_g, EngineID id_e)
  */
 uint GetGroupNumVehicle(CompanyID company, GroupID id_g, VehicleType type)
 {
-	uint count = 0;
-
-	if (const Group *g = Group::GetIfValid(id_g); g != nullptr) {
-		for (const GroupID &childgroup : g->children) {
-			count += GetGroupNumVehicle(company, childgroup, type);
-		}
-	}
-
-	return count + GroupStatistics::Get(company, id_g, type).num_vehicle;
+	/* The sum over the sub-groups is in Rust: rust/openrttd/src/command/group.rs. */
+	auto stat = [](void *ctx, uint16_t id) -> int64_t {
+		const GroupStatContext *x = static_cast<const GroupStatContext *>(ctx);
+		return GroupStatistics::Get(x->company, GroupID{id}, x->type).num_vehicle;
+	};
+	return static_cast<uint>(GroupSum(company, id_g, type, EngineID::Invalid(), stat));
 }
 
 /**
@@ -877,15 +922,12 @@ uint GetGroupNumVehicle(CompanyID company, GroupID id_g, VehicleType type)
  */
 uint GetGroupNumVehicleMinAge(CompanyID company, GroupID id_g, VehicleType type)
 {
-	uint count = 0;
-
-	if (const Group *g = Group::GetIfValid(id_g); g != nullptr) {
-		for (const GroupID &childgroup : g->children) {
-			count += GetGroupNumVehicleMinAge(company, childgroup, type);
-		}
-	}
-
-	return count + GroupStatistics::Get(company, id_g, type).num_vehicle_min_age;
+	/* The sum over the sub-groups is in Rust: rust/openrttd/src/command/group.rs. */
+	auto stat = [](void *ctx, uint16_t id) -> int64_t {
+		const GroupStatContext *x = static_cast<const GroupStatContext *>(ctx);
+		return GroupStatistics::Get(x->company, GroupID{id}, x->type).num_vehicle_min_age;
+	};
+	return static_cast<uint>(GroupSum(company, id_g, type, EngineID::Invalid(), stat));
 }
 
 /**
@@ -898,15 +940,12 @@ uint GetGroupNumVehicleMinAge(CompanyID company, GroupID id_g, VehicleType type)
  */
 Money GetGroupProfitLastYearMinAge(CompanyID company, GroupID id_g, VehicleType type)
 {
-	Money sum = 0;
-
-	if (const Group *g = Group::GetIfValid(id_g); g != nullptr) {
-		for (const GroupID &childgroup : g->children) {
-			sum += GetGroupProfitLastYearMinAge(company, childgroup, type);
-		}
-	}
-
-	return sum + GroupStatistics::Get(company, id_g, type).profit_last_year_min_age;
+	/* The sum over the sub-groups is in Rust: rust/openrttd/src/command/group.rs. */
+	auto stat = [](void *ctx, uint16_t id) -> int64_t {
+		const GroupStatContext *x = static_cast<const GroupStatContext *>(ctx);
+		return GroupStatistics::Get(x->company, GroupID{id}, x->type).profit_last_year_min_age.base();
+	};
+	return Money(GroupSum(company, id_g, type, EngineID::Invalid(), stat));
 }
 
 void RemoveAllGroupsForCompany(const CompanyID company)
@@ -925,12 +964,7 @@ void RemoveAllGroupsForCompany(const CompanyID company)
  */
 bool GroupIsInGroup(GroupID search, GroupID group)
 {
-	if (!Group::IsValidID(search)) return search == group;
-
-	do {
-		if (search == group) return true;
-		search = Group::Get(search)->parent;
-	} while (search != GroupID::Invalid());
-
-	return false;
+	/* In Rust: rust/openrttd/src/command/group.rs. */
+	RttdGroupHost host = MakeGroupHost(nullptr, nullptr);
+	return rttd_group_is_in_group(search.base(), group.base(), &host);
 }

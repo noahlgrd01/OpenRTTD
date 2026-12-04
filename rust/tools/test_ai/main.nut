@@ -1247,6 +1247,32 @@ function TestAI::VehicleExercises()
 	}
 }
 
+/** Exercise the group commands: hierarchy, vehicles, statistics, liveries and flags. */
+function TestAI::GroupExercises()
+{
+	local bus = null;
+	foreach (line in lines) if (bus == null && line.kind == "bus" && line.vehicles.len() > 1) bus = line;
+	local g1 = AIGroup.CreateGroup(AIVehicle.VT_ROAD, AIGroup.GROUP_INVALID);
+	local g2 = AIGroup.CreateGroup(AIVehicle.VT_ROAD, g1);
+	local g3 = AIGroup.CreateGroup(AIVehicle.VT_ROAD, g2);
+	local ga = AIGroup.CreateGroup(AIVehicle.VT_AIR, AIGroup.GROUP_INVALID);
+	Log("group: created " + AIGroup.IsValidGroup(g1) + " " + AIGroup.IsValidGroup(g2) + " " + AIGroup.IsValidGroup(g3) + " " + AIGroup.IsValidGroup(ga));
+	Log("group: air under road " + AIGroup.IsValidGroup(AIGroup.CreateGroup(AIVehicle.VT_AIR, g1)) + " " + AIError.GetLastErrorString());
+	Log("group: recursion " + AIGroup.SetParent(g1, g3) + " " + AIError.GetLastErrorString());
+	Log("group: self " + AIGroup.SetParent(g1, g1) + " " + AIError.GetLastErrorString());
+	Log("group: other type " + AIGroup.SetParent(g1, ga) + " " + AIError.GetLastErrorString());
+	Log("group: move up " + AIGroup.SetParent(g3, g1) + " same " + AIGroup.SetParent(g3, g1) + " parent " + AIGroup.GetParent(g3));
+	Log("group: name " + AIGroup.SetName(g1, "Buses") + " " + AIGroup.GetName(g1));
+	if (bus != null) {
+		Log("group: move " + AIGroup.MoveVehicle(g2, bus.vehicles[0]) + " " + AIGroup.MoveVehicle(g3, bus.vehicles[1]) + " wrong type " + AIGroup.MoveVehicle(ga, bus.vehicles[0]) + " " + AIError.GetLastErrorString());
+		Log("group: vehicles " + AIGroup.GetNumVehicles(g1, AIVehicle.VT_ROAD) + " " + AIGroup.GetNumVehicles(g2, AIVehicle.VT_ROAD) + " engines " + AIGroup.GetNumEngines(g1, bus.engine) + " " + AIGroup.GetNumEngines(AIGroup.GROUP_ALL, bus.engine) + " usage " + AIGroup.GetCurrentUsage(g1));
+	}
+	Log("group: protection " + AIGroup.EnableAutoReplaceProtection(g1, true) + " " + AIGroup.GetAutoReplaceProtection(g2));
+	Log("group: colours " + AIGroup.SetPrimaryColour(g2, AICompany.COLOUR_RED) + " " + AIGroup.SetSecondaryColour(g3, AICompany.COLOUR_INVALID) + " " + AIGroup.GetPrimaryColour(g2));
+	Log("group: wagon removal " + AIGroup.EnableWagonRemoval(true) + " " + AIGroup.HasWagonRemoval());
+	Log("group: delete " + AIGroup.DeleteGroup(g1) + " " + AIGroup.IsValidGroup(g3) + " " + AIGroup.DeleteGroup(ga));
+}
+
 function TestAI::TownAction(town, n)
 {
 	if (town == null) return;
@@ -1310,6 +1336,7 @@ function TestAI::Start()
 		if (round == 5) TreeExercises(first);
 		if (round == 5) RoadConvertExercises(first);
 		if (round == 6) VehicleExercises();
+		if (round == 6) GroupExercises();
 		TownAction(round % 2 == 0 ? first : second, round);
 		foreach (line in lines) {
 			if (line.vehicles.len() < line.max && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);

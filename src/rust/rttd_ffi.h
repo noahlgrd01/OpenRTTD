@@ -2307,4 +2307,44 @@ extern "C" {
 	bool rttd_valid_link(uint8_t link_type, uint32_t target, bool exists);
 }
 
+/** What the group checks need to know of a group (command::group::GroupView). */
+struct RttdGroupView {
+	bool valid;
+	uint8_t owner;
+	uint8_t vtype;
+	uint16_t parent;
+};
+/** The C++ group pool and statistics (command::group::GroupHost). */
+struct RttdGroupHost {
+	void *ctx;
+	RttdGroupView (*group)(uint16_t id);
+	uint32_t (*child_count)(uint16_t id);
+	uint16_t (*child)(uint16_t id, uint32_t i);
+	int64_t (*stat)(void *ctx, uint16_t id);
+};
+/** The parameters of altering a group (command::group::AlterGroup). */
+struct RttdAlterGroup {
+	uint8_t mode;
+	uint16_t group;
+	uint16_t parent;
+	uint8_t company;
+	uint32_t name_chars;
+	bool unchanged;
+};
+/** A vehicle to add to a group (command::group::GroupVehicle). */
+struct RttdGroupVehicle {
+	uint8_t owner;
+	bool primary;
+};
+extern "C" {
+	bool rttd_group_is_in_group(uint16_t search, uint16_t group, const RttdGroupHost *h);
+	int64_t rttd_group_sum(uint16_t id, const RttdGroupHost *h);
+	RttdCmdResult rttd_create_group_checks(bool vtype_ok, bool can_allocate, const RttdGroupView *parent, uint8_t vtype, uint8_t company);
+	RttdCmdResult rttd_alter_group_checks(RttdAlterGroup *p, const RttdGroupHost *h);
+	RttdCmdResult rttd_add_vehicle_group_checks(uint16_t group, const RttdGroupVehicle *vehicles, uint32_t count, uint8_t vtype, uint8_t company, const RttdGroupHost *h);
+	bool rttd_group_id_valid(uint16_t group, bool exists);
+	bool rttd_group_livery_valid(uint8_t colour);
+	bool rttd_group_flag_valid(uint8_t flag);
+}
+
 #endif /* RTTD_FFI_H */
