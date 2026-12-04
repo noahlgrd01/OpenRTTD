@@ -75,7 +75,7 @@ fn axis_to_road_bits(axis: u8) -> u8 {
 
 impl MapState {
     /// `IsNormalRoadTile`, with the road and tram bits.
-    fn normal_road_bits(&self, t: TileIndex) -> Option<(u8, u8)> {
+    pub(crate) fn normal_road_bits(&self, t: TileIndex) -> Option<(u8, u8)> {
         (self.is_tile_type(t, TileType::Road) && self.road_tile_type(t) == 0).then(|| (self.road_bits(t, 0), self.road_bits(t, 1)))
     }
 }

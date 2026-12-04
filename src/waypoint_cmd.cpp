@@ -454,38 +454,37 @@ CommandCost CmdBuildRoadWaypoint(DoCommandFlags flags, TileIndex start_tile, Axi
 
 		wp->UpdateVirtCoord();
 
-		/* Check every tile in the area. */
-		for (TileIndex cur_tile : roadstop_area) {
-			/* Get existing road types and owners before any tile clearing */
-			RoadType road_rt = MayHaveRoad(cur_tile) ? GetRoadType(cur_tile, RoadTramType::Road) : INVALID_ROADTYPE;
-			RoadType tram_rt = MayHaveRoad(cur_tile) ? GetRoadType(cur_tile, RoadTramType::Tram) : INVALID_ROADTYPE;
-			Owner road_owner = road_rt != INVALID_ROADTYPE ? GetRoadOwner(cur_tile, RoadTramType::Road) : _current_company;
-			Owner tram_owner = tram_rt != INVALID_ROADTYPE ? GetRoadOwner(cur_tile, RoadTramType::Tram) : _current_company;
+		/* Check every tile in the area; in Rust: rust/openrttd/src/command/station_build.rs. */
+		struct BuildContext {
+			Waypoint *wp;
+			DoCommandFlags flags;
+			uint8_t specindex;
+			const RoadStopSpec *roadstopspec;
+			Axis axis;
+		} ctx{wp, flags, *specindex, roadstopspec, axis};
+		std::vector<uint32_t> tiles;
+		for (TileIndex cur_tile : roadstop_area) tiles.push_back(cur_tile.base());
+		RttdRoadWaypointBuildHost host{
+			&ctx,
+			[](void *x, uint32_t tile) {
+				BuildContext *b = static_cast<BuildContext *>(x);
+				RemoveRoadWaypointStop(TileIndex{tile}, b->flags, b->specindex);
+			},
+			[](void *x, uint32_t tile) { static_cast<BuildContext *>(x)->wp->road_waypoint_area.Add(TileIndex{tile}); },
+			[](uint8_t rt, uint8_t owner, int32_t count) { UpdateCompanyRoadInfrastructure(static_cast<RoadType>(rt), Owner{owner}, count); },
+			[](void *x, uint32_t t, uint8_t road_owner, uint8_t tram_owner, uint8_t road_rt, uint8_t tram_rt) {
+				BuildContext *b = static_cast<BuildContext *>(x);
+				TileIndex cur_tile{t};
+				MakeDriveThroughRoadStop(cur_tile, b->wp->owner, Owner{road_owner}, Owner{tram_owner}, b->wp->index, StationType::RoadWaypoint, static_cast<RoadType>(road_rt), static_cast<RoadType>(tram_rt), b->axis);
+				SetCustomRoadStopSpecIndex(cur_tile, b->specindex);
+				if (b->roadstopspec != nullptr) b->wp->SetRoadStopRandomBits(cur_tile, 0);
 
-			if (IsRoadWaypointTile(cur_tile)) {
-				RemoveRoadWaypointStop(cur_tile, flags, *specindex);
-			}
+				Company::Get(b->wp->owner)->infrastructure.station++;
 
-			wp->road_waypoint_area.Add(cur_tile);
-
-			/* Update company infrastructure counts. If the current tile is a normal road tile, remove the old
-			 * bits first. */
-			if (IsNormalRoadTile(cur_tile)) {
-				UpdateCompanyRoadInfrastructure(road_rt, road_owner, -static_cast<int>(GetRoadBits(cur_tile, RoadTramType::Road).Count()));
-				UpdateCompanyRoadInfrastructure(tram_rt, tram_owner, -static_cast<int>(GetRoadBits(cur_tile, RoadTramType::Tram).Count()));
-			}
-
-			UpdateCompanyRoadInfrastructure(road_rt, road_owner, ROAD_STOP_TRACKBIT_FACTOR);
-			UpdateCompanyRoadInfrastructure(tram_rt, tram_owner, ROAD_STOP_TRACKBIT_FACTOR);
-
-			MakeDriveThroughRoadStop(cur_tile, wp->owner, road_owner, tram_owner, wp->index, StationType::RoadWaypoint, road_rt, tram_rt, axis);
-			SetCustomRoadStopSpecIndex(cur_tile, *specindex);
-			if (roadstopspec != nullptr) wp->SetRoadStopRandomBits(cur_tile, 0);
-
-			Company::Get(wp->owner)->infrastructure.station++;
-
-			MarkTileDirtyByTile(cur_tile);
-		}
+				MarkTileDirtyByTile(cur_tile);
+			},
+		};
+		rttd_build_road_waypoint_tiles(tiles.data(), static_cast<uint32_t>(tiles.size()), _current_company.base(), &host);
 		DirtyCompanyInfrastructureWindows(wp->owner);
 	}
 	return cost;

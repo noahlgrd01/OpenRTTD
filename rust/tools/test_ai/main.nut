@@ -1383,6 +1383,38 @@ function TestAI::Start()
 		if (round == 6) VehicleExercises();
 		if (round == 6) GroupExercises();
 		if (round == 6) ReplaceExercises();
+		/* Road waypoints on straight roads of the biggest town (a sign text which builds road waypoints with a
+		 * temporary script patch; plain signs otherwise). */
+		if (round == 7) {
+			local dx = AIMap.GetTileIndex(1, 0), dy = AIMap.GetTileIndex(0, 1), n = 0;
+			foreach (t, _ in TilesAround(first, 10)) {
+				if (!AIRoad.IsRoadTile(t) || AIRoad.IsRoadStationTile(t) || AIRoad.IsDriveThroughRoadStationTile(t)) continue;
+				local x = AIRoad.AreRoadTilesConnected(t, t + dx) && AIRoad.AreRoadTilesConnected(t, t - dx) && !AIRoad.IsRoadTile(t + dy) && !AIRoad.IsRoadTile(t - dy);
+				local y = AIRoad.AreRoadTilesConnected(t, t + dy) && AIRoad.AreRoadTilesConnected(t, t - dy) && !AIRoad.IsRoadTile(t + dx) && !AIRoad.IsRoadTile(t - dx);
+				if (!x && !y) continue;
+				local a = x ? "X" : "Y";
+				foreach (text in ["RWP" + a + "1N", "RWP" + a + "1J", "RWP" + a + "2N"]) {
+					local sign = AISign.BuildSign(t, text);
+					/* With the patch, the result is the one of the waypoint command. */
+					Log("road waypoint " + t + " " + text + " " + (typeof(sign) == "bool" ? sign : AISign.IsValidSign(sign)) + " " + AIError.GetLastErrorString());
+					if (typeof(sign) != "bool" && AISign.IsValidSign(sign)) AISign.RemoveSign(sign);
+				}
+				if (++n == 4) break;
+			}
+		}
+		/* Heliports around the biggest town until its authority refuses more airports. */
+		if (round == 7) {
+			local built = 0, tries = 0;
+			foreach (t, _ in TilesAround(first, 20)) {
+				if (!AITile.IsBuildableRectangle(t, 1, 1)) continue;
+				if (++tries > 40) break;
+				if (AIAirport.BuildAirport(t, AIAirport.AT_HELIPORT, AIStation.STATION_NEW)) { built++; continue; }
+				local err = AIError.GetLastErrorString();
+				if (err != "ERR_STATION_TOO_CLOSE_TO_ANOTHER_STATION" && err != "ERR_LOCAL_AUTHORITY_REFUSES") continue;
+				Log("heliport " + t + " refused: " + err + " after " + built);
+				if (err == "ERR_LOCAL_AUTHORITY_REFUSES") break;
+			}
+		}
 		/* Build the rail stations again over themselves, with trains in them. */
 		if (round >= 7) foreach (line in lines) if (line.kind == "rail") {
 			foreach (t in [line.a, line.b]) Log("rail station rebuilt " + AIRail.BuildRailStation(t, AIRail.RAILTRACK_NE_SW, 2, 3, AIStation.GetStationID(t)) + " " + AIError.GetLastErrorString());

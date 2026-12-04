@@ -700,8 +700,13 @@ static void HandleBankruptcyTakeover(Company *c)
 	RttdBankruptcy state{c->bankrupt_timeout, c->bankrupt_asked.base(), CompanyMask{}.Set().base()};
 	uint8_t asked = rttd_bankruptcy_takeover(&state, candidates.data(), static_cast<uint32_t>(candidates.size()));
 	c->bankrupt_timeout = state.timeout;
-	for (CompanyID i = CompanyID::Begin(); i < MAX_COMPANIES; ++i) {
-		if (HasBit(state.asked, i.base())) c->bankrupt_asked.Set(i);
+	if (state.asked == state.all) {
+		/* Everyone was asked: all bits of the mask, as CompanyMask::Set() does. */
+		c->bankrupt_asked.Set();
+	} else {
+		for (CompanyID i = CompanyID::Begin(); i < MAX_COMPANIES; ++i) {
+			if (HasBit(state.asked, i.base())) c->bankrupt_asked.Set(i);
+		}
 	}
 	if (asked == 0xFF) return;
 	Company *best = Company::Get(CompanyID{asked});

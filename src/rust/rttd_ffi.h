@@ -2498,4 +2498,35 @@ extern "C" {
 	void rttd_extend_platform_reservations(uint32_t tile, uint8_t axis, uint8_t numtracks);
 }
 
+/** The C++ part of finding the town nearest to an airport (command::station_build::NearestTownHost). */
+struct RttdNearestTownHost {
+	void *ctx;
+	bool (*closest_town)(void *ctx, uint32_t tile, uint32_t threshold, uint16_t *town, uint32_t *dist);
+};
+/** The C++ parts of building the tiles of an airport (command::station_build::AirportBuildHost). */
+struct RttdAirportBuildHost {
+	void *ctx;
+	uint8_t (*random_bits)();
+	void (*add_tile)(void *ctx, uint32_t tile, uint8_t gfx);
+	void (*trigger)(void *ctx, uint32_t tile);
+};
+extern "C" {
+	uint8_t rttd_airport_noise_for_distance(uint8_t noise_level, uint32_t distance, uint8_t town_council_tolerance);
+	uint16_t rttd_airport_nearest_town(const uint32_t *tiles, uint32_t count, uint32_t tile, uint32_t width, uint32_t height, uint32_t *mindist, const RttdNearestTownHost *h);
+	uint8_t rttd_airport_authority(bool noise_setting, uint32_t noise_reached, uint32_t new_noise, uint32_t max_noise, bool permissive, void *ctx, uint32_t (*count_airports)(void *ctx));
+	void rttd_build_airport_tiles(const uint32_t *tiles, const uint8_t *gfx, uint32_t count, uint8_t owner, uint16_t station, const RttdAirportBuildHost *h);
+}
+
+/** The C++ parts of building the tiles of a road waypoint (command::station_build::RoadWaypointBuildHost). */
+struct RttdRoadWaypointBuildHost {
+	void *ctx;
+	void (*remove_stop)(void *ctx, uint32_t tile);
+	void (*add_tile)(void *ctx, uint32_t tile);
+	void (*road_infrastructure)(uint8_t rt, uint8_t owner, int32_t count);
+	void (*make_stop)(void *ctx, uint32_t tile, uint8_t road_owner, uint8_t tram_owner, uint8_t road_rt, uint8_t tram_rt);
+};
+extern "C" {
+	void rttd_build_road_waypoint_tiles(const uint32_t *tiles, uint32_t count, uint8_t company, const RttdRoadWaypointBuildHost *h);
+}
+
 #endif /* RTTD_FFI_H */

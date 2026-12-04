@@ -2321,23 +2321,8 @@ CommandCost CmdRemoveFromRoadWaypoint(DoCommandFlags flags, TileIndex start, Til
  */
 uint8_t GetAirportNoiseLevelForDistance(const AirportSpec *as, uint distance)
 {
-	/* 0 cannot be accounted, and 1 is the lowest that can be reduced from town.
-	 * So no need to go any further*/
-	if (as->noise_level < 2) return as->noise_level;
-
-	/* The steps for measuring noise reduction are based on the "magical" (and arbitrary) 8 base distance
-	 * adding the town_council_tolerance 4 times, as a way to graduate, depending of the tolerance.
-	 * Basically, it says that the less tolerant a town is, the bigger the distance before
-	 * an actual decrease can be granted */
-	uint8_t town_tolerance_distance = 8 + (_settings_game.difficulty.town_council_tolerance * 4);
-
-	/* now, we want to have the distance segmented using the distance judged bareable by town
-	 * This will give us the coefficient of reduction the distance provides. */
-	uint noise_reduction = distance / town_tolerance_distance;
-
-	/* If the noise reduction equals the airport noise itself, don't give it for free.
-	 * Otherwise, simply reduce the airport's level. */
-	return noise_reduction >= as->noise_level ? 1 : as->noise_level - noise_reduction;
+	/* In Rust: rust/openrttd/src/command/station_build.rs. */
+	return rttd_airport_noise_for_distance(as->noise_level, distance, _settings_game.difficulty.town_council_tolerance);
 }
 
 /**
@@ -2354,37 +2339,24 @@ Town *AirportGetNearestTown(const AirportSpec *as, Direction rotation, TileIndex
 {
 	assert(Town::GetNumItems() > 0);
 
-	Town *nearest = nullptr;
-
 	auto width = as->size_x;
 	auto height = as->size_y;
 	if (rotation == Direction::E || rotation == Direction::W) std::swap(width, height);
 
-	uint perimeter_min_x = TileX(tile);
-	uint perimeter_min_y = TileY(tile);
-	uint perimeter_max_x = perimeter_min_x + width - 1;
-	uint perimeter_max_y = perimeter_min_y + height - 1;
-
-	mindist = UINT_MAX - 1; // prevent overflow
-
-	for (; *iter != INVALID_TILE; ++iter) {
-		TileIndex cur_tile = *iter;
-		assert(IsInsideBS(TileX(cur_tile), perimeter_min_x, width));
-		assert(IsInsideBS(TileY(cur_tile), perimeter_min_y, height));
-		if (TileX(cur_tile) == perimeter_min_x || TileX(cur_tile) == perimeter_max_x || TileY(cur_tile) == perimeter_min_y || TileY(cur_tile) == perimeter_max_y) {
-			Town *t = CalcClosestTownFromTile(cur_tile, mindist + 1);
-			if (t == nullptr) continue;
-
-			uint dist = DistanceManhattan(t->xy, cur_tile);
-			if (dist == mindist && t->index < nearest->index) nearest = t;
-			if (dist < mindist) {
-				nearest = t;
-				mindist = dist;
-			}
-		}
-	}
-
-	return nearest;
+	/* In Rust: rust/openrttd/src/command/station_build.rs. */
+	std::vector<uint32_t> tiles;
+	for (; *iter != INVALID_TILE; ++iter) tiles.push_back((*iter).base());
+	RttdNearestTownHost host{nullptr, [](void *, uint32_t t, uint32_t threshold, uint16_t *town, uint32_t *dist) {
+		Town *nearest = CalcClosestTownFromTile(TileIndex{t}, threshold);
+		if (nearest == nullptr) return false;
+		*town = nearest->index.base();
+		*dist = DistanceManhattan(nearest->xy, TileIndex{t});
+		return true;
+	}};
+	uint32_t dist;
+	uint16_t nearest = rttd_airport_nearest_town(tiles.data(), static_cast<uint32_t>(tiles.size()), tile.base(), width, height, &dist, &host);
+	mindist = dist;
+	return Town::GetIfValid(TownID{nearest});
 }
 
 /**
@@ -2463,22 +2435,28 @@ CommandCost CmdBuildAirport(DoCommandFlags flags, TileIndex tile, uint8_t airpor
 	StringID authority_refuse_message = STR_NULL;
 	Town *authority_refuse_town = nullptr;
 
-	if (_settings_game.economy.station_noise_level) {
-		/* do not allow to build a new airport if this raise the town noise over the maximum allowed by town */
-		if ((nearest->noise_reached + newnoise_level) > nearest->MaxTownNoise()) {
-			authority_refuse_message = STR_ERROR_LOCAL_AUTHORITY_REFUSES_NOISE;
-			authority_refuse_town = nearest;
-		}
-	} else if (_settings_game.difficulty.town_council_tolerance != TOWN_COUNCIL_PERMISSIVE) {
-		Town *t = ClosestTownFromTile(tile, UINT_MAX);
+	/* The decision is in Rust: rust/openrttd/src/command/station_build.rs. */
+	struct AuthorityContext {
+		TileIndex tile;
+		Town *town;
+	} actx{tile, nullptr};
+	bool noise_setting = _settings_game.economy.station_noise_level;
+	uint8_t refusal = rttd_airport_authority(noise_setting, noise_setting ? nearest->noise_reached : 0, newnoise_level, noise_setting ? nearest->MaxTownNoise() : 0,
+			_settings_game.difficulty.town_council_tolerance == TOWN_COUNCIL_PERMISSIVE, &actx, [](void *c) -> uint32_t {
+		AuthorityContext *x = static_cast<AuthorityContext *>(c);
+		x->town = ClosestTownFromTile(x->tile, UINT_MAX);
 		uint num = 0;
 		for (const Station *st : Station::Iterate()) {
-			if (st->town == t && st->facilities.Test(StationFacility::Airport) && st->airport.type != AT_OILRIG) num++;
+			if (st->town == x->town && st->facilities.Test(StationFacility::Airport) && st->airport.type != AT_OILRIG) num++;
 		}
-		if (num >= 2) {
-			authority_refuse_message = STR_ERROR_LOCAL_AUTHORITY_REFUSES_AIRPORT;
-			authority_refuse_town = t;
-		}
+		return num;
+	});
+	if (refusal == 1) {
+		authority_refuse_message = STR_ERROR_LOCAL_AUTHORITY_REFUSES_NOISE;
+		authority_refuse_town = nearest;
+	} else if (refusal == 2) {
+		authority_refuse_message = STR_ERROR_LOCAL_AUTHORITY_REFUSES_AIRPORT;
+		authority_refuse_town = actx.town;
 	}
 
 	if (authority_refuse_message != STR_NULL) {
@@ -2515,20 +2493,24 @@ CommandCost CmdBuildAirport(DoCommandFlags flags, TileIndex tile, uint8_t airpor
 
 		st->spread.Add(airport_area);
 
+		/* The tiles are built in Rust: rust/openrttd/src/command/station_build.rs. */
+		std::vector<uint32_t> tiles;
+		std::vector<uint8_t> gfxs;
 		for (AirportTileTableIterator iter{as->layouts[layout].tiles, tile, false}; *iter != INVALID_TILE; ++iter) {
-			StationGfx gfx = static_cast<StationGfx>(iter.GetAirportGfx());
-
-			MakeAirport(*iter, st->owner, st->index, gfx, WaterClass::Invalid);
-			SetStationTileRandomBits(*iter, GB(Random(), 0, 4));
-			st->airport.Add(*iter);
-
-			if (AirportTileSpec::Get(GetTranslatedAirportTileID(gfx))->animation.status != AnimationStatus::NoAnimation) AddAnimatedTile(*iter);
+			tiles.push_back((*iter).base());
+			gfxs.push_back(static_cast<uint8_t>(iter.GetAirportGfx()));
 		}
-
-		/* Only call the animation trigger after all tiles have been built */
-		for (AirportTileTableIterator iter{as->layouts[layout].tiles, tile, false}; *iter != INVALID_TILE; ++iter) {
-			TriggerAirportTileAnimation(st, *iter, AirportAnimationTrigger::Built);
-		}
+		RttdAirportBuildHost host{
+			st,
+			[]() -> uint8_t { return GB(Random(), 0, 4); },
+			[](void *x, uint32_t t, uint8_t gfx) {
+				static_cast<Station *>(x)->airport.Add(TileIndex{t});
+				if (AirportTileSpec::Get(GetTranslatedAirportTileID(static_cast<StationGfx>(gfx)))->animation.status != AnimationStatus::NoAnimation) AddAnimatedTile(TileIndex{t});
+			},
+			/* Only call the animation trigger after all tiles have been built */
+			[](void *x, uint32_t t) { TriggerAirportTileAnimation(static_cast<Station *>(x), TileIndex{t}, AirportAnimationTrigger::Built); },
+		};
+		rttd_build_airport_tiles(tiles.data(), gfxs.data(), static_cast<uint32_t>(tiles.size()), st->owner.base(), st->index.base(), &host);
 
 		UpdateAirplanesOnNewStation(st);
 
