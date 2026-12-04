@@ -1937,17 +1937,6 @@ static CommandCost TerraformTile_Road(TileIndex tile, DoCommandFlags flags, int 
 }
 
 /**
- * Checks the tile and returns whether the current player is allowed to convert the roadtype to another roadtype without taking ownership
- * @param owner the tile owner.
- * @param rtt Road/tram type.
- * @return whether the road is convertible
- */
-static bool CanConvertUnownedRoadType(Owner owner, RoadTramType rtt)
-{
-	return (owner == OWNER_NONE || (owner == OWNER_TOWN && rtt == RoadTramType::Road));
-}
-
-/**
  * Convert the ownership of the RoadType of the tile if applicable
  * @param tile the tile of which convert ownership
  * @param num_pieces the count of the roadbits to assign to the new owner
@@ -1998,104 +1987,76 @@ CommandCost CmdConvertRoad(DoCommandFlags flags, TileIndex tile, TileIndex area_
 	if (!ValParamRoadType(to_type)) return CMD_ERROR;
 	if (area_start >= Map::Size()) return CMD_ERROR;
 
-	RoadVehicleList affected_rvs;
 	RoadTramType rtt = GetRoadTramType(to_type);
 
-	CommandCost cost(ExpensesType::Construction);
-	CommandCost error = CommandCost((rtt == RoadTramType::Tram) ? STR_ERROR_NO_SUITABLE_TRAMWAY : STR_ERROR_NO_SUITABLE_ROAD); // by default, there is no road to convert.
-	bool found_convertible_road = false; // whether we actually did convert any road/tram (see bug #7633)
+	/* Which tiles are converted is decided in Rust: rust/openrttd/src/command/road_convert.rs. */
+	struct ConvertRoadContext {
+		RoadType to_type;
+		RoadTramType rtt;
+		CommandCost error; ///< The error of the last tile which could not be converted.
+		RoadVehicleList affected_rvs;
+	} ctx{to_type, rtt, CommandCost((rtt == RoadTramType::Tram) ? STR_ERROR_NO_SUITABLE_TRAMWAY : STR_ERROR_NO_SUITABLE_ROAD), {}}; // by default, there is no road to convert.
 
-	auto tilearea = CreateOrthoDiagonalArea(area_end, area_start, diagonal);
-	for (TileIndex cur_tile : tilearea) {
-		/* Is road present on tile? */
-		if (!MayHaveRoad(cur_tile)) continue;
-
-		/* Converting to the same subtype? */
-		RoadType from_type = GetRoadType(cur_tile, rtt);
-		if (from_type == INVALID_ROADTYPE || from_type == to_type) continue;
-
-		/* Check if there is any infrastructure on tile */
-		TileType tt = GetTileType(cur_tile);
-		switch (tt) {
-			case TileType::Station:
-				if (!IsAnyRoadStop(cur_tile)) continue;
-				break;
-			case TileType::Road:
-				if (IsLevelCrossing(cur_tile) && RoadNoLevelCrossing(to_type)) {
-					error.MakeError(STR_ERROR_CROSSING_DISALLOWED_ROAD);
-					continue;
-				}
-				break;
-			case TileType::TunnelBridge:
-				if (GetTunnelBridgeTransportType(cur_tile) != TransportType::Road) continue;
-				break;
-			default: continue;
-		}
-
-		/* Trying to convert other's road */
-		Owner owner = GetRoadOwner(cur_tile, rtt);
-		if (!CanConvertUnownedRoadType(owner, rtt)) {
-			CommandCost ret = CheckOwnership(owner, cur_tile);
-			if (ret.Failed()) {
-				error = std::move(ret);
-				continue;
+	std::vector<uint32_t> tiles;
+	for (TileIndex cur_tile : CreateOrthoDiagonalArea(area_end, area_start, diagonal)) tiles.push_back(cur_tile.base());
+	RttdConvertRoad params{tiles.data(), static_cast<uint32_t>(tiles.size()), to_type, rtt == RoadTramType::Tram, RoadNoLevelCrossing(to_type),
+			flags.Test(DoCommandFlag::Execute)};
+	RttdConvertRoadHost host{
+		&ctx,
+		[](uint8_t from, uint8_t to) { return HasPowerOnRoad(static_cast<RoadType>(from), static_cast<RoadType>(to)); },
+		[](uint8_t from, uint8_t to) { return RoadConvertCost(static_cast<RoadType>(from), static_cast<RoadType>(to)).base(); },
+		[](void *ctx) { static_cast<ConvertRoadContext *>(ctx)->error.MakeError(STR_ERROR_CROSSING_DISALLOWED_ROAD); },
+		[](void *ctx, uint8_t owner, uint32_t t) {
+			CommandCost ret = CheckOwnership(Owner{owner}, TileIndex{t});
+			if (ret.Succeeded()) return true;
+			static_cast<ConvertRoadContext *>(ctx)->error = std::move(ret);
+			return false;
+		},
+		[](void *ctx, uint32_t t, bool tunnel_bridge) {
+			Town *town = ClosestTownFromTile(TileIndex{t}, _settings_game.economy.dist_local_authority);
+			CommandCost ret = CheckforTownRating({}, town, tunnel_bridge ? TownRatingCheckType::TunnelBridgeRemove : TownRatingCheckType::RoadRemove);
+			if (ret.Succeeded()) return true;
+			static_cast<ConvertRoadContext *>(ctx)->error = std::move(ret);
+			return false;
+		},
+		[](void *ctx, uint32_t t) {
+			CommandCost ret = EnsureNoVehicleOnGround(TileIndex{t});
+			if (ret.Succeeded()) return true;
+			static_cast<ConvertRoadContext *>(ctx)->error = std::move(ret);
+			return false;
+		},
+		[](void *ctx, uint32_t t, uint32_t end) {
+			CommandCost ret = TunnelBridgeIsFree(TileIndex{t}, TileIndex{end});
+			if (ret.Succeeded()) return true;
+			static_cast<ConvertRoadContext *>(ctx)->error = std::move(ret);
+			return false;
+		},
+		[](void *ctx, uint32_t t) {
+			CommandCost &error = static_cast<ConvertRoadContext *>(ctx)->error;
+			error.MakeError(STR_ERROR_OWNED_BY);
+			if (IsLocalCompany()) {
+				auto params = GetParamsForOwnedBy(OWNER_TOWN, TileIndex{t});
+				error.SetEncodedMessage(GetEncodedStringWithArgs(STR_ERROR_OWNED_BY, params));
 			}
-		}
-
-		/* Base the ability to replace town roads and bridges on the town's
-		 * acceptance of destructive actions. */
-		if (owner == OWNER_TOWN) {
-			Town *t = ClosestTownFromTile(cur_tile, _settings_game.economy.dist_local_authority);
-			CommandCost ret = CheckforTownRating({}, t, tt == TileType::TunnelBridge ? TownRatingCheckType::TunnelBridgeRemove : TownRatingCheckType::RoadRemove);
-			if (ret.Failed()) {
-				error = std::move(ret);
-				continue;
-			}
-		}
-
-		/* Vehicle on the tile when not converting normal <-> powered
-		 * Tunnels and bridges have special check later */
-		if (tt != TileType::TunnelBridge) {
-			if (!HasPowerOnRoad(from_type, to_type)) {
-				CommandCost ret = EnsureNoVehicleOnGround(cur_tile);
-				if (ret.Failed()) {
-					error = std::move(ret);
-					continue;
-				}
-
-				if (rtt == RoadTramType::Road && owner == OWNER_TOWN) {
-					error.MakeError(STR_ERROR_OWNED_BY);
-					if (IsLocalCompany()) {
-						auto params = GetParamsForOwnedBy(OWNER_TOWN, cur_tile);
-						error.SetEncodedMessage(GetEncodedStringWithArgs(STR_ERROR_OWNED_BY, params));
-					}
-					continue;
-				}
-			}
-
-			uint num_pieces = GetAnyRoadBits(cur_tile, rtt).Count();
-			if (tt == TileType::Station && IsBayRoadStopTile(cur_tile)) {
-				num_pieces *= ROAD_STOP_TRACKBIT_FACTOR;
-			} else if (tt == TileType::Road && IsRoadDepot(cur_tile)) {
-				num_pieces *= ROAD_DEPOT_TRACKBIT_FACTOR;
-			}
-
-			found_convertible_road = true;
-			cost.AddCost(num_pieces * RoadConvertCost(from_type, to_type));
-
-			if (flags.Test(DoCommandFlag::Execute)) { // we can safely convert, too
+		},
+		[](void *ctx, uint32_t t, uint32_t e, uint32_t num_pieces, uint8_t o, uint8_t from) {
+			ConvertRoadContext *x = static_cast<ConvertRoadContext *>(ctx);
+			TileIndex cur_tile{t};
+			Owner owner{o};
+			RoadType from_type = static_cast<RoadType>(from);
+			if (e == UINT32_MAX) {
 				/* Call ConvertRoadTypeOwner() to update the company infrastructure counters. */
 				if (owner == _current_company) {
-					ConvertRoadTypeOwner(cur_tile, num_pieces, owner, from_type, to_type);
+					ConvertRoadTypeOwner(cur_tile, num_pieces, owner, from_type, x->to_type);
 				}
 
 				/* Perform the conversion */
-				SetRoadType(cur_tile, rtt, to_type);
+				SetRoadType(cur_tile, x->rtt, x->to_type);
 				MarkTileDirtyByTile(cur_tile);
 
 				/* update power of train on this tile */
 				for (Vehicle *v : VehiclesOnTile(cur_tile)) {
-					if (v->type == VehicleType::Road) include(affected_rvs, RoadVehicle::From(v)->First());
+					if (v->type == VehicleType::Road) include(x->affected_rvs, RoadVehicle::From(v)->First());
 				}
 
 				if (IsRoadDepotTile(cur_tile)) {
@@ -2103,77 +2064,47 @@ CommandCost CmdConvertRoad(DoCommandFlags flags, TileIndex tile, TileIndex area_
 					InvalidateWindowData(WindowClass::VehicleDepot, cur_tile);
 					InvalidateWindowData(WindowClass::BuildVehicle, cur_tile);
 				}
-			}
-		} else {
-			TileIndex endtile = GetOtherTunnelBridgeEnd(cur_tile);
-
-			/* If both ends of tunnel/bridge are in the range, do not try to convert twice -
-			 * it would cause assert because of different test and exec runs */
-			if (endtile < cur_tile) {
-				if (tilearea.Contains(endtile)) continue;
+				return;
 			}
 
-			/* When not converting rail <-> el. rail, any vehicle cannot be in tunnel/bridge */
-			if (!HasPowerOnRoad(from_type, to_type)) {
-				CommandCost ret = TunnelBridgeIsFree(cur_tile, endtile);
-				if (ret.Failed()) {
-					error = std::move(ret);
-					continue;
-				}
-
-				if (rtt == RoadTramType::Road && owner == OWNER_TOWN) {
-					error.MakeError(STR_ERROR_OWNED_BY);
-					if (IsLocalCompany()) {
-						auto params = GetParamsForOwnedBy(OWNER_TOWN, cur_tile);
-						error.SetEncodedMessage(GetEncodedStringWithArgs(STR_ERROR_OWNED_BY, params));
-					}
-					continue;
-				}
+			TileIndex endtile{e};
+			/* Update the company infrastructure counters. */
+			if (owner == _current_company) {
+				/* Each piece should be counted TUNNELBRIDGE_TRACKBIT_FACTOR times
+				 * for the infrastructure counters (cause of #8297). */
+				ConvertRoadTypeOwner(cur_tile, num_pieces * TUNNELBRIDGE_TRACKBIT_FACTOR, owner, from_type, x->to_type);
+				SetTunnelBridgeOwner(cur_tile, endtile, _current_company);
 			}
 
-			/* There are 2 pieces on *every* tile of the bridge or tunnel */
-			uint num_pieces = (GetTunnelBridgeLength(cur_tile, endtile) + 2) * 2;
-			found_convertible_road = true;
-			cost.AddCost(num_pieces * RoadConvertCost(from_type, to_type));
+			/* Perform the conversion */
+			SetRoadType(cur_tile, x->rtt, x->to_type);
+			SetRoadType(endtile, x->rtt, x->to_type);
 
-			if (flags.Test(DoCommandFlag::Execute)) {
-				/* Update the company infrastructure counters. */
-				if (owner == _current_company) {
-					/* Each piece should be counted TUNNELBRIDGE_TRACKBIT_FACTOR times
-					 * for the infrastructure counters (cause of #8297). */
-					ConvertRoadTypeOwner(cur_tile, num_pieces * TUNNELBRIDGE_TRACKBIT_FACTOR, owner, from_type, to_type);
-					SetTunnelBridgeOwner(cur_tile, endtile, _current_company);
-				}
-
-				/* Perform the conversion */
-				SetRoadType(cur_tile, rtt, to_type);
-				SetRoadType(endtile, rtt, to_type);
-
-				for (Vehicle *v : VehiclesOnTile(cur_tile)) {
-					if (v->type == VehicleType::Road) include(affected_rvs, RoadVehicle::From(v)->First());
-				}
-				for (Vehicle *v : VehiclesOnTile(endtile)) {
-					if (v->type == VehicleType::Road) include(affected_rvs, RoadVehicle::From(v)->First());
-				}
-
-				if (IsBridge(cur_tile)) {
-					MarkBridgeDirty(cur_tile);
-				} else {
-					MarkTileDirtyByTile(cur_tile);
-					MarkTileDirtyByTile(endtile);
-				}
+			for (Vehicle *v : VehiclesOnTile(cur_tile)) {
+				if (v->type == VehicleType::Road) include(x->affected_rvs, RoadVehicle::From(v)->First());
 			}
-		}
-	}
+			for (Vehicle *v : VehiclesOnTile(endtile)) {
+				if (v->type == VehicleType::Road) include(x->affected_rvs, RoadVehicle::From(v)->First());
+			}
+
+			if (IsBridge(cur_tile)) {
+				MarkBridgeDirty(cur_tile);
+			} else {
+				MarkTileDirtyByTile(cur_tile);
+				MarkTileDirtyByTile(endtile);
+			}
+		},
+	};
+	RttdCmdResult res = rttd_cmd_convert_road(&params, &host);
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		/* Roadtype changed, update roadvehicles as when entering different track */
-		for (RoadVehicle *v : affected_rvs) {
+		for (RoadVehicle *v : ctx.affected_rvs) {
 			v->CargoChanged();
 		}
 	}
 
-	return found_convertible_road ? cost : error;
+	return res.status == 0 ? CommandCost(ExpensesType::Construction, res.cost) : std::move(ctx.error);
 }
 
 /** @copydoc CheckBuildAboveProc */

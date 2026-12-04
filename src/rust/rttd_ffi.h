@@ -2099,4 +2099,30 @@ extern "C" {
 	RttdCmdResult rttd_clear_trees(uint32_t tile, bool rate_town, bool execute, int64_t price, const RttdClearTreesHost *h);
 }
 
+/** The C++ parts of converting road types (command::road_convert::ConvertRoadHost). */
+struct RttdConvertRoadHost {
+	void *ctx;
+	bool (*has_power)(uint8_t from, uint8_t to);
+	int64_t (*convert_cost)(uint8_t from, uint8_t to);
+	void (*crossing_disallowed)(void *ctx);
+	bool (*check_ownership)(void *ctx, uint8_t owner, uint32_t tile);
+	bool (*town_rating)(void *ctx, uint32_t tile, bool tunnel_bridge);
+	bool (*no_vehicle)(void *ctx, uint32_t tile);
+	bool (*tunnel_bridge_free)(void *ctx, uint32_t tile, uint32_t end);
+	void (*owned_by_town)(void *ctx, uint32_t tile);
+	void (*convert)(void *ctx, uint32_t tile, uint32_t end, uint32_t pieces, uint8_t owner, uint8_t from);
+};
+/** The parameters of converting road types (command::road_convert::ConvertRoad). */
+struct RttdConvertRoad {
+	const uint32_t *tiles;
+	uint32_t count;
+	uint8_t to_type;
+	bool tram;
+	bool no_level_crossing;
+	bool execute;
+};
+extern "C" {
+	RttdCmdResult rttd_cmd_convert_road(const RttdConvertRoad *p, const RttdConvertRoadHost *h);
+}
+
 #endif /* RTTD_FFI_H */

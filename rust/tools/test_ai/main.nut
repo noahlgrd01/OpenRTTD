@@ -31,6 +31,14 @@ function TestAI::PickEngine(vtype, cargo, small_planes)
 	return list.IsEmpty() ? null : list.Begin();
 }
 
+/** The first road or tram type: the default one, also with the extra types of the test NewGRF. */
+function TestAI::BaseRoadType(rtt)
+{
+	local list = AIRoadTypeList(rtt);
+	list.Sort(AIList.SORT_BY_ITEM, true);
+	return list.Begin();
+}
+
 /** Tiles around a town centre, closest first. */
 function TestAI::TilesAround(town, radius)
 {
@@ -564,7 +572,7 @@ function TestAI::RoadExercises(town)
 	 * level crossings. */
 	local trams = AIRoadTypeList(AIRoad.ROADTRAMTYPES_TRAM);
 	if (trams.IsEmpty()) { Log("no tram type"); return; }
-	AIRoad.SetCurrentRoadType(trams.Begin());
+	AIRoad.SetCurrentRoadType(BaseRoadType(AIRoad.ROADTRAMTYPES_TRAM));
 	local n = 0;
 	foreach (t, _ in TilesAround(town, 4)) {
 		if (!AIRoad.IsRoadTile(t) || n >= 6) continue;
@@ -585,7 +593,7 @@ function TestAI::RoadExercises(town)
 			RoadLog("tram over crossing " + t, AIRoad.BuildRoad(t - perp, t + perp));
 		}
 	}
-	AIRoad.SetCurrentRoadType(AIRoadTypeList(AIRoad.ROADTRAMTYPES_ROAD).Begin());
+	AIRoad.SetCurrentRoadType(BaseRoadType(AIRoad.ROADTRAMTYPES_ROAD));
 }
 
 /** Objects near a town: owned land, the headquarters moved, objects on water, a statue. */
@@ -721,6 +729,53 @@ function TestAI::TreeExercises(town)
 		if (!AIMap.IsValidTile(t)) continue;
 		RoadLog("tree area", AITile.PlantTreeRectangle(t, 20, 20));
 	}
+}
+
+/** Road and tram type conversions near a town (with the test NewGRF, which adds types): single tiles of each kind and areas, converted and back. */
+function TestAI::RoadConvertExercises(town)
+{
+	local loc = AITown.GetLocation(town);
+	local me = AICompany.ResolveCompanyID(AICompany.COMPANY_SELF);
+	foreach (rtt in [AIRoad.ROADTRAMTYPES_ROAD, AIRoad.ROADTRAMTYPES_TRAM]) {
+		local types = AIRoadTypeList(rtt);
+		local base = BaseRoadType(rtt);
+		foreach (rt, _ in types) {
+			if (rt == base) continue;
+			local kinds = {};
+			for (local y = -25; y <= 25; y++) {
+				for (local x = -25; x <= 25; x++) {
+					local t = loc + AIMap.GetTileIndex(x, y);
+					if (!AIMap.IsValidTile(t) || !AIRoad.HasRoadType(t, base)) continue;
+					local kind = AIRoad.IsRoadDepotTile(t) ? "depot" : AIRoad.IsRoadStationTile(t) ? "stop" : AIRail.IsLevelCrossingTile(t) ? "crossing" :
+							AIBridge.IsBridgeTile(t) ? "bridge" : AITunnel.IsTunnelTile(t) ? "tunnel" : AITile.GetOwner(t) == me ? "own road" : "road";
+					if (kind in kinds && kinds[kind] >= 2) continue;
+					kinds[kind] <- (kind in kinds ? kinds[kind] : 0) + 1;
+					RoadLog("convert " + kind + " to " + rt, AIRoad.ConvertRoadType(t, t, rt));
+					RoadLog("convert " + kind + " back", AIRoad.ConvertRoadType(t, t, base));
+					if (kind == "bridge" || kind == "tunnel") {
+						local e = kind == "bridge" ? AIBridge.GetOtherBridgeEnd(t) : AITunnel.GetOtherTunnelEnd(t);
+						RoadLog("convert whole " + kind + " to " + rt, AIRoad.ConvertRoadType(e, t, rt));
+						RoadLog("convert whole " + kind + " back", AIRoad.ConvertRoadType(t, e, base));
+					}
+				}
+			}
+			/* Level crossings further away, on the rail lines. */
+			local crossings = 0;
+			for (local y = -60; y <= 60 && crossings < 2; y++) {
+				for (local x = -60; x <= 60 && crossings < 2; x++) {
+					local t = loc + AIMap.GetTileIndex(x, y);
+					if (!AIMap.IsValidTile(t) || !AIRail.IsLevelCrossingTile(t) || !AIRoad.HasRoadType(t, base)) continue;
+					crossings++;
+					RoadLog("convert far crossing to " + rt, AIRoad.ConvertRoadType(t, t, rt));
+					RoadLog("convert far crossing back", AIRoad.ConvertRoadType(t, t, base));
+				}
+			}
+			RoadLog("convert area to " + rt, AIRoad.ConvertRoadType(loc - AIMap.GetTileIndex(12, 12), loc + AIMap.GetTileIndex(12, 12), rt));
+			RoadLog("convert area again", AIRoad.ConvertRoadType(loc - AIMap.GetTileIndex(12, 12), loc + AIMap.GetTileIndex(12, 12), rt));
+			RoadLog("convert area back", AIRoad.ConvertRoadType(loc - AIMap.GetTileIndex(12, 12), loc + AIMap.GetTileIndex(12, 12), base));
+		}
+	}
+	RoadLog("convert nothing", AIRoad.ConvertRoadType(loc + AIMap.GetTileIndex(40, 40), loc + AIMap.GetTileIndex(42, 42), BaseRoadType(AIRoad.ROADTRAMTYPES_ROAD)));
 }
 
 /** Canals, locks and ship depots near a town, built and demolished again. */
@@ -1106,7 +1161,7 @@ function TestAI::Start()
 {
 	AICompany.SetName("TestAI");
 	AICompany.SetLoanAmount(AICompany.GetMaxLoanAmount());
-	AIRoad.SetCurrentRoadType(AIRoadTypeList(AIRoad.ROADTRAMTYPES_ROAD).Begin());
+	AIRoad.SetCurrentRoadType(BaseRoadType(AIRoad.ROADTRAMTYPES_ROAD));
 	AIRail.SetCurrentRailType(AIRailTypeList().Begin());
 
 	local towns = AITownList();
@@ -1148,6 +1203,7 @@ function TestAI::Start()
 		if (round == 5) WaterExercises(first);
 		if (round == 5) ObjectExercises(first);
 		if (round == 5) TreeExercises(first);
+		if (round == 5) RoadConvertExercises(first);
 		TownAction(round % 2 == 0 ? first : second, round);
 		foreach (line in lines) {
 			if (line.vehicles.len() < line.max && AICompany.GetBankBalance(AICompany.COMPANY_SELF) > 20000) AddVehicle(line);

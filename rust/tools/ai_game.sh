@@ -6,7 +6,8 @@
 # must be identical. This exercises companies, stations, vehicles, orders, pathfinding and cargo.
 #
 # Usage: ai_game.sh <reference-openttd> <openrttd-openttd> [ticks] [workdir] [seed...]
-# Environment: CFG_EXTRA (extra openttd.cfg lines, e.g. "[linkgraph]\ndistribution_pax = 2" for cargodist).
+# Environment: CFG_EXTRA (extra openttd.cfg lines, e.g. "[linkgraph]\ndistribution_pax = 2" for cargodist),
+# TEST_GRF=1 (play with the test NewGRF of test_grf/make_grf.py).
 set -u
 REF=$(realpath "$1"); NEW=$(realpath "$2"); TICKS=${3:-30000}; WORK=$(realpath -m "${4:-$(mktemp -d)}")
 shift $(( $# >= 4 ? 4 : $# ))
@@ -23,6 +24,10 @@ for seed in $SEEDS; do
 		d="$WORK/$seed-$b"; rm -rf "$d"; mkdir -p "$d/ai"
 		cp -r "$HERE/test_ai" "$d/ai/testai"
 		printf '[misc]\nsavegame_format = none\n[gui]\nautosave_on_exit = true\nautosave = off\n[difficulty]\nmax_no_competitors = 2\ncompetitors_interval = 1\n[ai_players]\ntestai =\ntestai =\n' > "$d/openttd.cfg"
+		if [ -n "${TEST_GRF:-}" ]; then
+			mkdir -p "$d/newgrf"; python3 "$HERE/test_grf/make_grf.py" "$d/newgrf/rttd_test.grf"
+			printf '[newgrf]\nrttd_test.grf = \n' >> "$d/openttd.cfg"
+		fi
 		if [ -n "${CFG_EXTRA:-}" ]; then
 			printf "$CFG_EXTRA\n" >> "$d/openttd.cfg"
 			# OpenTTD only reads the first group of a name: merge repeated sections into the first one.

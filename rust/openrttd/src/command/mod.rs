@@ -14,6 +14,7 @@
 pub mod object;
 pub mod rail;
 pub mod road;
+pub mod road_convert;
 pub mod station;
 pub mod tree;
 pub mod tunnelbridge;

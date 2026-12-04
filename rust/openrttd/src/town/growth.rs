@@ -277,7 +277,7 @@ impl MapState {
     }
 
     /// `GetAnyRoadBits`.
-    fn any_road_bits(&self, t: TileIndex, rtt: u8, straight_tunnel_bridge_entrance: bool) -> u8 {
+    pub(crate) fn any_road_bits(&self, t: TileIndex, rtt: u8, straight_tunnel_bridge_entrance: bool) -> u8 {
         if !self.may_have_road(t) || !self.has_tile_road_type(t, rtt) {
             return 0;
         }
