@@ -49,6 +49,8 @@
 #include "table/strings.h"
 #include "table/company_face.h"
 
+#include "rust/rttd_ffi.h"
+
 #include "safeguards.h"
 
 void ClearEnginesHiddenFlagOfCompany(CompanyID cid);
@@ -274,11 +276,9 @@ Money GetAvailableMoneyForCommand()
  */
 bool CheckCompanyHasMoney(CommandCost &cost)
 {
-	if (cost.GetCost() <= 0) return true;
-	if (_settings_game.difficulty.infinite_money) return true;
-
+	/* The decision is in Rust: rust/openrttd/src/command/company.rs. */
 	const Company *c = Company::GetIfValid(_current_company);
-	if (c != nullptr && cost.GetCost() > c->money) {
+	if (!rttd_company_has_money(cost.GetCost().base(), _settings_game.difficulty.infinite_money, c != nullptr, c != nullptr ? c->money.base() : 0)) {
 		cost.MakeError(STR_ERROR_NOT_ENOUGH_CASH_REQUIRES_CURRENCY);
 		if (IsLocalCompany()) {
 			cost.SetEncodedMessage(GetEncodedString(STR_ERROR_NOT_ENOUGH_CASH_REQUIRES_CURRENCY, cost.GetCost()));
@@ -295,32 +295,17 @@ bool CheckCompanyHasMoney(CommandCost &cost)
  */
 static void SubtractMoneyFromCompany(Company *c, const CommandCost &cost)
 {
-	using ExpensesTypes = EnumBitSet<ExpensesType, uint16_t>;
-	static constexpr ExpensesTypes EXPENSESTYPES_INCOME{
-		ExpensesType::TrainRevenue,
-		ExpensesType::RoadVehRevenue,
-		ExpensesType::AircraftRevenue,
-		ExpensesType::ShipRevenue
-	};
-	static constexpr ExpensesTypes EXPENSESTYPES_EXPENSES{
-		ExpensesType::TrainRun,
-		ExpensesType::RoadVehRun,
-		ExpensesType::AircraftRun,
-		ExpensesType::ShipRun,
-		ExpensesType::Property,
-		ExpensesType::LoanInterest
-	};
-
 	if (cost.GetCost() == 0) return;
 	assert(cost.GetExpensesType() != ExpensesType::Invalid);
 
 	c->money -= cost.GetCost();
 	c->yearly_expenses[0][cost.GetExpensesType()] += cost.GetCost();
 
-	if (EXPENSESTYPES_INCOME.Test(cost.GetExpensesType())) {
-		c->cur_economy.income -= cost.GetCost();
-	} else if (EXPENSESTYPES_EXPENSES.Test(cost.GetExpensesType())) {
-		c->cur_economy.expenses -= cost.GetCost();
+	/* Income or expense, in Rust: rust/openrttd/src/command/company.rs. */
+	switch (rttd_expense_class(to_underlying(cost.GetExpensesType()))) {
+		case 1: c->cur_economy.income -= cost.GetCost(); break;
+		case 2: c->cur_economy.expenses -= cost.GetCost(); break;
+		default: break;
 	}
 
 	InvalidateCompanyWindows(c);
@@ -345,18 +330,15 @@ void SubtractMoneyFromCompany(CompanyID company, const CommandCost &cost)
 void SubtractMoneyFromCompanyFract(CompanyID company, const CommandCost &cst)
 {
 	Company *c = Company::Get(company);
-	uint8_t m = c->money_fraction;
-	Money cost = cst.GetCost();
-
-	c->money_fraction = m - (uint8_t)cost;
-	cost >>= 8;
-	if (c->money_fraction > m) cost++;
+	/* In Rust: rust/openrttd/src/command/company.rs. */
+	Money cost = rttd_money_fraction(&c->money_fraction, cst.GetCost().base());
 	if (cost != 0) SubtractMoneyFromCompany(c, CommandCost(cst.GetExpensesType(), cost));
 }
 
-static constexpr void UpdateLandscapingLimit(uint32_t &limit, uint64_t per_64k_frames, uint64_t burst)
+static void UpdateLandscapingLimit(uint32_t &limit, uint64_t per_64k_frames, uint64_t burst)
 {
-	limit = static_cast<uint32_t>(std::min<uint64_t>(limit + per_64k_frames, burst << 16));
+	/* In Rust: rust/openrttd/src/command/company.rs. */
+	limit = rttd_landscaping_limit(limit, per_64k_frames, burst);
 }
 
 /** Update the landscaping limits per company. */
@@ -496,60 +478,16 @@ static void GenerateCompanyName(Company *c)
 	}
 }
 
-/** Sorting weights for the company colours. */
-static const EnumIndexArray<uint8_t, Colours, Colours::End> _colour_sort{2, 2, 3, 2, 3, 2, 3, 2, 3, 2, 2, 2, 3, 1, 1, 1};
-/** Similar colours, so we can try to prevent same coloured companies. */
-static const std::initializer_list<Colours> _similar_colour[to_underlying(Colours::End)] = {
-	{Colours::Blue, Colours::LightBlue }, // Colours::DarkBlue
-	{Colours::Green, Colours::DarkGreen }, // Colours::PaleGreen
-	{}, // Colours::Pink
-	{Colours::Orange}, // Colours::Yellow
-	{}, // Colours::Red
-	{Colours::DarkBlue, Colours::Blue }, // Colours::LightBlue
-	{Colours::PaleGreen, Colours::DarkGreen }, // Colours::Green
-	{Colours::PaleGreen, Colours::Green }, // Colours::DarkGreen
-	{Colours::DarkBlue, Colours::LightBlue }, // Colours::Blue
-	{Colours::Brown, Colours::Orange }, // Colours::Cream
-	{Colours::Purple}, // Colours::Mauve
-	{Colours::Mauve}, // Colours::Purple
-	{Colours::Yellow, Colours::Cream }, // Colours::Orange
-	{Colours::Cream}, // Colours::Brown
-	{Colours::White}, // Colours::Grey
-	{Colours::Grey}, // Colours::White
-};
-
 /**
  * Generate a company colour.
  * @return Generated company colour.
  */
 static Colours GenerateCompanyColour()
 {
-	/* Initialize colour table. */
-	std::vector<Colours> colours(to_underlying(Colours::End));
-	std::iota(colours.begin(), colours.end(), Colours::Begin);
-
-	/* And randomize it */
-	for (uint i = 0; i < 100; i++) {
-		uint r = Random();
-		std::swap(colours[GB(r, 0, 4)], colours[GB(r, 4, 4)]);
-	}
-
-	/* Sort it according to the values in _colour_sort. */
-	std::ranges::stable_sort(colours, std::greater{}, [](auto &i) { return _colour_sort[i]; });
-
-	/* Move the colours that look similar to each company's colour to the side */
-	for (const Company *c : Company::Iterate()) {
-		/* This company's colour is not available at all. */
-		std::erase(colours, c->colour);
-
-		for (Colours similar : _similar_colour[to_underlying(c->colour)]) {
-			auto it = std::ranges::find(colours, similar);
-			if (it != colours.end()) std::rotate(it, it + 1, colours.end());
-		}
-	}
-
-	/* Return the first available colour */
-	return colours.at(0);
+	/* In Rust: rust/openrttd/src/command/company.rs. */
+	std::vector<uint8_t> companies;
+	for (const Company *c : Company::Iterate()) companies.push_back(to_underlying(c->colour));
+	return static_cast<Colours>(rttd_generate_company_colour(&_random, companies.data(), static_cast<uint32_t>(companies.size())));
 }
 
 /**
@@ -724,11 +662,14 @@ bool CheckTakeoverVehicleLimit(CompanyID cbig, CompanyID csmall)
 	const Company *c1 = Company::Get(cbig);
 	const Company *c2 = Company::Get(csmall);
 
-	/* Do the combined vehicle counts stay within the limits? */
-	return c1->group_all[VehicleType::Train].num_vehicle + c2->group_all[VehicleType::Train].num_vehicle <= _settings_game.vehicle.max_trains &&
-		c1->group_all[VehicleType::Road].num_vehicle + c2->group_all[VehicleType::Road].num_vehicle <= _settings_game.vehicle.max_roadveh &&
-		c1->group_all[VehicleType::Ship].num_vehicle + c2->group_all[VehicleType::Ship].num_vehicle <= _settings_game.vehicle.max_ships &&
-		c1->group_all[VehicleType::Aircraft].num_vehicle + c2->group_all[VehicleType::Aircraft].num_vehicle <= _settings_game.vehicle.max_aircraft;
+	/* Do the combined vehicle counts stay within the limits? In Rust: rust/openrttd/src/command/company.rs. */
+	auto counts = [](const Company *c) {
+		return RttdVehicleCounts{{c->group_all[VehicleType::Train].num_vehicle, c->group_all[VehicleType::Road].num_vehicle,
+				c->group_all[VehicleType::Ship].num_vehicle, c->group_all[VehicleType::Aircraft].num_vehicle}};
+	};
+	RttdVehicleCounts a = counts(c1), b = counts(c2);
+	RttdVehicleCounts max{{_settings_game.vehicle.max_trains, _settings_game.vehicle.max_roadveh, _settings_game.vehicle.max_ships, _settings_game.vehicle.max_aircraft}};
+	return rttd_takeover_vehicle_limit(&a, &b, &max);
 }
 
 /**
@@ -747,45 +688,23 @@ static void HandleBankruptcyTakeover(Company *c)
 	 * number of companies. The minimum number of days in a quarter
 	 * is 90: 31 in January, 28 in February and 31 in March.
 	 * Note that the company going bankrupt can't buy itself. */
-	static const int TAKE_OVER_TIMEOUT = 3 * 30 * Ticks::DAY_TICKS / (MAX_COMPANIES - 1);
-
 	assert(c->bankrupt_asked.Any());
 
-	/* We're currently asking some company to buy 'us' */
-	if (c->bankrupt_timeout != 0) {
-		c->bankrupt_timeout -= MAX_COMPANIES;
-		if (c->bankrupt_timeout > 0) return;
-		c->bankrupt_timeout = 0;
-
-		return;
-	}
-
-	/* Did we ask everyone for bankruptcy? If so, bail out. */
-	if (c->bankrupt_asked.All()) return;
-
-	Company *best = nullptr;
-	int32_t best_performance = -1;
-
-	/* Ask the company with the highest performance history first */
-	for (Company *c2 : Company::Iterate()) {
-		if (c2->bankrupt_asked.None() && // Don't ask companies going bankrupt themselves
-				!c->bankrupt_asked.Test(c2->index) &&
-				best_performance < c2->old_economy[1].performance_history &&
-				CheckTakeoverVehicleLimit(c2->index, c->index)) {
-			best_performance = c2->old_economy[1].performance_history;
-			best = c2;
+	/* The decision is in Rust: rust/openrttd/src/command/company.rs. */
+	std::vector<RttdTakeoverCandidate> candidates;
+	if (c->bankrupt_timeout == 0 && !c->bankrupt_asked.All()) {
+		for (const Company *c2 : Company::Iterate()) {
+			candidates.push_back({c2->index.base(), c2->bankrupt_asked.Any(), c2->old_economy[1].performance_history, CheckTakeoverVehicleLimit(c2->index, c->index)});
 		}
 	}
-
-	/* Asked all companies? */
-	if (best_performance == -1) {
-		c->bankrupt_asked.Set();
-		return;
+	RttdBankruptcy state{c->bankrupt_timeout, c->bankrupt_asked.base(), CompanyMask{}.Set().base()};
+	uint8_t asked = rttd_bankruptcy_takeover(&state, candidates.data(), static_cast<uint32_t>(candidates.size()));
+	c->bankrupt_timeout = state.timeout;
+	for (CompanyID i = CompanyID::Begin(); i < MAX_COMPANIES; ++i) {
+		if (HasBit(state.asked, i.base())) c->bankrupt_asked.Set(i);
 	}
-
-	c->bankrupt_asked.Set(best->index);
-
-	c->bankrupt_timeout = TAKE_OVER_TIMEOUT;
+	if (asked == 0xFF) return;
+	Company *best = Company::Get(CompanyID{asked});
 
 	AI::NewEvent(best->index, new ScriptEventCompanyAskMerger(c->index, c->bankrupt_value));
 	if (IsInteractiveCompany(best->index)) {
@@ -1136,19 +1055,14 @@ void UpdateCompanyLiveries(Company *c)
  */
 CommandCost CmdSetCompanyColour(DoCommandFlags flags, LiveryScheme scheme, bool primary, Colours colour)
 {
-	if (scheme >= LiveryScheme::End || (colour >= Colours::End && colour != Colours::Invalid)) return CMD_ERROR;
-
-	/* Default scheme can't be reset to invalid. */
-	if (scheme == LiveryScheme::Default && colour == Colours::Invalid) return CMD_ERROR;
-
 	Company *c = Company::Get(_current_company);
 
-	/* Ensure no two companies have the same primary colour */
-	if (scheme == LiveryScheme::Default && primary) {
-		for (const Company *cc : Company::Iterate()) {
-			if (cc != c && cc->colour == colour) return CMD_ERROR;
-		}
+	/* The checks are in Rust: rust/openrttd/src/command/company.rs. */
+	std::vector<uint8_t> others;
+	for (const Company *cc : Company::Iterate()) {
+		if (cc != c) others.push_back(to_underlying(cc->colour));
 	}
+	if (!rttd_company_colour_checks(to_underlying(scheme), to_underlying(LiveryScheme::End), primary, to_underlying(colour), others.data(), static_cast<uint32_t>(others.size()))) return CMD_ERROR;
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		if (primary) {
@@ -1228,6 +1142,23 @@ static bool IsUniqueCompanyName(const std::string &name)
 }
 
 /**
+ * The checks of a new name in Rust (rust/openrttd/src/command/misc.rs).
+ * @param text The name.
+ * @param max_chars The maximum length in characters, with the terminator.
+ * @param unique Whether the name is unique.
+ * @return The result of the checks.
+ */
+static CommandCost RustCompanyNameChecks(const std::string &text, uint max_chars, bool unique)
+{
+	RttdCmdResult res = rttd_name_checks(reinterpret_cast<const uint8_t *>(text.data()), text.size(), max_chars, unique ? 1 : 0);
+	switch (res.status) {
+		case 0: return CommandCost();
+		case 2: return CommandCost(STR_ERROR_NAME_MUST_BE_UNIQUE);
+		default: return CMD_ERROR;
+	}
+}
+
+/**
  * Change the name of the company.
  * @param flags operation to perform
  * @param text the new name or an empty string when resetting to the default
@@ -1237,10 +1168,8 @@ CommandCost CmdRenameCompany(DoCommandFlags flags, const std::string &text)
 {
 	bool reset = text.empty();
 
-	if (!reset) {
-		if (Utf8StringLength(text) >= MAX_LENGTH_COMPANY_NAME_CHARS) return CMD_ERROR;
-		if (!IsUniqueCompanyName(text)) return CommandCost(STR_ERROR_NAME_MUST_BE_UNIQUE);
-	}
+	CommandCost ret = RustCompanyNameChecks(text, MAX_LENGTH_COMPANY_NAME_CHARS, reset || IsUniqueCompanyName(text));
+	if (ret.Failed()) return ret;
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		Company *c = Company::Get(_current_company);
@@ -1286,10 +1215,8 @@ CommandCost CmdRenamePresident(DoCommandFlags flags, const std::string &text)
 {
 	bool reset = text.empty();
 
-	if (!reset) {
-		if (Utf8StringLength(text) >= MAX_LENGTH_PRESIDENT_NAME_CHARS) return CMD_ERROR;
-		if (!IsUniquePresidentName(text)) return CommandCost(STR_ERROR_NAME_MUST_BE_UNIQUE);
-	}
+	CommandCost ret = RustCompanyNameChecks(text, MAX_LENGTH_PRESIDENT_NAME_CHARS, reset || IsUniquePresidentName(text));
+	if (ret.Failed()) return ret;
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		Company *c = Company::Get(_current_company);
@@ -1360,14 +1287,13 @@ uint32_t CompanyInfrastructure::GetRoadTramTotal(RoadTramType rtt) const
  */
 CommandCost CmdGiveMoney(DoCommandFlags flags, Money money, CompanyID dest_company)
 {
+	/* The checks are in Rust: rust/openrttd/src/command/company.rs. */
 	if (!_settings_game.economy.give_money) return CMD_ERROR;
-
 	const Company *c = Company::Get(_current_company);
-	CommandCost amount(ExpensesType::Other, std::min<Money>(money, 20000000LL));
-
-	/* You can only transfer funds that is in excess of your loan */
-	if (c->money - c->current_loan < amount.GetCost() || amount.GetCost() < 0) return CommandCost(STR_ERROR_INSUFFICIENT_FUNDS);
-	if (!Company::IsValidID(dest_company)) return CMD_ERROR;
+	RttdGiveMoney check = rttd_give_money_checks(true, money.base(), c->money.base(), c->current_loan.base(), Company::IsValidID(dest_company));
+	if (check.status == 2) return CommandCost(STR_ERROR_INSUFFICIENT_FUNDS);
+	if (check.status != 0) return CMD_ERROR;
+	CommandCost amount(ExpensesType::Other, Money(check.amount));
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		/* Add money to company */

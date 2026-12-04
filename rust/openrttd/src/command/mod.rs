@@ -12,6 +12,7 @@
 //! in its command context.
 
 pub mod autoreplace;
+pub mod company;
 pub mod group;
 pub mod landscape;
 pub mod misc;

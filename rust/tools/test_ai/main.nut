@@ -1311,6 +1311,10 @@ function TestAI::ReplaceExercises()
 		break;
 	}
 	AIGroup.DeleteGroup(ga);
+	Log("company: name " + AICompany.SetName("TestAI") + " " + AIError.GetLastErrorString() + " president " + AICompany.SetPresidentName("Test President") + " " + AICompany.GetPresidentName(AICompany.COMPANY_SELF));
+	foreach (c in [AICompany.COLOUR_RED, AICompany.COLOUR_BLUE, AICompany.COLOUR_INVALID]) {
+		Log("company: livery " + c + " " + AICompany.SetPrimaryLiveryColour(AICompany.LS_DEFAULT, c) + " " + AICompany.SetSecondaryLiveryColour(AICompany.LS_BUS, c) + " " + AICompany.SetPrimaryLiveryColour(AICompany.LS_STEAM, c));
+	}
 	if (rich) Log("replace: renew " + AICompany.SetAutoRenewMonths(-12) + " " + AICompany.SetAutoRenewStatus(true));
 }
 

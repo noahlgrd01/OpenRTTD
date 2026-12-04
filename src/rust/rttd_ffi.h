@@ -2433,4 +2433,38 @@ extern "C" {
 	RttdCmdResult rttd_set_autoreplace_checks(const RttdSetAutoReplace *p, void *ctx, bool (*valid_replacement)(void *ctx));
 }
 
+/** The vehicles of a company by type (command::company::VehicleCounts). */
+struct RttdVehicleCounts {
+	uint32_t counts[4];
+};
+/** The state of a bankrupt company (command::company::Bankruptcy). */
+struct RttdBankruptcy {
+	int16_t timeout;
+	uint16_t asked;
+	uint16_t all;
+};
+/** A company which may buy a bankrupt one (command::company::TakeoverCandidate). */
+struct RttdTakeoverCandidate {
+	uint8_t index;
+	bool bankrupt;
+	int32_t performance;
+	bool within_limit;
+};
+/** The result of the checks of giving money (command::company::GiveMoney). */
+struct RttdGiveMoney {
+	uint8_t status;
+	int64_t amount;
+};
+extern "C" {
+	bool rttd_company_has_money(int64_t cost, bool infinite_money, bool valid, int64_t money);
+	uint8_t rttd_expense_class(uint8_t expense);
+	int64_t rttd_money_fraction(uint8_t *fraction, int64_t cost);
+	uint32_t rttd_landscaping_limit(uint32_t limit, uint64_t per_64k_frames, uint64_t burst);
+	uint8_t rttd_generate_company_colour(Randomizer *random, const uint8_t *companies, uint32_t count);
+	bool rttd_takeover_vehicle_limit(const RttdVehicleCounts *big, const RttdVehicleCounts *small, const RttdVehicleCounts *max);
+	uint8_t rttd_bankruptcy_takeover(RttdBankruptcy *b, const RttdTakeoverCandidate *candidates, uint32_t count);
+	bool rttd_company_colour_checks(uint8_t scheme, uint8_t scheme_end, bool primary, uint8_t colour, const uint8_t *others, uint32_t count);
+	RttdGiveMoney rttd_give_money_checks(bool enabled, int64_t money, int64_t company_money, int64_t loan, bool dest_valid);
+}
+
 #endif /* RTTD_FFI_H */
